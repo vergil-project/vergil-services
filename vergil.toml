@@ -1,0 +1,15 @@
+[project]
+repository-type = "infrastructure"
+versioning-scheme = "none"
+branching-model = "library-release"
+release-model = "none"
+
+[ci]
+integration-tests = false
+
+[publish]
+release = false
+docs = false
+
+[dependencies]
+vergil = "v2.1"
