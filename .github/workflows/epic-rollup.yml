@@ -1,0 +1,19 @@
+name: Epic Rollup
+
+on:
+  issues:
+    types: [closed]
+
+permissions:
+  contents: read
+
+jobs:
+  epic-rollup:
+    uses: vergil-project/vergil-actions/.github/workflows/ops-epic-rollup.yml@v2.1
+    permissions:
+      contents: read
+    # `inherit` within vergil-project: it carries the App keys from the
+    # `automation` environment and any signing or registry secrets the
+    # callee declares. Allowed only for the App-key workflows (vrg-validate's
+    # secrets-inherit check).
+    secrets: inherit

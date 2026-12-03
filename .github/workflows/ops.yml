@@ -1,0 +1,22 @@
+name: Ops
+
+on:
+  schedule:
+    - cron: '33 1 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  github-config:
+    uses: vergil-project/vergil-actions/.github/workflows/ops-github-config.yml@v2.1
+    permissions:
+      contents: read
+      issues: write
+    # `inherit` within vergil-project: it carries the App keys from the
+    # `automation` environment and any signing or registry secrets the
+    # callee declares. Allowed only for the App-key workflows (vrg-validate's
+    # secrets-inherit check).
+    secrets: inherit

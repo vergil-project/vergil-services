@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  pull_request:
+  workflow_call:
+    inputs:
+      run-security:
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    uses: vergil-project/vergil-actions/.github/workflows/ci-quality.yml@v2.1
+    with:
+      language:
+      container-suffix: base
+
+  security:
+    uses: vergil-project/vergil-actions/.github/workflows/ci-security.yml@v2.1
+    permissions:
+      contents: read
+      security-events: write
+    with:
+      language:
+      run-security: ${{ inputs.run-security != 'false' }}
+      run-codeql: false
