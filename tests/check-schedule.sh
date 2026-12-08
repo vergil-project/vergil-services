@@ -22,10 +22,11 @@ exec ${REAL_ID} "\$@"
 EOF
 ROOT_BIN="${T_TMP}/root-bin"
 mkdir -p "${ROOT_BIN}"
-{ echo '#!/usr/bin/env bash'
-  echo 'if [ "${1:-}" = "-u" ] && [ "$#" -eq 1 ]; then echo 0; exit 0; fi'
-  echo "exec ${REAL_ID} \"\$@\""
-} >"${ROOT_BIN}/id"
+cat >"${ROOT_BIN}/id" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "-u" ] && [ "\$#" -eq 1 ]; then echo 0; exit 0; fi
+exec ${REAL_ID} "\$@"
+EOF
 chmod +x "${ROOT_BIN}/id"
 LA="${HOME}/Library/LaunchAgents"
 BACKUP="${LA}/com.vergil.services-backup.plist"
