@@ -120,7 +120,7 @@ _protect_tags() {
 
 # _protect_repo_run <repo> <contexts>...: the rules for develop and main, and the tag rule.
 # develop takes changes only by pull request, with no user or team named; main is pushed and
-# merged only by the release team; both need the named checks and no approval.
+# merged only by the team FORGE_RELEASE_TEAM names; both need the named checks and no approval.
 _protect_repo_run() {
   local repo="$1" contexts team
   shift

@@ -94,8 +94,8 @@ _setup_team() {
   printf '%s\n' "${id}"
 }
 
-# _setup_teams: the release team holds the human account; the agents team holds the agent account
-# and may not create repositories. Each membership is set, and no other account is added.
+# _setup_teams: the team FORGE_RELEASE_TEAM names holds the human account; the team FORGE_AGENTS_TEAM
+# names holds the agent account and may not create repositories. Each membership is set, and no other account is added.
 _setup_teams() {
   local release_id agents_id
   release_id="$(_setup_team "${FORGE_RELEASE_TEAM}" "")" || return 1
