@@ -5,7 +5,7 @@
 #
 # usage: bin/services <command>
 #   bootstrap    create, format and fill the data disk (the first run only)
-#   up           start the VM, then the stack once its data exists
+#   up           start the VM, then the stack and the runner once its data exists
 #   down         stop the stack, then the VM
 #   status       show the VM, the data disk, the lock and the forward
 #   rebuild      recreate the VM from its template, keeping the data disk
@@ -29,6 +29,8 @@ source "${SERVICES_ROOT}/lib/hosts.sh"
 source "${SERVICES_ROOT}/lib/vm.sh"
 # shellcheck source=../lib/forgejo.sh
 source "${SERVICES_ROOT}/lib/forgejo.sh"
+# shellcheck source=../lib/runner.sh
+source "${SERVICES_ROOT}/lib/runner.sh"
 
 # Every command that starts, stops or changes the VM, the data disk or the forge's
 # accounts, rights and tokens takes the one host-wide lock, here and nowhere else. A

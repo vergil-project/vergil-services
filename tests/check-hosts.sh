@@ -112,12 +112,12 @@ t_expect_log "limactl start" "up starts the VM"
 t_expect_out "bootstrap" "up says bootstrap comes next"
 t_expect_eq "$(cat "${OUT_HOSTS}")" "192.168.104.1 forge.home.arpa" "up writes services-hosts with the VM's address"
 t_expect_eq "$(cat "${OUT_ORIGIN}")" "http://forge.home.arpa:3300/" "up writes the forge's origin"
-t_run "source '${SVC}'; forgejo_stack_up() { echo STACK-UP; }; forgejo_stack_down() { echo STACK-DOWN; }; main up"
+t_run "source '${SVC}'; forgejo_stack_up() { echo STACK-UP; }; forgejo_stack_down() { echo STACK-DOWN; }; runner_up() { echo RUNNER-UP; }; runner_down() { :; }; main up"
 t_expect_no_out "STACK-UP" "up starts no stack while the data disk holds no app.ini"
 
 reset_up
 touch "${T_STATE}/appini"
-t_run "source '${SVC}'; forgejo_stack_up() { echo STACK-UP; }; forgejo_stack_down() { echo STACK-DOWN; }; main up"
+t_run "source '${SVC}'; forgejo_stack_up() { echo STACK-UP; }; forgejo_stack_down() { echo STACK-DOWN; }; runner_up() { echo RUNNER-UP; }; runner_down() { :; }; main up"
 t_expect_rc 0 "up with data and the right listener succeeds"
 t_expect_out "STACK-UP" "up starts the stack once the data exists"
 t_expect_no_out "STACK-DOWN" "up leaves the stack running when the forge's port is the VM's own"
@@ -125,7 +125,7 @@ t_expect_no_out "STACK-DOWN" "up leaves the stack running when the forge's port 
 reset_up
 touch "${T_STATE}/appini"
 printf 'p7777\ncnode\n' >"${T_STATE}/lsof.out"
-t_run "source '${SVC}'; forgejo_stack_up() { echo STACK-UP; }; forgejo_stack_down() { echo STACK-DOWN; }; main up"
+t_run "source '${SVC}'; forgejo_stack_up() { echo STACK-UP; }; forgejo_stack_down() { echo STACK-DOWN; }; runner_up() { echo RUNNER-UP; }; runner_down() { :; }; main up"
 t_expect_rc 1 "up exits 1 when a foreign process holds the forge's port"
 t_expect_out "another process holds the forge's port" "up says another process holds the forge's port"
 t_expect_out "node" "up names the process"

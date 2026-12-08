@@ -92,13 +92,16 @@ t_expect_eq "$(chain shared_in | grep -c 'udp dport')" "1" "the one UDP accept i
 t_expect_eq "$(chain shared_in | grep 'accept' | grep -vc -e 'ct state established,related' -e 'tcp dport' -e 'udp sport 67 udp dport 68' -e 'icmpv6 type')" "0" "no other accept sits in the shared-interface chain"
 
 # forward: one exception, a DNATed connection to the forge port; nothing names the job runtime
-t_expect_eq "$(chain forward | grep -c 'accept')" "1" "the forward chain has exactly one accept"
-t_expect_eq "$(chain forward | grep 'accept' | grep -c 'ct status dnat ct original ip daddr $SHARED_ADDR ct original proto-dst $FORGE_PORT meta l4proto tcp accept')" "1" "the one accept is conntrack dnat, original destination TCP FORGE_PORT on the shared address"
-t_expect_eq "$(chain forward | grep 'accept' | grep -c 'ip daddr @svc_nets')" "1" "the one accept is the exception toward the container subnets"
+# (the exception is the named fragment forge_dnat, which forward and job_out both include)
+t_expect_eq "$(chain forward | grep -c 'jump forge_dnat')" "1" "the forward chain includes the exception fragment"
+t_expect_eq "$(chain forward | grep -c 'accept')" "0" "the forward chain accepts nothing of its own"
+t_expect_eq "$(chain forge_dnat | grep -c 'accept')" "1" "the fragment has exactly one accept"
+t_expect_eq "$(chain forge_dnat | grep 'accept' | grep -c 'ct status dnat ct original ip daddr $SHARED_ADDR ct original proto-dst $FORGE_PORT meta l4proto tcp accept')" "1" "the one accept is conntrack dnat, original destination TCP FORGE_PORT on the shared address"
+t_expect_eq "$(chain forge_dnat | grep 'accept' | grep -c 'ip daddr @svc_nets')" "1" "the one accept is the exception toward the container subnets"
 t_expect_eq "$(chain forward | grep -c 'iifname $SHARED_IF ip daddr @svc_nets counter drop')" "1" "forwarding from the shared interface into the container subnets is dropped"
 t_expect_eq "$(chain forward | grep -ci -e 'skuid' -e 'JOB_UID' -e 'job' -e 'podman' -e 'tap')" "0" "no forward rule names the job runtime's uid or interface"
 t_expect_eq "$(chain output | grep -c 'meta skuid $JOB_UID jump job_out')" "1" "the output chain sends meta skuid 2000 to job_out"
-t_expect_eq "$(chain job_out | grep -c 'ct original proto-dst $FORGE_PORT')" "1" "job_out has the same single exception"
+t_expect_eq "$(chain job_out | grep -c 'jump forge_dnat')" "1" "job_out has the same single exception, through the fragment"
 t_expect_eq "$(grep -c '^delete table inet services_fw$' "${N}")" "1" "reloading replaces the table rather than flushing the ruleset"
 
 # every value comes from config_load: change FORGE_PORT and SERVICES_ADDRESS

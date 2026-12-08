@@ -1,0 +1,23 @@
+# The Forgejo runner daemon (docs/decisions/0001-bootstrap-spike.md, RUNNER_RUNTIME).
+# Installed by lib/runner.sh's runner_install as /etc/systemd/system/forgejo-runner.service.
+# It runs as the dedicated runner user (uid 2000) and drives the job runtime, rootless Podman,
+# through that user's own socket. The runner secret is loaded as a credential, never mounted.
+[Unit]
+Description=Forgejo runner
+After=network-online.target user@2000.service
+Wants=network-online.target
+Requires=user@2000.service
+RequiresMountsFor=/srv/services
+
+[Service]
+User=runner
+Group=runner
+Environment=DOCKER_HOST=unix:///run/user/2000/podman/podman.sock
+Environment=XDG_RUNTIME_DIR=/run/user/2000
+LoadCredential=token:/srv/services/forgejo/secrets/runner_secret
+ExecStart=/usr/local/bin/forgejo-runner daemon --config /etc/forgejo-runner/config.yaml
+NoNewPrivileges=yes
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
