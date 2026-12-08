@@ -13,7 +13,12 @@
 #   backup [--pre-upgrade]  a verified snapshot of the stopped data disk, then retention
 #   verify <snapshot>       check a snapshot's image against its manifest
 #   restore <snapshot> <new disk>   write a snapshot into a new disk and make it active
+#   restore-test [<snapshot>]   restore the newest verified snapshot into a throwaway VM and check it
+#   schedule install|remove|status  the per-user launchd agents: a daily backup, a weekly restore test
 #   upgrade      back up, start whatever versions.env pins, check what runs
+#
+# backup and restore-test take --scheduled when launchd runs them: a run that finds the
+# lifecycle lock held skips, logs the skip to backup.log and exits 0.
 
 if [ "${BASH_VERSINFO[0]:-0}" -lt 5 ]; then
   echo "services: Bash 5 or newer is required (this is ${BASH_VERSION:-unknown}); on the Mac use Homebrew's bash" >&2
@@ -43,6 +48,10 @@ source "${SERVICES_ROOT}/lib/upgrade.sh"
 source "${SERVICES_ROOT}/lib/forge_api.sh"
 # shellcheck source=../services/forgejo/setup-accounts.sh
 source "${SERVICES_ROOT}/services/forgejo/setup-accounts.sh"
+# shellcheck source=../lib/restore_test.sh
+source "${SERVICES_ROOT}/lib/restore_test.sh"
+# shellcheck source=../lib/schedule.sh
+source "${SERVICES_ROOT}/lib/schedule.sh"
 
 # Every command that starts, stops or changes the VM, the data disk or the forge's
 # accounts, rights and tokens takes the one host-wide lock, here and nowhere else. A
@@ -62,7 +71,7 @@ is_locked_command() {
 }
 
 usage() {
-  echo "usage: bin/services <bootstrap|up|down|status|rebuild|exclude-disk [<disk>]|backup [--pre-upgrade]|verify <snapshot>|restore <snapshot> <new disk>|upgrade|setup-accounts|protect-repo <repo> --require-check <context>...|rotate-agent-token|revoke-agent-token>" >&2
+  echo "usage: bin/services <bootstrap|up|down|status|rebuild|exclude-disk [<disk>]|backup [--pre-upgrade]|verify <snapshot>|restore <snapshot> <new disk>|restore-test [<snapshot>]|schedule install|remove|status|upgrade|setup-accounts|protect-repo <repo> --require-check <context>...|rotate-agent-token|revoke-agent-token>" >&2
 }
 
 # --- the forge's accounts and protection (plan task 4) ---------------------------------
@@ -199,7 +208,8 @@ cmd_revoke_agent_token() {
 }
 
 main() {
-  local command="${1:-}" fn rc
+  local command="${1:-}" fn rc=0 lock_rc=0 scheduled=0 arg
+  local -a args=()
   if [ -z "${command}" ]; then usage; return 2; fi
   fn="cmd_${command//-/_}"
   if ! declare -F "${fn}" >/dev/null; then
@@ -208,11 +218,25 @@ main() {
     return 2
   fi
   shift
+  for arg in "$@"; do
+    if [ "${arg}" = "--scheduled" ]; then scheduled=1; else args+=("${arg}"); fi
+  done
+  if [ "${scheduled}" = "1" ]; then
+    case "${command}" in
+      backup | restore-test) ;;
+      *) err "--scheduled is for backup and restore-test only"; usage; return 2 ;;
+    esac
+  fi
   config_load || return 1
   if is_locked_command "${command}"; then
-    lifecycle_lock "${command}" || return 1
+    lifecycle_lock "${command}" "${scheduled}" || lock_rc=$?
+    case "${lock_rc}" in
+      0) ;;
+      3) return 0 ;;
+      *) return 1 ;;
+    esac
   fi
-  "${fn}" "$@"; rc=$?
+  "${fn}" "${args[@]}"; rc=$?
   # The throwaway administrator is deleted here, on every path out of the command, before the
   # lock's release removes the EXIT trap that would otherwise delete it. A no-op with no session
   # open. A failed deletion makes the command exit 1; forge_api_end names the account.

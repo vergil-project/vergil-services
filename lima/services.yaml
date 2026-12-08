@@ -25,12 +25,17 @@ containerd:
   system: true
   user: false
 
+# The blocks that the restore test's throwaway VM leaves out are fenced by BEGIN and END
+# comments with their block names (lib/vm.sh, _render_template); the live VM keeps them all.
+
 # NETWORK_MODE: Lima's user-v2, no bridged mode and no root-installed helper. The MAC is
 # pinned (a locally administered, unicast address) so the VM's address does not depend on
 # Lima's derivation or on which Mac runs it; see the README.
+# @@BEGIN shared-network@@
 networks:
   - lima: "user-v2"
     macAddress: "02:76:72:67:73:01"
+# @@END shared-network@@
 
 # DATA_DISK: the active disk, attached with Lima's formatting off. The provisioning below
 # mounts it at /srv/services; bootstrap formats it, only when it carries no file system.
@@ -42,10 +47,12 @@ additionalDisks:
 # RESOLUTION: the one forward is the Forgejo rule, the Mac's loopback to the guest's
 # loopback. The second rule turns off every other automatic forward.
 portForwards:
+  # @@BEGIN forge-forward@@
   - guestIP: "127.0.0.1"
     guestPort: "@@FORGE_PORT@@"
     hostIP: "127.0.0.1"
     hostPort: "@@FORGE_PORT@@"
+  # @@END forge-forward@@
   - guestIP: "0.0.0.0"
     guestIPMustBeZero: false
     proto: "any"

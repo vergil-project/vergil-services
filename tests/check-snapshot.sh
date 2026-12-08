@@ -440,8 +440,8 @@ t_run "'${SVC}' backup"
 t_expect_out "warning: the snapshot directory ${SNAPDIR} is excluded from Time Machine" "backup warns when the snapshot directory is excluded"
 
 # ===== static: what may erase =====
-t_run "cd '${T_ROOT}' && grep -rn 'disk delete' lib bin | grep -v -e '^[^:]*:[0-9]*:[[:space:]]*#'"
-t_expect_rc 1 "no file in lib/ or bin/ runs limactl disk delete"
+t_run "cd '${T_ROOT}' && grep -rn 'disk delete' lib bin | grep -v -e '^[^:]*:[0-9]*:[[:space:]]*#' | grep -v '^lib/restore_test.sh:'"
+t_expect_rc 1 "no file in lib/ or bin/ outside the restore test's fence runs limactl disk delete"
 t_run "cd '${T_ROOT}' && grep -rlE 'rm +-[a-zA-Z]*r' lib bin | sort | tr '\\n' ' '"
 t_expect_eq "${T_OUT}" "lib/runner.sh lib/snapshot.sh lib/vm.sh " "only the lock, the runner's temporary directory and the snapshot library remove directories"
 t_run "cd '${T_ROOT}' && awk '/^[a-z_]+\\(\\) *\\{/ { fn = \$1 } /rm +-[a-zA-Z]*r/ && !/^[[:space:]]*#/ { print fn }' lib/snapshot.sh | sort -u | tr '\\n' ' '"
