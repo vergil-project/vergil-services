@@ -30,6 +30,8 @@ FORGE_API_BODY=""
 FORGE_CREATED_CREDENTIAL=""
 # The EXIT command the session displaced (lifecycle_lock's unlock), run after the deletion.
 FORGE_API_PREV_EXIT=""
+# The number of tokens forge_token_delete_all deleted in the last call.
+FORGE_TOKENS_DELETED=0
 
 # _curl_quote <value>: a value as a curl config string, in double quotes. A backslash or a
 # double quote is escaped; a newline is refused, since a config line cannot carry one.
@@ -95,6 +97,21 @@ print(value)
 ' "$1"
 }
 
+# _forge_json_ids: on stdin, a JSON list of objects, each with an id; print each id on its own line.
+# A reply that is not a list, or an element with no id, is an error.
+_forge_json_ids() {
+  _forge_py '
+import json, sys
+data = json.load(sys.stdin)
+if not isinstance(data, list):
+    sys.exit("services: the forge replied with JSON that is not a list")
+for item in data:
+    if not isinstance(item, dict) or "id" not in item:
+        sys.exit("services: the forge replied with a token that has no id")
+    print(item["id"])
+'
+}
+
 # _forge_token_summary <name> <last eight>: on stdin, the forge's token list. Prints the number
 # of tokens, then "match" when one has that name and those last eight characters, else "nomatch".
 _forge_token_summary() {
@@ -130,18 +147,25 @@ sys.exit(1 if bad else 0)
 ' "$1"
 }
 
-# forge_api [--ok <list>] [--token <value>] <METHOD> <path> [<JSON body>]: one call to the API.
-# Prints the reply body on stdout and sets FORGE_API_STATUS and FORGE_API_BODY. The status must
-# be in --ok (a comma list); with no --ok, any 2xx is accepted. Any other status returns 1,
-# naming the method, the path and the status. --token gives the call another token (the
-# agent's, for the limit checks); the default is the session's. The request goes to curl on
-# stdin, so the token is never an argument of any process.
+# forge_api [--ok <list>] [--token <value> | --basic-sudo <user>] <METHOD> <path> [<JSON body>]: one
+# call to the API. Prints the reply body on stdout and sets FORGE_API_STATUS and FORGE_API_BODY. The
+# status must be in --ok (a comma list); with no --ok, any 2xx is accepted. Any other status returns
+# 1, naming the method, the path and the status. --token gives the call another token (the agent's,
+# for the limit checks); the default is the session's. --basic-sudo <user> makes the call as the
+# session's throwaway administrator, with its generated password as basic auth and the header
+# Sudo: <user>, and no token at all (the record's deletion of another user's token). Either way the
+# request goes to curl on stdin, so no credential is an argument of any process.
 forge_api() {
-  local ok="" token="" method path body="" cfg reply raw status data=()
+  local ok="" token="" sudo="" method path body="" cfg reply raw status data=() auth="" quoted="" url=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --ok) ok="${2:-}"; shift 2 ;;
       --token) token="${2:-}"; shift 2 ;;
+      --basic-sudo)
+        [ -n "${2:-}" ] || { err "forge_api: --basic-sudo needs a user"; return 1; }
+        sudo="$2"
+        shift 2
+        ;;
       *) break ;;
     esac
   done
@@ -157,11 +181,23 @@ forge_api() {
     /*) ;;
     *) err "forge_api: path '${path}' does not start with /"; return 1 ;;
   esac
-  [ -n "${token}" ] || token="${FORGE_SESSION_TOKEN}"
-  [ -n "${token}" ] || { err "forge_api: no token; a setup session must be open"; return 1; }
-  cfg="$(printf 'url = %s\nrequest = "%s"\nmax-time = "%s"\nheader = %s\nheader = "Content-Type: application/json"\n' \
-    "$(_curl_quote "http://forge.home.arpa:${FORGE_PORT}/api/v1${path}")" "${method}" "${FORGE_API_TIMEOUT}" \
-    "$(_curl_quote "Authorization: token ${token}")")" || return 1
+  if [ -n "${sudo}" ]; then
+    [ -z "${token}" ] || { err "forge_api: --token and --basic-sudo cannot be given together"; return 1; }
+    [ -n "${FORGE_SESSION_USER}" ] && [ -n "${FORGE_SESSION_CREDENTIAL}" ] \
+      || { err "forge_api: no throwaway administrator's session is open"; return 1; }
+    quoted="$(_curl_quote "${FORGE_SESSION_USER}:${FORGE_SESSION_CREDENTIAL}")" || return 1
+    auth="user = ${quoted}"
+    quoted="$(_curl_quote "Sudo: ${sudo}")" || return 1
+    auth="${auth}"$'\n'"header = ${quoted}"
+  else
+    [ -n "${token}" ] || token="${FORGE_SESSION_TOKEN}"
+    [ -n "${token}" ] || { err "forge_api: no token; a setup session must be open"; return 1; }
+    quoted="$(_curl_quote "Authorization: token ${token}")" || return 1
+    auth="header = ${quoted}"
+  fi
+  url="$(_curl_quote "http://forge.home.arpa:${FORGE_PORT}/api/v1${path}")" || return 1
+  cfg="$(printf 'url = %s\nrequest = "%s"\nmax-time = "%s"\n%s\nheader = "Content-Type: application/json"\n' \
+    "${url}" "${method}" "${FORGE_API_TIMEOUT}" "${auth}")"
   if [ -n "${body}" ]; then data=(--data-binary "${body}"); fi
   raw="$(printf '%s\n' "${cfg}" | curl -sS -K - -w '\n%{http_code}' ${data[@]+"${data[@]}"})" \
     || { err "${method} ${path}: the request to the forge failed"; return 1; }
@@ -300,4 +336,25 @@ forge_api_leftovers_remove() {
       || { err "cannot delete the earlier throwaway administrator ${name}; delete it with: forgejo admin user delete --username ${name}"; return 1; }
     echo "deleted the throwaway administrator ${name} that an earlier run left"
   done
+}
+
+# forge_token_delete_all <user>: delete every token <user> holds. This is the one token-deletion
+# path the token commands share, separate from forge_api_end, which deletes the throwaway account.
+# The listing uses the session's token (the record's list call). Each DELETE is basic auth with the
+# throwaway administrator's generated password plus Sudo: <user>, and never the session's token: the
+# record shows a site admin's token is refused for a delete, even with Sudo. Each delete must answer
+# 204. The list is read again afterwards and must then be empty. FORGE_TOKENS_DELETED is the count.
+forge_token_delete_all() {
+  local user="$1" reply ids id left
+  FORGE_TOKENS_DELETED=0
+  reply="$(forge_api --ok 200 GET "/users/${user}/tokens")" || return 1
+  ids="$(printf '%s' "${reply}" | _forge_json_ids)" || return 1
+  while IFS= read -r id; do
+    [ -n "${id}" ] || continue
+    forge_api --basic-sudo "${user}" --ok 204 DELETE "/users/${user}/tokens/${id}" >/dev/null || return 1
+    FORGE_TOKENS_DELETED=$((FORGE_TOKENS_DELETED + 1))
+  done <<<"${ids}"
+  reply="$(forge_api --ok 200 GET "/users/${user}/tokens")" || return 1
+  left="$(printf '%s' "${reply}" | _forge_json_ids)" || return 1
+  [ -z "${left}" ] || { err "${user} still holds tokens after the deletes (ids: ${left//$'\n'/, })"; return 1; }
 }

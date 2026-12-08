@@ -120,10 +120,16 @@ _setup_token_mismatch() {
   return 1
 }
 
-# _setup_write_token <dir> <file> <token>: write the token with umask 077. The directory is 0700
-# and the file 0600, both set before the token is written; the file is replaced in one rename.
-_setup_write_token() {
-  local dir="$1" file="$2" token="$3" tmp
+# agent_token_file: the agent token's file, <agent user>.token in the token directory under $HOME.
+agent_token_file() {
+  printf '%s/%s/%s.token\n' "${HOME}" "${FORGE_TOKEN_DIR_REL}" "${FORGE_AGENT_USER}"
+}
+
+# _agent_token_write <file> <token>: write the token with umask 077. The directory is 0700 and the
+# file 0600, both set before the token is written; the file is replaced in one rename.
+_agent_token_write() {
+  local file="$1" token="$2" dir tmp
+  dir="${file%/*}"
   tmp="${file}.new"
   (umask 077 && mkdir -p "${dir}") || { err "cannot make ${dir}"; return 1; }
   chmod 0700 "${dir}" || { err "cannot set ${dir} to mode 0700"; return 1; }
@@ -132,14 +138,27 @@ _setup_write_token() {
   mv -f "${tmp}" "${file}" || { err "cannot move ${tmp} to ${file}"; return 1; }
 }
 
+# agent_token_mint <file>: mint the agent's token with the narrow scopes and no expiry (v17 gives
+# none), and write it to <file>. Sets FORGE_AGENT_TOKEN. A value that is not a token is refused
+# before any file is written. Setup and rotate-agent-token both mint through this.
+agent_token_mint() {
+  local file="$1" minted
+  minted="$(forgejo_exec admin user generate-access-token -u "${FORGE_AGENT_USER}" \
+    --token-name "${FORGE_AGENT_TOKEN_NAME}" --scopes "${FORGE_AGENT_SCOPES}" --raw)" \
+    || { err "cannot mint the agent token for ${FORGE_AGENT_USER}"; return 1; }
+  [[ "${minted}" =~ ^[0-9a-f]{40}$ ]] \
+    || { err "the agent token minted for ${FORGE_AGENT_USER} is not a token; no token file was written"; return 1; }
+  _agent_token_write "${file}" "${minted}" || return 1
+  FORGE_AGENT_TOKEN="${minted}"
+}
+
 # _setup_agent_token: the agent's token. With no file and no token on the forge, mint one (with no
 # expiry: v17 has none) and write it. Otherwise the file must match the forge: a token of the
 # agent's name whose last eight characters are the file's last eight. A mismatch is refused,
 # naming rotate-agent-token; nothing is minted.
 _setup_agent_token() {
-  local dir file reply summary count token last8 minted
-  dir="${HOME}/${FORGE_TOKEN_DIR_REL}"
-  file="${dir}/${FORGE_AGENT_USER}.token"
+  local file reply summary count token last8
+  file="$(agent_token_file)"
   reply="$(forge_api --ok 200 GET "/users/${FORGE_AGENT_USER}/tokens")" || return 1
   if [ -e "${file}" ]; then
     [ -f "${file}" ] || { err "${file} is not a regular file"; return 1; }
@@ -161,13 +180,7 @@ _setup_agent_token() {
     _setup_token_mismatch
     return 1
   fi
-  minted="$(forgejo_exec admin user generate-access-token -u "${FORGE_AGENT_USER}" \
-    --token-name "${FORGE_AGENT_TOKEN_NAME}" --scopes "${FORGE_AGENT_SCOPES}" --raw)" \
-    || { err "cannot mint the agent token for ${FORGE_AGENT_USER}"; return 1; }
-  [[ "${minted}" =~ ^[0-9a-f]{40}$ ]] \
-    || { err "the agent token minted for ${FORGE_AGENT_USER} is not a token; no token file was written"; return 1; }
-  _setup_write_token "${dir}" "${file}" "${minted}" || return 1
-  FORGE_AGENT_TOKEN="${minted}"
+  agent_token_mint "${file}" || return 1
   echo "minted the agent token and wrote ${file}"
 }
 
