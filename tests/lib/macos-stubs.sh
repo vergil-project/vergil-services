@@ -68,6 +68,7 @@ EOF
   real="$(command -v shasum)"
   t_stub shasum <<EOF
 if [ "\${1:-}" = "-a" ] && [ "\${2:-}" = "256" ]; then
+  echo "shasum \$*" >>"\${T_LOG:-/dev/null}"
   exec ${real} "\$@"
 fi
 echo "shasum stub: only 'shasum -a 256' is used on macOS; got: \$*" >&2
@@ -288,6 +289,16 @@ case "${1:-}" in
         mkdir -p "${HOME}/.lima/_disks/$3"
         : >"${HOME}/.lima/_disks/$3/datadisk"
         ;;
+      import)
+        # limactl disk import <name> <image>: a new disk made from the image, as a copy.
+        if [ "$#" -ne 4 ] || [ -e "${HOME}/.lima/_disks/$3" ]; then
+          echo "limactl stub: unexpected or existing: $*" >&2
+          exit 64
+        fi
+        mkdir -p "${HOME}/.lima/_disks/$3"
+        cp "$4" "${HOME}/.lima/_disks/$3/datadisk"
+        printf '{"name":"%s","size":274877906944,"dir":"%s/.lima/_disks/%s"}\n' "$3" "${HOME}" "$3" >>"${T_STATE}/disks.json"
+        ;;
       *) echo "limactl stub: unexpected: $*" >&2; exit 64 ;;
     esac
     ;;
@@ -321,6 +332,7 @@ case "${1:-}" in
       "sudo nerdctl network ls --format {{.Name}}") echo bridge ;;
       "sudo nerdctl network inspect "*) cat "${T_STATE}/network-inspect.json" ;;
       "sudo nerdctl inspect "*) cat "${T_STATE}/inspect.json" ;;
+      "sudo nerdctl exec forgejo forgejo --version") cat "${T_STATE}/forgejo_version" ;;
       "sudo "*)
         # the services VM's own commands (t_install_vm_stubs)
         shift   # sudo
@@ -332,6 +344,37 @@ case "${1:-}" in
   *) echo "limactl stub: unexpected call: $*" >&2; exit 64 ;;
 esac
 EOF
+}
+
+# t_stub_defaults: `defaults export /Library/Preferences/com.apple.TimeMachine -` prints the
+# XML plist in $T_STATE/tm.plist, and exits 1 when that file is absent (no preferences
+# readable); any other form fails.
+t_stub_defaults() {
+  t_stub defaults <<'EOF'
+echo "defaults $*" >>"${T_LOG}"
+if [ "$*" = "export /Library/Preferences/com.apple.TimeMachine -" ]; then
+  [ -f "${T_STATE}/tm.plist" ] || { echo "defaults stub: no Time Machine preferences" >&2; exit 1; }
+  cat "${T_STATE}/tm.plist"
+  exit 0
+fi
+echo "defaults stub: unexpected call: $*" >&2
+exit 64
+EOF
+}
+
+# t_tm_plist <state>...: write a Time Machine preferences plist with one destination per
+# argument, each with that LastKnownEncryptionState.
+t_tm_plist() {
+  local state n=0
+  {
+    echo '<?xml version="1.0" encoding="UTF-8"?>'
+    echo '<plist version="1.0"><dict><key>Destinations</key><array>'
+    for state in "$@"; do
+      n=$((n + 1))
+      printf '<dict><key>DestinationID</key><string>DEST-%s</string><key>LastKnownEncryptionState</key><string>%s</string></dict>' "${n}" "${state}"
+    done
+    echo '</array></dict></plist>'
+  } >"${T_STATE}/tm.plist"
 }
 
 # t_stub_lsof: prints $T_STATE/lsof.out (the -F p output) and exits 1 when it is empty.

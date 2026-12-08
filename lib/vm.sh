@@ -365,6 +365,7 @@ cmd_status() {
   fi
 
   lock_report || problems=1
+  if declare -F snapshot_status >/dev/null; then snapshot_status || problems=1; fi
 
   if [ "${status}" = "Running" ]; then
     _data_ready; rc=$?

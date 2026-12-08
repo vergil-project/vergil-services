@@ -20,7 +20,9 @@ checks=(
   check-hosts
   check-lock
   check-runner
+  check-snapshot
   check-template
+  check-upgrade
   check-validator-list
 )
 # --- END checks ---
