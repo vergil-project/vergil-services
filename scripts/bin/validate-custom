@@ -13,8 +13,10 @@ fail=0
 
 # --- BEGIN checks ---
 checks=(
+  check-bootstrap
   check-config
   check-disk
+  check-forgejo-stack
   check-hosts
   check-lock
   check-template

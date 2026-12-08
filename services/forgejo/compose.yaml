@@ -1,0 +1,57 @@
+# The Forgejo and Postgres stack of the services VM, run by `nerdctl compose` on the VM's
+# rootful (system) containerd. lib/forgejo.sh copies this file and compose.env (the images
+# from versions.env, FORGE_PORT and SERVICES_ADDRESS) to /etc/services/forgejo/ in the VM
+# on every `up`. Mounts, users and environment are the ones
+# docs/decisions/0001-bootstrap-spike.md (SERVICE_RUNTIME) records.
+#
+# No file here carries a password or a trust method: Postgres reads its password only from
+# the db_password secret, through POSTGRES_PASSWORD_FILE. Forgejo cannot read its database
+# password from a file, so `bin/services bootstrap` writes it into app.ini on the data disk.
+#
+# The packet filter in the VM template, not these declarations, is the network boundary.
+
+name: forgejo
+
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:?POSTGRES_IMAGE is set by lib/forgejo.sh from versions.env}
+    container_name: postgres
+    restart: always
+    environment:
+      POSTGRES_USER: forgejo
+      POSTGRES_DB: forgejo
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    volumes:
+      - /srv/services/postgres:/var/lib/postgresql/data
+      - /srv/services/forgejo/secrets/db_password:/run/secrets/db_password:ro
+    networks:
+      - forge-internal
+
+  forgejo:
+    image: ${FORGEJO_IMAGE:?FORGEJO_IMAGE is set by lib/forgejo.sh from versions.env}
+    container_name: forgejo
+    restart: always
+    depends_on:
+      - postgres
+    environment:
+      GITEA_APP_INI: /etc/forgejo/app.ini
+    volumes:
+      - /srv/services/forgejo/data:/var/lib/gitea
+      - /srv/services/forgejo/conf:/etc/forgejo
+      - /srv/services/forgejo/secrets:/run/forgejo-secrets:ro
+    # Forgejo's one published port, on exactly two addresses: the VM's shared-network
+    # address (the agent VMs, the runner and its jobs) and the VM's own loopback (the Mac's
+    # forward). Never 0.0.0.0, never port 80.
+    ports:
+      - "${SERVICES_ADDRESS:?SERVICES_ADDRESS is set by lib/forgejo.sh}:${FORGE_PORT:?FORGE_PORT is set by lib/forgejo.sh}:${FORGE_PORT}"
+      - "127.0.0.1:${FORGE_PORT}:${FORGE_PORT}"
+    networks:
+      - forge-internal
+      - forge-front
+
+networks:
+  # Forgejo <-> Postgres only; nothing on it has a route out.
+  forge-internal:
+    internal: true
+  # Carries Forgejo's published port.
+  forge-front: {}

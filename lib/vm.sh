@@ -5,7 +5,8 @@
 
 SERVICES_ROOT="${SERVICES_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 SNAPSHOT_MARKER=".vrg-services-snapshot"
-APP_INI="/srv/services/forgejo/conf/app.ini"
+DATA_ROOT="/srv/services"                      # the data disk's mountpoint inside the VM
+APP_INI="${DATA_ROOT}/forgejo/conf/app.ini"
 SHARED_IF="eth0"
 
 # --- the lifecycle lock -----------------------------------------------------------
@@ -205,8 +206,8 @@ vm_recreate() {
 }
 
 # --- the stack hooks --------------------------------------------------------------
-# lib/forgejo.sh (task 3) defines forgejo_stack_up and forgejo_stack_down. Until then the
-# commands say so rather than pretend.
+# lib/forgejo.sh defines forgejo_stack_up and forgejo_stack_down. Where it is not sourced
+# the commands say so rather than pretend.
 
 # stack_up: start the services whose data exists. Exit 0 and prints nothing more than a
 # notice when no stack is defined yet.
@@ -272,14 +273,21 @@ cmd_up() {
   echo "the ${SERVICES_VM} VM and its stack are up; the forge is ${FORGE_NAME}:${FORGE_PORT}"
 }
 
-# cmd_down: stop the VM.
+# cmd_down: stop the stack cleanly, so Postgres shuts down first, then the VM. A stack that
+# will not stop leaves the VM running: stopping it under a running database is the unclean
+# stop the data disk's recovery exists for, and not one down chooses.
 cmd_down() {
   local status
   status="$(vm_status)" || return 1
   case "${status}" in
     "") echo "the ${SERVICES_VM} instance does not exist; nothing to stop" ;;
     Stopped) echo "the ${SERVICES_VM} VM is already stopped" ;;
-    *) limactl stop "${SERVICES_VM}" || { err "limactl stop ${SERVICES_VM} failed"; return 1; } ;;
+    *)
+      if [ "${status}" = "Running" ]; then
+        stack_down || { err "the stack did not stop; the ${SERVICES_VM} VM is still running"; return 1; }
+      fi
+      limactl stop "${SERVICES_VM}" || { err "limactl stop ${SERVICES_VM} failed"; return 1; }
+      ;;
   esac
 }
 

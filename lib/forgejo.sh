@@ -1,0 +1,314 @@
+#!/usr/bin/env bash
+# lib/forgejo.sh - the Forgejo and Postgres stack: the first bootstrap, the data disk's
+# owners and modes, and the stack's start and stop. Sourced by bin/services after
+# lib/vm.sh. Runs on the Mac under Bash 5; everything inside the services VM runs as a
+# script sent to `sudo bash -s` there, so no secret is ever an argument or output on the
+# Mac.
+
+FORGEJO_STACK_DIR="/etc/services/forgejo"      # the stack's files inside the VM
+FORGEJO_COMPOSE_PROJECT="forgejo"
+FORGEJO_CONTAINER="forgejo"                    # container_name in compose.yaml
+# The data disk's device inside the VM: the guest has no serial or by-id name, so the by-path
+# name of the first additional disk (docs/decisions/0001-bootstrap-spike.md, DATA_DISK).
+DATA_DEV="/dev/disk/by-path/virtio-pci-0000:00:07.0"
+DATA_LABEL_MAX=16                              # ext4 labels hold 16 characters at most
+
+# The owner, group and mode of every path the containers read or write on the data disk,
+# relative to DATA_ROOT ("." is DATA_ROOT itself): the record's DATA_DISK owner and mode
+# table, which is the one place these are written. Nothing grants the group anything.
+# Inside the VM, gid 1000 is the Lima login user's group and gid 999 is systemd-journal.
+OWNERSHIP_TABLE=(
+  ".|0|0|755"
+  "forgejo|1000|1000|700"
+  "forgejo/data|1000|1000|700"
+  "forgejo/conf|1000|1000|700"
+  "forgejo/conf/app.ini|1000|1000|600"
+  "forgejo/secrets|0|0|711"
+  "forgejo/secrets/secret_key|1000|1000|400"
+  "forgejo/secrets/internal_token|1000|1000|400"
+  "forgejo/secrets/jwt_secret|1000|1000|400"
+  "forgejo/secrets/db_password|999|999|400"
+  "forgejo/secrets/runner_secret|0|0|400"
+  "postgres|999|999|700"
+)
+
+# --- the pins ---------------------------------------------------------------------
+
+# forgejo_versions_load: set FORGEJO_IMAGE, POSTGRES_IMAGE and RUNNER_IMAGE from
+# services/forgejo/versions.env (KEY=VALUE lines; read, never sourced). Each must be
+# <image>:<tag>@sha256:<64 hex>: a tag alone, or latest, is refused.
+forgejo_versions_load() {
+  # shellcheck disable=SC2034 # RUNNER_IMAGE is read by the runner task
+  local file="${SERVICES_ROOT}/services/forgejo/versions.env" line key value
+  FORGEJO_IMAGE="" POSTGRES_IMAGE="" RUNNER_IMAGE=""
+  [ -f "${file}" ] || { err "${file} does not exist"; return 1; }
+  while IFS= read -r line || [ -n "${line}" ]; do
+    case "${line}" in "" | "#"*) continue ;; esac
+    [[ "${line}" =~ ^([A-Z_]+)=(.*)$ ]] || { err "${file}: not a KEY=VALUE line: ${line}"; return 1; }
+    key="${BASH_REMATCH[1]}"
+    value="${BASH_REMATCH[2]}"
+    [[ "${value}" =~ ^[a-z0-9][a-z0-9./_-]*:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$ ]] \
+      || { err "${file}: ${key} must be <image>:<tag>@sha256:<digest>, got '${value}'"; return 1; }
+    case "${key}" in
+      FORGEJO_IMAGE | POSTGRES_IMAGE | RUNNER_IMAGE) printf -v "${key}" '%s' "${value}" ;;
+      *) err "${file}: unknown key '${key}'"; return 1 ;;
+    esac
+  done <"${file}"
+  [ -n "${FORGEJO_IMAGE}" ] && [ -n "${POSTGRES_IMAGE}" ] && [ -n "${RUNNER_IMAGE}" ] \
+    || { err "${file} must pin FORGEJO_IMAGE, POSTGRES_IMAGE and RUNNER_IMAGE"; return 1; }
+}
+
+# --- running things inside the VM -------------------------------------------------
+
+# _vm_script: run the script on stdin as root inside the VM.
+_vm_script() { limactl shell "${SERVICES_VM}" -- sudo bash -s; }
+
+# _vm_var <name> <value>: a shell assignment of the value, safely quoted, for a script.
+_vm_var() { printf '%s=%q\n' "$1" "$2"; }
+
+# _vm_ownership_table: the table as the lines a script reads.
+_vm_ownership_table() { printf '%s\n' "${OWNERSHIP_TABLE[@]}"; }
+
+# --- apply_ownership --------------------------------------------------------------
+
+# apply_ownership: set, inside the VM, the owner, group and mode of every path the table
+# names, and nothing below them: the services own what is inside data/ and postgres/. A
+# path that is missing is an error. Called by bootstrap; the restore test checks its result.
+apply_ownership() {
+  {
+    echo 'set -euo pipefail'
+    _vm_var root "${DATA_ROOT}"
+    cat <<'VM_SCRIPT'
+main() {
+  local rel uid gid mode path
+  while IFS='|' read -r rel uid gid mode; do
+    path="${root}"
+    [ "${rel}" = "." ] || path="${root}/${rel}"
+    [ -e "${path}" ] || { echo "services: ${path} does not exist; cannot set its owner" >&2; return 1; }
+    chown "${uid}:${gid}" "${path}"
+    chmod "${mode}" "${path}"
+  done <<'TABLE'
+VM_SCRIPT
+    _vm_ownership_table
+    printf '%s\n' 'TABLE' '}' 'main'
+  } | _vm_script || { err "setting the owners and modes on ${DATA_ROOT} failed"; return 1; }
+}
+
+# --- bootstrap --------------------------------------------------------------------
+
+# _render_app_ini: app.ini.tmpl with FORGE_PORT filled in. The database password is filled
+# in inside the VM, from the generated db_password, and never reaches the Mac.
+_render_app_ini() {
+  local tmpl="${SERVICES_ROOT}/services/forgejo/app.ini.tmpl" content
+  [ -f "${tmpl}" ] || { err "${tmpl} does not exist"; return 1; }
+  content="$(cat "${tmpl}")" || { err "cannot read ${tmpl}"; return 1; }
+  case "${content}" in *APP_INI_TEMPLATE*) err "${tmpl} holds the here-document's terminator"; return 1 ;; esac
+  printf '%s\n' "${content//@@FORGE_PORT@@/${FORGE_PORT}}"
+}
+
+# _bootstrap_probe_disk <disk>: exit 0 when the data disk is blank and may be formatted. Exit
+# 1, before any mkfs, when blkid finds a signature (whatever the file system holds) or fails.
+_bootstrap_probe_disk() {
+  local disk="$1" rc=0
+  limactl shell "${SERVICES_VM}" -- sudo blkid -p "${DATA_DEV}" >/dev/null || rc=$?
+  case "${rc}" in
+    2) return 0 ;;
+    0) err "the data disk ${disk} already carries a file system; bootstrap creates new data only"; return 1 ;;
+    *) err "blkid -p ${DATA_DEV} failed inside the ${SERVICES_VM} VM (exit ${rc}); nothing was formatted"; return 1 ;;
+  esac
+}
+
+# _bootstrap_format <disk>: format the blank disk and mount it at DATA_ROOT, with chattr +i
+# set on the empty mountpoint first, so nothing lands on the VM's own disk while the disk
+# is not mounted. Refuses a mountpoint that is mounted, holds anything, or holds secrets.
+_bootstrap_format() {
+  {
+    echo 'set -euo pipefail'
+    _vm_var root "${DATA_ROOT}"
+    _vm_var dev "${DATA_DEV}"
+    _vm_var label "$1"
+    cat <<'VM_SCRIPT'
+main() {
+  if [ -e "${root}/forgejo/secrets" ]; then
+    echo "services: ${root}/forgejo/secrets already exists; bootstrap generates the instance secrets once and never regenerates them" >&2
+    return 1
+  fi
+  if mountpoint -q "${root}"; then
+    echo "services: ${root} is already mounted; bootstrap formats and mounts a blank disk only" >&2
+    return 1
+  fi
+  mkdir -p "${root}"
+  if [ -n "$(ls -A "${root}")" ]; then
+    echo "services: ${root} holds files on the VM's own disk; bootstrap mounts the data disk over an empty directory only" >&2
+    return 1
+  fi
+  chattr +i "${root}"
+  mkfs.ext4 -q -L "${label}" -E assume_storage_prezeroed=1 "${dev}"
+  mount "${root}"
+  mountpoint -q "${root}" || { echo "services: ${root} is not mounted after mkfs and mount" >&2; return 1; }
+}
+main
+VM_SCRIPT
+  } | _vm_script || { err "formatting and mounting the data disk failed"; return 1; }
+}
+
+# _bootstrap_generate: inside the VM, make forgejo/ and postgres/, generate the five
+# instance secrets (never printed, never an argument) and render app.ini from the template
+# with the database password from db_password. The secrets are generated first and written
+# last, so a failed generation leaves nothing half made. Mode 0600, root's, until
+# apply_ownership gives each file its owner.
+_bootstrap_generate() {
+  local app_ini
+  app_ini="$(_render_app_ini)" || return 1
+  {
+    echo 'set -euo pipefail'
+    _vm_var root "${DATA_ROOT}"
+    _vm_var image "${FORGEJO_IMAGE}"
+    cat <<'VM_SCRIPT'
+gen() {
+  local value
+  value="$(nerdctl run --rm "${image}" forgejo generate secret "$1" </dev/null)" || return 1
+  [ -n "${value}" ] || return 1
+  printf '%s' "${value}"
+}
+main() {
+  local secrets="${root}/forgejo/secrets" name secret_key internal_token jwt_secret runner_secret db_password template
+  umask 077
+  mountpoint -q "${root}" || { echo "services: ${root} is not mounted" >&2; return 1; }
+  if [ -e "${secrets}" ]; then
+    echo "services: ${secrets} already exists; bootstrap generates the instance secrets once and never regenerates them" >&2
+    return 1
+  fi
+  secret_key="$(gen SECRET_KEY)" || { echo "services: generating SECRET_KEY failed" >&2; return 1; }
+  internal_token="$(gen INTERNAL_TOKEN)" || { echo "services: generating INTERNAL_TOKEN failed" >&2; return 1; }
+  jwt_secret="$(gen JWT_SECRET)" || { echo "services: generating JWT_SECRET failed" >&2; return 1; }
+  runner_secret="$(openssl rand -hex 20)" || { echo "services: generating the runner secret failed" >&2; return 1; }
+  db_password="$(openssl rand -hex 24)" || { echo "services: generating the database password failed" >&2; return 1; }
+  set -o noclobber
+  mkdir -p "${root}/forgejo/data" "${root}/forgejo/conf" "${secrets}" "${root}/postgres"
+  for name in secret_key internal_token jwt_secret runner_secret db_password; do
+    printf '%s\n' "${!name}" >"${secrets}/${name}"
+  done
+  template="$(cat <<'APP_INI_TEMPLATE'
+VM_SCRIPT
+    printf '%s\n' "${app_ini}"
+    cat <<'VM_SCRIPT'
+APP_INI_TEMPLATE
+)"
+  printf '%s\n' "${template//@@DB_PASSWD@@/${db_password}}" >"${root}/forgejo/conf/app.ini"
+}
+main
+VM_SCRIPT
+  } | _vm_script || { err "generating the instance secrets and app.ini failed"; return 1; }
+}
+
+# cmd_bootstrap: the first bootstrap of a data disk, run once per disk, under the lifecycle
+# lock the dispatcher takes. Needs no stack running. In order:
+#   1. records SERVICES_DATA_DISK as the active disk when none is recorded; creates and
+#      excludes the active disk when it does not exist, or checks it when it does;
+#   2. starts the VM, the disk attached and unmounted while it is blank;
+#   3. refuses, before any mkfs, a disk that carries any file system;
+#   4. formats and mounts it;
+#   5. generates the instance secrets and renders app.ini, inside the VM;
+#   6. sets every owner and mode (apply_ownership).
+# A bootstrap that fails after step 4 leaves a formatted disk that a second bootstrap
+# refuses: starting over is the manual erase the README describes.
+cmd_bootstrap() {
+  local disk rc status
+  forgejo_versions_load || return 1
+
+  # 1. the disk
+  if [ -e "$(_active_disk_file)" ]; then disk="$(active_disk)" || return 1; else disk="${SERVICES_DATA_DISK}"; fi
+  if [ "${#disk}" -gt "${DATA_LABEL_MAX}" ]; then
+    err "the data disk name '${disk}' is ${#disk} characters; it is also the file system's label, which holds ${DATA_LABEL_MAX} characters at most"
+    return 1
+  fi
+  [ -e "$(_active_disk_file)" ] || active_disk_set "${disk}" || return 1
+  disk_exists "${disk}"; rc=$?
+  case "${rc}" in
+    0) disk_check "${disk}" || return 1 ;;
+    1)
+      limactl disk create "${disk}" --size "${SERVICES_DATA_DISK_SIZE}" --format raw \
+        || { err "limactl disk create ${disk} failed"; return 1; }
+      cmd_exclude_disk "${disk}" || return 1
+      ;;
+    *) return 1 ;;
+  esac
+
+  # 2. the VM
+  status="$(vm_status)" || return 1
+  if [ -z "${status}" ]; then
+    vm_recreate || return 1
+    status="Stopped"
+  else
+    attached_check || return 1
+  fi
+  if [ "${status}" != "Running" ]; then
+    limactl start --tty=false "${SERVICES_VM}" || { err "limactl start ${SERVICES_VM} failed"; return 1; }
+  fi
+
+  # 3 and 4. the file system
+  _bootstrap_probe_disk "${disk}" || return 1
+  _bootstrap_format "${disk}" || { _bootstrap_failed "${disk}"; return 1; }
+
+  # 5 and 6. the data
+  _bootstrap_generate || { _bootstrap_failed "${disk}"; return 1; }
+  apply_ownership || { _bootstrap_failed "${disk}"; return 1; }
+  echo "bootstrap finished: ${disk} is formatted, mounted at ${DATA_ROOT} and holds the instance secrets; run bin/services up next"
+}
+
+_bootstrap_failed() {
+  err "bootstrap failed after the data disk $1 was formatted; a second bootstrap refuses a disk that carries a file system, so starting over is the manual erase the README describes"
+}
+
+# --- the stack --------------------------------------------------------------------
+
+# _compose <args...>: nerdctl compose on the stack's files inside the VM.
+_compose() {
+  limactl shell "${SERVICES_VM}" -- sudo nerdctl compose \
+    --project-name "${FORGEJO_COMPOSE_PROJECT}" \
+    --file "${FORGEJO_STACK_DIR}/compose.yaml" \
+    --env-file "${FORGEJO_STACK_DIR}/compose.env" "$@"
+}
+
+# _vm_put <path in the VM> <file on the Mac>: copy the file into the VM, mode 0644.
+_vm_put() {
+  limactl shell "${SERVICES_VM}" -- sudo tee "$1" <"$2" >/dev/null || { err "cannot write $1 inside the ${SERVICES_VM} VM"; return 1; }
+}
+
+# forgejo_stack_up: copy compose.yaml and compose.env (the pinned images, FORGE_PORT and
+# the services VM's address; no secret) into the VM and start the stack detached.
+forgejo_stack_up() {
+  local env_file
+  forgejo_versions_load || return 1
+  env_file="$(mktemp "${TMPDIR:-/tmp}/services-compose.XXXXXX")" || { err "cannot create a temporary file"; return 1; }
+  printf 'FORGEJO_IMAGE=%s\nPOSTGRES_IMAGE=%s\nFORGE_PORT=%s\nSERVICES_ADDRESS=%s\n' \
+    "${FORGEJO_IMAGE}" "${POSTGRES_IMAGE}" "${FORGE_PORT}" "${SERVICES_ADDRESS}" >"${env_file}"
+  limactl shell "${SERVICES_VM}" -- sudo mkdir -p "${FORGEJO_STACK_DIR}" || { rm -f "${env_file}"; err "cannot make ${FORGEJO_STACK_DIR} inside the ${SERVICES_VM} VM"; return 1; }
+  if ! _vm_put "${FORGEJO_STACK_DIR}/compose.yaml" "${SERVICES_ROOT}/services/forgejo/compose.yaml" \
+    || ! _vm_put "${FORGEJO_STACK_DIR}/compose.env" "${env_file}"; then
+    rm -f "${env_file}"
+    return 1
+  fi
+  rm -f "${env_file}"
+  _compose up -d || { err "nerdctl compose up failed"; return 1; }
+}
+
+# forgejo_stack_down: stop the stack cleanly (its containers stay, its data is untouched)
+# so Postgres shuts down before the VM does. Nothing to do before the first `up`.
+forgejo_stack_down() {
+  local rc=0
+  limactl shell "${SERVICES_VM}" -- sudo test -f "${FORGEJO_STACK_DIR}/compose.yaml" || rc=$?
+  case "${rc}" in
+    0) ;;
+    1) return 0 ;;
+    *) err "cannot look for ${FORGEJO_STACK_DIR}/compose.yaml inside the ${SERVICES_VM} VM (exit ${rc})"; return 1 ;;
+  esac
+  _compose stop || { err "nerdctl compose stop failed"; return 1; }
+}
+
+# forgejo_exec <args...>: run `forgejo <args>` inside the Forgejo container, as the user the
+# image runs it as (git, uid 1000). Used by the accounts and the runner's registration.
+forgejo_exec() {
+  limactl shell "${SERVICES_VM}" -- sudo nerdctl exec "${FORGEJO_CONTAINER}" forgejo "$@"
+}
