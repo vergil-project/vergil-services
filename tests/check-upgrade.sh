@@ -52,6 +52,8 @@ fresh() {
   printf 'p5555\ncjlimactl\n' >"${T_STATE}/lsof.out"
   mkdir -p "${T_VM}/etc/services/forgejo"
   : >"${T_VM}/etc/services/forgejo/compose.yaml"
+  mkdir -p "${T_VM}/srv/services/forgejo/secrets"
+  printf "0123456789abcdef0123456789abcdef01234567\n" >"${T_VM}/srv/services/forgejo/secrets/runner_secret"
   touch "${T_STATE}/appini"
   t_tm_plist Encrypted
   running "${FORGEJO_PIN}" "${POSTGRES_PIN}"

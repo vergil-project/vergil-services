@@ -78,6 +78,8 @@ fresh() {
   printf 'p5555\ncjlimactl\n' >"${T_STATE}/lsof.out"
   mkdir -p "${T_VM}/etc/services/forgejo"
   : >"${T_VM}/etc/services/forgejo/compose.yaml"
+  mkdir -p "${T_VM}/srv/services/forgejo/secrets"
+  printf "0123456789abcdef0123456789abcdef01234567\n" >"${T_VM}/srv/services/forgejo/secrets/runner_secret"
   rm -f "${T_STATE}/appini"
   t_tm_plist Encrypted
 }
@@ -138,7 +140,7 @@ before "limactl stop services" "^shasum -a 256 ${DISKDIR}/datadisk" "backup hash
 before "^shasum -a 256 ${DISKDIR}/datadisk" "^cp ${DISKDIR}/datadisk ${SNAP_PATH}/datadisk" "backup hashes the source before the copy"
 before "^cp ${DISKDIR}/datadisk" "limactl start" "backup copies before it restarts the VM"
 before "limactl start" "^shasum -a 256 ${SNAP_PATH}/datadisk" "backup hashes the copy after the restart"
-t_expect_eq "$(grep -c '^cp ' "${T_LOG}")" "1" "backup copies the image once, with a plain cp"
+t_expect_eq "$(grep -c '^cp .*/datadisk ' "${T_LOG}")" "1" "backup copies the image once, with a plain cp"
 t_expect_no_out "warning" "an encrypted destination and a fresh snapshot print no warning"
 t_expect_test "the VM is running again" "$(grep -c '"status":"Running"' "${T_STATE}/instances.json")" -eq 1
 
@@ -441,7 +443,7 @@ t_expect_out "warning: the snapshot directory ${SNAPDIR} is excluded from Time M
 t_run "cd '${T_ROOT}' && grep -rn 'disk delete' lib bin | grep -v -e '^[^:]*:[0-9]*:[[:space:]]*#'"
 t_expect_rc 1 "no file in lib/ or bin/ runs limactl disk delete"
 t_run "cd '${T_ROOT}' && grep -rlE 'rm +-[a-zA-Z]*r' lib bin | sort | tr '\\n' ' '"
-t_expect_eq "${T_OUT}" "lib/snapshot.sh lib/vm.sh " "only the lock and the snapshot library remove directories"
+t_expect_eq "${T_OUT}" "lib/runner.sh lib/snapshot.sh lib/vm.sh " "only the lock, the runner's temporary directory and the snapshot library remove directories"
 t_run "cd '${T_ROOT}' && awk '/^[a-z_]+\\(\\) *\\{/ { fn = \$1 } /rm +-[a-zA-Z]*r/ && !/^[[:space:]]*#/ { print fn }' lib/snapshot.sh | sort -u | tr '\\n' ' '"
 t_expect_eq "${T_OUT}" "_snapshot_discard() " "the only rm -r of a snapshot directory is _snapshot_discard"
 t_run "cd '${T_ROOT}' && awk '/^[a-z_]+\\(\\) *\\{/ { fn = \$1 } /_snapshot_discard[ \"]/ && !/_snapshot_discard\\(\\)/ && !/^[[:space:]]*#/ { print fn }' lib/*.sh bin/services | sort -u | tr '\\n' ' '"
