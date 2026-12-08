@@ -9,6 +9,9 @@
 # from a config on its stdin (curl -K -), and the config is fed by the printf builtin. A
 # password or token lives in a plain shell variable, never exported, for the run only.
 
+# shellcheck disable=SC2034 # the session and reply globals below are read by the other libraries
+# and bin/services, which shellcheck cannot see file by file.
+
 # The fixed prefix of every throwaway administrator this CLI makes, so a run can find and
 # delete the ones an earlier run left (forge_api_leftovers_remove).
 FORGE_SETUP_PREFIX="vrg-setup-"
@@ -19,12 +22,12 @@ FORGE_API_TIMEOUT=60
 # still deletes it.
 FORGE_SESSION_USER=""
 FORGE_SESSION_TOKEN=""
-FORGE_SESSION_PASSWORD=""
+FORGE_SESSION_CREDENTIAL=""
 # The last forge_api call's HTTP status and reply body.
 FORGE_API_STATUS=""
 FORGE_API_BODY=""
 # The password forge_user_create generated, for the caller to read at once.
-FORGE_CREATED_PASSWORD=""
+FORGE_CREATED_CREDENTIAL=""
 # The EXIT command the session displaced (lifecycle_lock's unlock), run after the deletion.
 FORGE_API_PREV_EXIT=""
 
@@ -42,7 +45,7 @@ _curl_quote() {
 # escaped: the values the CLI sends are plain names and check contexts, validated before.
 _json_str() {
   case "$1" in
-    *$'\n'* | *$'\t'* | *'"'* | *'\'*) err "'$1' cannot be sent as a JSON string"; return 1 ;;
+    *$'\n'* | *$'\t'* | *\"* | *\\*) err "'$1' cannot be sent as a JSON string"; return 1 ;;
   esac
   printf '"%s"' "$1"
 }
@@ -182,17 +185,17 @@ forge_api() {
 
 # forge_user_create <name> [<forgejo create flags>...]: create an account with a generated
 # password. The password is read from the CLI's one output line and left in
-# FORGE_CREATED_PASSWORD, for the caller to print or drop; it is never printed here. Any other
+# FORGE_CREATED_CREDENTIAL, for the caller to print or drop; it is never printed here. Any other
 # output is an error, and the output is not shown, since it may carry the password.
 forge_user_create() {
   local name="$1" out re="^generated random password is '([^']{16,})'$"
   shift
-  FORGE_CREATED_PASSWORD=""
+  FORGE_CREATED_CREDENTIAL=""
   out="$(forgejo_exec admin user create --username "${name}" --email "${name}@${FORGE_API_EMAIL_DOMAIN}" \
     --random-password --random-password-length 32 "$@")" \
     || { err "forgejo admin user create ${name} failed"; return 1; }
   if [[ "${out}" =~ ${re} ]]; then
-    FORGE_CREATED_PASSWORD="${BASH_REMATCH[1]}"
+    FORGE_CREATED_CREDENTIAL="${BASH_REMATCH[1]}"
   else
     err "forgejo admin user create ${name} printed a line that is not its generated password; no password was read"
     return 1
@@ -234,7 +237,7 @@ _forge_api_on_exit() {
 # forge_api_session: open a session with one throwaway administrator: create it with a
 # generated password, mint its token (the only token a setup run mints for an administrator),
 # and arm the cleanup. The token goes to FORGE_SESSION_TOKEN; the password to
-# FORGE_SESSION_PASSWORD. Returns 1, after deleting the account, on any failure.
+# FORGE_SESSION_CREDENTIAL. Returns 1, after deleting the account, on any failure.
 forge_api_session() {
   local name tok
   [ -z "${FORGE_SESSION_USER}" ] || { err "a throwaway administrator's session is already open"; return 1; }
@@ -245,8 +248,8 @@ forge_api_session() {
     forge_api_end
     return 1
   fi
-  FORGE_SESSION_PASSWORD="${FORGE_CREATED_PASSWORD}"
-  FORGE_CREATED_PASSWORD=""
+  FORGE_SESSION_CREDENTIAL="${FORGE_CREATED_CREDENTIAL}"
+  FORGE_CREATED_CREDENTIAL=""
   tok="$(forgejo_exec admin user generate-access-token -u "${name}" --token-name "${FORGE_SETUP_PREFIX}token" --scopes all --raw)" \
     || { err "cannot mint the token of the throwaway administrator ${name}"; forge_api_end; return 1; }
   [[ "${tok}" =~ ^[0-9a-f]{40}$ ]] \
@@ -262,7 +265,7 @@ forge_api_end() {
   [ -n "${name}" ] || return 0
   FORGE_SESSION_USER=""
   FORGE_SESSION_TOKEN=""
-  FORGE_SESSION_PASSWORD=""
+  FORGE_SESSION_CREDENTIAL=""
   if ! forgejo_exec admin user delete --username "${name}" >/dev/null; then
     err "cannot delete the throwaway administrator ${name}; delete it with: forgejo admin user delete --username ${name}"
     return 1

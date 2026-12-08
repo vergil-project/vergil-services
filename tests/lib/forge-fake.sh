@@ -221,6 +221,15 @@ esac
 EOF
 }
 
+# forge_fake_throwaways: the number of throwaway administrators the fake forge holds.
+forge_fake_throwaways() {
+  local f n=0
+  for f in "${T_STATE}/forge/users"/vrg-setup-*; do
+    [ -e "${f}" ] && n=$((n + 1))
+  done
+  echo "${n}"
+}
+
 # forge_fake_reset: an empty forge, a clean log, and no token file from an earlier run.
 forge_fake_reset() {
   rm -rf "${T_STATE}/forge" "${HOME}/.config/vergil/forge"

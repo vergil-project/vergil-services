@@ -45,9 +45,9 @@ _setup_user_ensure() {
   fi
   forge_user_create "${name}" "$@" || return 1
   if [ "${show}" = show ]; then
-    echo "the generated password for ${name}, shown once, is: ${FORGE_CREATED_PASSWORD}"
+    echo "the generated password for ${name}, shown once, is: ${FORGE_CREATED_CREDENTIAL}"
   fi
-  FORGE_CREATED_PASSWORD=""
+  FORGE_CREATED_CREDENTIAL=""
   echo "created the account ${name}"
 }
 

@@ -64,7 +64,7 @@ t_expect_eq "$(grep -o '"required_approvals":0' <<<"${main_body}${dev_body}" | w
 t_expect_test "the tag protection covers every tag and names the release team" -n "$(logged 'POST /repos/home/playground/tag_protections' | grep -F '"name_pattern":"*"' | grep -F '"whitelist_teams":["release"]' || true)"
 t_expect_test "the tag protection names no user" -n "$(logged 'POST /repos/home/playground/tag_protections' | grep -F '"whitelist_usernames":[]' || true)"
 t_expect_log "curl POST /repos/home/playground/tag_protections as=vrg-setup-" "the tag protection is set through the throwaway administrator"
-t_expect_test "the throwaway is deleted after the run" -z "$(ls "${S}/users" 2>/dev/null | grep '^vrg-setup-' || true)"
+t_expect_eq "$(forge_fake_throwaways)" "0" "the throwaway is deleted after the run"
 t_expect_log "admin user delete --username vrg-setup-" "the session ends with forgejo admin user delete"
 t_expect_eq "$(grep -c 'as=forge-admin' "${T_LOG}" || true)" "0" "no call uses the admin account's token"
 
@@ -97,7 +97,7 @@ echo 's/"whitelist_teams":\["release"\]/"whitelist_teams":[]/' >"${S}/tamper"
 protect "playground --require-check '${CTX}'"
 t_expect_rc 1 "a tag read-back that differs exits 1"
 t_expect_out "whitelist_teams" "the failure names the tag field"
-t_expect_test "the throwaway is deleted after a failed read-back" -z "$(ls "${S}/users" 2>/dev/null | grep '^vrg-setup-' || true)"
+t_expect_eq "$(forge_fake_throwaways)" "0" "the throwaway is deleted after a failed read-back"
 rm -f "${S}/tamper"
 
 t_summary
