@@ -62,7 +62,7 @@ is_locked_command() {
 }
 
 usage() {
-  echo "usage: bin/services <bootstrap|up|down|status|rebuild|exclude-disk [<disk>]|backup [--pre-upgrade]|verify <snapshot>|restore <snapshot> <new disk>|upgrade|setup-accounts|protect-repo <repo> --require-check <context>...>" >&2
+  echo "usage: bin/services <bootstrap|up|down|status|rebuild|exclude-disk [<disk>]|backup [--pre-upgrade]|verify <snapshot>|restore <snapshot> <new disk>|upgrade|setup-accounts|protect-repo <repo> --require-check <context>...|rotate-agent-token|revoke-agent-token>" >&2
 }
 
 # --- the forge's accounts and protection (plan task 4) ---------------------------------
@@ -165,6 +165,38 @@ cmd_protect_repo() {
   forge_api_end
 }
 
+
+# --- the agent token (plan task 4; scope comment 7527151136) ---------------------------
+
+# cmd_rotate_agent_token: delete every agent-user token on the forge, then mint a new one and write
+# its file. The old tokens are deleted before the new file is written, so a failure before the write
+# leaves the old file as it was. Also the remedy after a data reset or a restore, and it works with
+# no file or with the forge holding none. Takes no arguments.
+cmd_rotate_agent_token() {
+  local file
+  [ "$#" -eq 0 ] || { err "rotate-agent-token takes no arguments"; return 2; }
+  file="$(agent_token_file)"
+  forge_api_session || return 1
+  forge_token_delete_all "${FORGE_AGENT_USER}" || return 1
+  agent_token_mint "${file}" || return 1
+  FORGE_AGENT_TOKEN=""
+  forge_api_end || return 1
+  echo "rotated the agent token: deleted ${FORGE_TOKENS_DELETED} token(s) of ${FORGE_AGENT_USER} and wrote ${file}"
+}
+
+# cmd_revoke_agent_token: delete every agent-user token on the forge and remove the token file. It
+# mints nothing: the agent VMs then hold a token the forge refuses until rotate-agent-token runs.
+# Takes no arguments.
+cmd_revoke_agent_token() {
+  local file
+  [ "$#" -eq 0 ] || { err "revoke-agent-token takes no arguments"; return 2; }
+  file="$(agent_token_file)"
+  forge_api_session || return 1
+  forge_token_delete_all "${FORGE_AGENT_USER}" || return 1
+  rm -f -- "${file}" || { err "cannot remove ${file}"; return 1; }
+  forge_api_end || return 1
+  echo "revoked the agent token: deleted ${FORGE_TOKENS_DELETED} token(s) of ${FORGE_AGENT_USER} and removed ${file}; the agent VMs now hold a token the forge refuses until bin/services rotate-agent-token runs"
+}
 
 main() {
   local command="${1:-}" fn rc
