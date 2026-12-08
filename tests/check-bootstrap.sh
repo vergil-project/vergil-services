@@ -274,7 +274,7 @@ rm -rf "${HOME}/.config/vergil-services/lifecycle.lock"
 reset_state
 t_run "'${SVC}' bootstrap"
 t_expect_rc 0 "bootstrap for the up and down checks succeeds"
-printf "p${T_HA_PID}\ncjlimactl\n" >"${T_STATE}/lsof.out"
+printf 'p%s\ncjlimactl\n' "${T_HA_PID}" >"${T_STATE}/lsof.out"
 : >"${T_LOG}"
 t_run "'${SVC}' up"
 t_expect_rc 0 "up after bootstrap succeeds"

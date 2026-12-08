@@ -222,7 +222,7 @@ reset_up() {
   rm -rf "${HOME}/.config/vergil-services/lifecycle.lock" "${HOME}/.config/vergil/services-hosts" "${T_STATE}/appini"
   t_run "${T_LIBS}; active_disk_set services-data"
   t_instances services Stopped services-data
-  printf "p${T_HA_PID}\ncjlimactl\n" >"${T_STATE}/lsof.out"
+  printf 'p%s\ncjlimactl\n' "${T_HA_PID}" >"${T_STATE}/lsof.out"
   echo 192.168.104.1 >"${T_STATE}/vm_address"
   printf '127.0.0.1 forge.home.arpa\n' >"${T_ETC_HOSTS}"
   t_write_config "FORGE_PORT=3300"

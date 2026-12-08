@@ -28,6 +28,7 @@ t_stub_uv
 # shellcheck source=/dev/null
 source "${T_ROOT}/lib/config.sh"
 LK_PY="$(services_python)" || { echo "FAIL cannot find the managed Python"; exit 1; }
+export LK_PY INSTANCE_KEYS DISK_KEYS
 
 # scan_lima_keys <root>: print each problem as file:line, and exit 1 when there is one.
 scan_lima_keys() {
@@ -140,14 +141,17 @@ sys.exit(1 if problems else 0)
 PY
 }
 
-# set_result <command>...: run it, keeping its output and status for the t_expect helpers.
-set_result() {
-  T_OUT="$("$@" 2>&1)"
-  T_RC=$?
+# lk_run <function> <arguments>...: run the function of this check in a clean bash, as t_run
+# does, so its output and status are T_OUT and T_RC for the t_expect helpers.
+lk_run() {
+  local fn="$1" arg args=""
+  shift
+  for arg in "$@"; do args+=" $(printf '%q' "${arg}")"; done
+  t_run "$(declare -f "${fn}"); ${fn}${args}"
 }
 
 # --- the repository as it stands ---
-set_result scan_lima_keys "${T_ROOT}"
+lk_run scan_lima_keys "${T_ROOT}"
 t_expect_rc 0 "every limactl key read in lib/ and bin/ is one Lima 2.3.1 reports, and the old key is nowhere"
 
 # --- the scanner on synthetic trees: each bad read fails and names its line ---
@@ -159,33 +163,44 @@ make_tree() {
 }
 
 root="$(make_tree old-key)"
-printf '%s\n' 'x="$(printf "%s" "${out}" | json_select "${SERVICES_VM}" instanceDir)"' >"${root}/lib/bad.sh"
-set_result scan_lima_keys "${root}"
+cat >"${root}/lib/bad.sh" <<'SH'
+x="$(printf "%s" "${out}" | json_select "${SERVICES_VM}" instanceDir)"
+SH
+lk_run scan_lima_keys "${root}"
 t_expect_rc 1 "the scanner fails on a read of the old instance-directory key"
 t_expect_out "lib/bad.sh:1" "...and names the file and line"
 
 root="$(make_tree unknown-json-key)"
-printf '%s\n' 'x="$(printf "%s" "${out}" | json_select "${SERVICES_VM}" bogusKey)"' >"${root}/bin/bad"
-set_result scan_lima_keys "${root}"
+cat >"${root}/bin/bad" <<'SH'
+x="$(printf "%s" "${out}" | json_select "${SERVICES_VM}" bogusKey)"
+SH
+lk_run scan_lima_keys "${root}"
 t_expect_rc 1 "the scanner fails on a json_select read of a key Lima 2.3.1 does not report"
 t_expect_out "bin/bad:1" "...and names the file and line"
 
 root="$(make_tree unknown-record-key)"
-printf '%s\n' 'print(record.get("bogusKey"))' >"${root}/lib/py.sh"
-set_result scan_lima_keys "${root}"
+cat >"${root}/lib/py.sh" <<'SH'
+print(record.get("bogusKey"))
+SH
+lk_run scan_lima_keys "${root}"
 t_expect_rc 1 "the scanner fails on a record.get read of a key Lima 2.3.1 does not report"
 t_expect_out "lib/py.sh:1" "...and names the file and line"
 
 root="$(make_tree unreadable-path)"
-printf '%s\n' 'json_select "${SERVICES_VM}" "$path"' >"${root}/lib/var.sh"
-set_result scan_lima_keys "${root}"
+cat >"${root}/lib/var.sh" <<'SH'
+json_select "${SERVICES_VM}" "$path"
+SH
+lk_run scan_lima_keys "${root}"
 t_expect_rc 1 "the scanner fails on a json_select call whose path it cannot read"
 t_expect_out "lib/var.sh:1" "...and names the file and line"
 
 root="$(make_tree allowed-keys)"
-printf '%s\n' 'json_select "${SERVICES_VM}" config.additionalDisks.name' >"${root}/lib/ok.sh"
-printf '%s\n' 'json_select "${name}" dir || rc=$?' 'print(record.get("name"), record["hostAgentPID"])' >>"${root}/lib/ok.sh"
-set_result scan_lima_keys "${root}"
+cat >"${root}/lib/ok.sh" <<'SH'
+json_select "${SERVICES_VM}" config.additionalDisks.name
+json_select "${name}" dir || rc=$?
+print(record.get("name"), record["hostAgentPID"])
+SH
+lk_run scan_lima_keys "${root}"
 t_expect_rc 0 "the scanner passes reads of allowed keys and the nested config shape"
 
 # --- the records the stub helpers produce ---
@@ -194,13 +209,13 @@ t_instance_record services Stopped "" >>"${T_TMP}/instances.jsonl"
 t_instance_record services Stopped services-data "[]" >>"${T_TMP}/instances.jsonl"
 t_disk services-data
 t_disk services-data-r1
-set_result check_records "${INSTANCE_KEYS}" "name status dir hostAgentPID config" "${T_TMP}/instances.jsonl"
+lk_run check_records "${INSTANCE_KEYS}" "name status dir hostAgentPID config" "${T_TMP}/instances.jsonl"
 t_expect_rc 0 "every top-level key of the stub instance records is one Lima 2.3.1 reports"
-set_result check_records "${DISK_KEYS}" "name size dir" "${T_STATE}/disks.json"
+lk_run check_records "${DISK_KEYS}" "name size dir" "${T_STATE}/disks.json"
 t_expect_rc 0 "every key of the stub disk records is one Lima 2.3.1 reports"
 
 printf '%s\n' '{"name":"services","status":"Running","instanceDir":"/x","hostAgentPID":1,"config":{}}' >"${T_TMP}/old.jsonl"
-set_result check_records "${INSTANCE_KEYS}" "name status dir hostAgentPID config" "${T_TMP}/old.jsonl"
+lk_run check_records "${INSTANCE_KEYS}" "name status dir hostAgentPID config" "${T_TMP}/old.jsonl"
 t_expect_rc 1 "the record check fails on a stub record with the old instance-directory key"
 t_expect_out "instanceDir" "...and names the key"
 
