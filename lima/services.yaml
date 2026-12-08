@@ -1,0 +1,162 @@
+# The services VM: Ubuntu 24.04 arm64 under Lima, the home enterprise's one services host.
+# Written from docs/decisions/0001-bootstrap-spike.md. Not used as it is: vm_recreate
+# (lib/vm.sh) fills the placeholders, each written between two pairs of at signs, from the
+# configuration and the active data disk and creates the instance from the result. Every
+# placeholder in a YAML value position is a quoted string here, so this file is valid
+# YAML as it stands.
+
+vmType: "vz"
+arch: "aarch64"
+
+# FOOTPRINT: stated, never Lima's defaults.
+cpus: 2
+memory: "4GiB"
+disk: "20GiB"
+
+images:
+  - location: "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-arm64.img"
+    arch: "aarch64"
+
+# The services VM mounts nothing of the Mac.
+mounts: []
+
+# SERVICE_RUNTIME: Forgejo and Postgres run on rootful (system) containerd.
+containerd:
+  system: true
+  user: false
+
+# NETWORK_MODE: Lima's user-v2, no bridged mode and no root-installed helper. The MAC is
+# pinned (a locally administered, unicast address) so the VM's address does not depend on
+# Lima's derivation or on which Mac runs it; see the README.
+networks:
+  - lima: "user-v2"
+    macAddress: "02:76:72:67:73:01"
+
+# DATA_DISK: the active disk, attached with Lima's formatting off. The provisioning below
+# mounts it at /srv/services; bootstrap formats it, only when it carries no file system.
+additionalDisks:
+  - name: "@@ACTIVE_DISK@@"
+    format: false
+    mount: false
+
+# RESOLUTION: the one forward is the Forgejo rule, the Mac's loopback to the guest's
+# loopback. The second rule turns off every other automatic forward.
+portForwards:
+  - guestIP: "127.0.0.1"
+    guestPort: "@@FORGE_PORT@@"
+    hostIP: "127.0.0.1"
+    hostPort: "@@FORGE_PORT@@"
+  - guestIP: "0.0.0.0"
+    guestIPMustBeZero: false
+    proto: "any"
+    guestPortRange: [1, 65535]
+    ignore: true
+
+provision:
+  # The packet filter is the network boundary (FIREWALL): one nftables ruleset loaded at
+  # boot by nftables.service, in place of Ubuntu's default file that starts with a
+  # flush of the whole ruleset, and before containerd starts.
+  - mode: system
+    script: |
+      #!/usr/bin/env bash
+      set -eu
+      cat > /etc/services.nft <<'NFT'
+      define SHARED_IF = "eth0"          # user-v2, the shared VM network
+      define SHARED_ADDR = @@SERVICES_ADDRESS@@ # SERVICES_ADDRESS
+      define LIMA_GW = 192.168.104.2     # Lima's management path (SSH) source; also host.lima.internal
+      define FORGE_PORT = @@FORGE_PORT@@
+      define JOB_UID = 2000              # user "runner": rootless podman jobs and the runner daemon
+
+      table inet services_fw
+      delete table inet services_fw
+
+      table inet services_fw {
+        set svc_nets { type ipv4_addr; flags interval; elements = { 10.4.0.0/16 } }   # nerdctl subnets
+        set private_nets { type ipv4_addr; flags interval;
+          elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
+                       172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } }
+
+        chain input {
+          type filter hook input priority filter - 10; policy accept;
+          iifname $SHARED_IF jump shared_in
+        }
+        chain shared_in {
+          ct state established,related accept
+          ip saddr $LIMA_GW tcp dport 22 accept           # Lima's management (limactl shell), keyed by source
+          udp sport 67 udp dport 68 accept                # DHCP on the shared network
+          icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept
+          tcp dport $FORGE_PORT accept
+          counter drop
+        }
+
+        chain forward {
+          type filter hook forward priority filter - 10; policy accept;
+          # The single exception: a connection DNATed to Forgejo's published port.
+          ip daddr @svc_nets ct status dnat ct original ip daddr $SHARED_ADDR ct original proto-dst $FORGE_PORT meta l4proto tcp accept
+          iifname $SHARED_IF ip daddr @svc_nets counter drop
+          iifname $SHARED_IF meta nfproto ipv6 counter drop
+        }
+
+        chain output {
+          type filter hook output priority filter - 10; policy accept;
+          meta skuid $JOB_UID jump job_out
+        }
+        chain job_out {
+          ct state established,related accept
+          # The same single exception, for the job runtime.
+          ip daddr @svc_nets ct status dnat ct original ip daddr $SHARED_ADDR ct original proto-dst $FORGE_PORT meta l4proto tcp accept
+          ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept  # systemd-resolved stub (image pulls)
+          ip daddr $LIMA_GW meta l4proto { tcp, udp } th dport 53 accept   # DNS through Lima's resolver
+          fib daddr type local counter drop                                # every port of the VM itself
+          ip daddr @private_nets counter drop                              # services, shared network, host.lima.internal, LAN
+          meta nfproto ipv6 counter drop
+          accept                                                           # the internet (images, actions)
+        }
+      }
+      NFT
+      printf 'include "/etc/services.nft"\n' > /etc/nftables.conf
+      mkdir -p /etc/systemd/system/containerd.service.d
+      cat > /etc/systemd/system/containerd.service.d/10-services-firewall.conf <<'UNIT'
+      [Unit]
+      After=nftables.service
+      Wants=nftables.service
+      UNIT
+      systemctl daemon-reload
+      systemctl enable nftables.service
+      systemctl restart nftables.service
+
+  # DATA_DISK: the by-path device name (the guest has no serial or by-id name), mounted at
+  # /srv/services with nofail so a VM whose disk holds no file system yet still boots, the
+  # empty mountpoint made immutable so nothing lands on the VM's own disk when the disk is
+  # not mounted. A blank disk (blkid exit 2) is left for bootstrap to format.
+  - mode: system
+    script: |
+      #!/usr/bin/env bash
+      set -eu
+      dev=/dev/disk/by-path/virtio-pci-0000:00:07.0
+      mkdir -p /srv/services
+      if ! mountpoint -q /srv/services; then
+        chattr +i /srv/services
+      fi
+      if ! grep -q ' /srv/services ' /etc/fstab; then
+        echo "/dev/disk/by-path/virtio-pci-0000:00:07.0 /srv/services ext4 defaults,noatime,nofail,x-systemd.device-timeout=30s 0 2" >> /etc/fstab
+      fi
+      systemctl daemon-reload
+      rc=0
+      blkid -p "${dev}" >/dev/null 2>&1 || rc=$?
+      case "${rc}" in
+        0) mountpoint -q /srv/services || mount /srv/services ;;
+        2) echo "no file system on ${dev} yet; bin/services bootstrap formats it" ;;
+        *) echo "blkid failed on ${dev} (exit ${rc})" >&2; exit 1 ;;
+      esac
+
+  # RESOLUTION: the services VM resolves the forge's name to its own shared address, at
+  # every boot, the same line services-hosts holds.
+  - mode: boot
+    script: |
+      #!/usr/bin/env bash
+      set -eu
+      grep -v '[[:space:]]forge\.home\.arpa\([[:space:]]\|$\)' /etc/hosts > /etc/hosts.services
+      echo "@@HOSTS_LINE@@" >> /etc/hosts.services
+      cat /etc/hosts.services > /etc/hosts
+      rm -f /etc/hosts.services
