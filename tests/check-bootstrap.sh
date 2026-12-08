@@ -2,7 +2,7 @@
 # tests/check-bootstrap.sh - the first bootstrap, apply_ownership, and `up` and `down` with
 # the stack (plan task 3; Review focus 2, 6, 12 and 17; GHSA-j5px-9xxr-7j24 for the
 # ownership). limactl, tmutil and every VM-side tool are stubs, the VM's /srv/services and
-# /etc/services a temporary directory (tests/lib/macos-stubs.sh), so what is shown here is
+# /etc/vergil-services a temporary directory (tests/lib/macos-stubs.sh), so what is shown here is
 # the commands bootstrap runs, their order and the files they leave; the formatting, the
 # mount and the containers run for the first time at D1.
 # shellcheck disable=SC2016,SC2088 # single quotes keep $(...) inert; a literal ~ is what identities.toml holds
@@ -18,7 +18,7 @@ LIBS="${T_LIBS}"
 FORGE_LIBS="${LIBS}; source '${T_ROOT}/lib/forgejo.sh'"
 DEV="/dev/disk/by-path/virtio-pci-0000:00:07.0"
 ROOT="${T_VM}/srv/services"
-STACK="${T_VM}/etc/services/forgejo"
+STACK="${T_VM}/etc/vergil-services/forgejo"
 SECRETS="${ROOT}/forgejo/secrets"
 DISKDIR="${HOME}/.lima/_disks/services-data"
 VERSIONS="${T_ROOT}/services/forgejo/versions.env"
@@ -34,7 +34,8 @@ reset_state() {
   rm -f "${HOME}/.config/vergil-services/active-disk" "${HOME}/.config/vergil-services/config.env"
   rm -rf "${HOME}/.config/vergil-services/lifecycle.lock" "${HOME}/.lima/services"
   rm -rf "${T_VM}"
-  mkdir -p "${ROOT}" "${T_VM}/etc/services"
+  mkdir -p "${ROOT}"
+  t_vm_stock_files
 }
 
 # line_of <fixed string>: the number of the first log line that contains it.

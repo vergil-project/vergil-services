@@ -19,6 +19,7 @@ session the owner runs within its limits.
 - [Erasing the data disk](#erasing-the-data-disk)
 - [Growing the disk](#growing-the-disk)
 - [The patch routine](#the-patch-routine)
+- [Where the stack lives in the VM](#where-the-stack-lives-in-the-vm)
 
 ## One Mac
 
@@ -198,3 +199,14 @@ starts on the new images before a good snapshot exists. It then starts the stack
 reads the running Forgejo version and each running image's reference, tag and digest. It exits 1, naming both
 values and the snapshot it took, if either differs from the pins. On success it records the upgrade in the
 pre-upgrade snapshot's `status`, which releases that snapshot to retention. It changes no pin itself.
+
+## Where the stack lives in the VM
+
+The stack's compose file and `compose.env` live in `/etc/vergil-services/forgejo/` inside the VM, which `up`
+creates and fills on every run. The directory is outside the data disk, so a snapshot does not carry it and a
+restore does not need it. It is not `/etc/services`, which Ubuntu 24.04 keeps as its port-name file.
+`tests/check-guest-paths.sh` fails when any path the CLI creates in the VM, or a parent of one, is a file or a
+path that the stock Ubuntu 24.04 image holds (`tests/data/ubuntu-24.04-stock-paths.txt`).
+
+A VM that was bootstrapped before the path changed needs no `bootstrap`: the data disk is untouched, and `up`
+makes the new directory.

@@ -161,7 +161,7 @@ mksnap() {
 # disk is excluded, the VM's owners and modes are right, and no snapshot exists yet.
 fresh() {
   : >"${T_LOG}"
-  rm -rf "${SNAPDIR}" "${LOCKDIR}" "${HOME}/.lima/_disks" "${T_VM}/srv" "${T_VM}/etc/services"
+  rm -rf "${SNAPDIR}" "${LOCKDIR}" "${HOME}/.lima/_disks" "${T_VM}/srv" "${T_VM}/etc/vergil-services"
   rm -f "${ACTIVE}" "${T_STATE}"/report_forward "${T_STATE}"/curl_fail "${T_STATE}"/pg_fail \
     "${T_STATE}"/compose_fail "${T_STATE}/excluded" "${HOME}/.config/vergil-services/config.env"
   : >"${DISKS}"
@@ -256,8 +256,8 @@ t_expect_log "limactl start --tty=false ${TVM}" "it starts the throwaway VM"
 t_expect_log "limactl disk import ${TVM} ${SNAPDIR}/${SNAP}/datadisk" "it imports the snapshot's image into a throwaway disk"
 t_expect_log "limactl shell ${TVM} -- sudo bash -s" "it checks inside the throwaway VM"
 t_expect_log "nerdctl compose --project-name forgejo" "it starts the stack inside the throwaway VM"
-t_expect_eq "$(grep -cF "\${SERVICES_ADDRESS" "${T_VM}/etc/services/forgejo/compose.yaml")" "0" "the throwaway stack's compose file publishes no shared address"
-t_expect_eq "$(grep -cF "\"127.0.0.1:\${FORGE_PORT" "${T_VM}/etc/services/forgejo/compose.yaml")" "1" "...and publishes Forgejo on the VM's loopback only"
+t_expect_eq "$(grep -cF "\${SERVICES_ADDRESS" "${T_VM}/etc/vergil-services/forgejo/compose.yaml")" "0" "the throwaway stack's compose file publishes no shared address"
+t_expect_eq "$(grep -cF "\"127.0.0.1:\${FORGE_PORT" "${T_VM}/etc/vergil-services/forgejo/compose.yaml")" "1" "...and publishes Forgejo on the VM's loopback only"
 t_expect_eq "$(yq -r '.networks' "${T_STATE}/created-${TVM}.yaml")" "null" "the VM it created has no shared network"
 t_expect_log "limactl delete ${TVM}" "it deletes the throwaway VM"
 t_expect_log "limactl disk delete ${TVM}" "it deletes the throwaway disk"

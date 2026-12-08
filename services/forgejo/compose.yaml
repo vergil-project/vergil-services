@@ -1,6 +1,6 @@
 # The Forgejo and Postgres stack of the services VM, run by `nerdctl compose` on the VM's
 # rootful (system) containerd. lib/forgejo.sh copies this file and compose.env (the images
-# from versions.env, FORGE_PORT and SERVICES_ADDRESS) to /etc/services/forgejo/ in the VM
+# from versions.env, FORGE_PORT and SERVICES_ADDRESS) to /etc/vergil-services/forgejo/ in the VM
 # on every `up`. Mounts, users and environment are the ones
 # docs/decisions/0001-bootstrap-spike.md (SERVICE_RUNTIME) records.
 #

@@ -157,7 +157,8 @@ then remove `~/.config/vergil-services/active-disk` (or leave it, naming a disk 
 `services/forgejo/compose.yaml` runs Forgejo and Postgres on the VM's rootful containerd, with the images
 pinned, each by tag and content digest, in `services/forgejo/versions.env` (the only place a version is
 written). `up` copies the compose file and `compose.env` (the images, `FORGE_PORT` and `SERVICES_ADDRESS`; no
-secret) to `/etc/services/forgejo/` in the VM and runs `nerdctl compose up -d`.
+secret) to `/etc/vergil-services/forgejo/` in the VM (not `/etc/services`, the stock port-name file) and runs
+`nerdctl compose up -d`.
 
 - Postgres sits only on `forge-internal`, an internal compose network, and publishes nothing. It reads its
   password only through `POSTGRES_PASSWORD_FILE` from the `db_password` secret, and every network connection

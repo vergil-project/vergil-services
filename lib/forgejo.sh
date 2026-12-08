@@ -5,7 +5,7 @@
 # script sent to `sudo bash -s` there, so no secret is ever an argument or output on the
 # Mac.
 
-FORGEJO_STACK_DIR="/etc/services/forgejo"      # the stack's files inside the VM
+FORGEJO_STACK_DIR="/etc/vergil-services/forgejo"      # the stack's files inside the VM
 FORGEJO_COMPOSE_PROJECT="forgejo"
 FORGEJO_CONTAINER="forgejo"                    # container_name in compose.yaml
 # The data disk's device inside the VM: the guest has no serial or by-id name, so the by-path
