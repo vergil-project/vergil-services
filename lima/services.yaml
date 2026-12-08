@@ -88,6 +88,12 @@ provision:
         chain input {
           type filter hook input priority filter - 10; policy accept;
           iifname $SHARED_IF jump shared_in
+          # The internal network has no route to the VM itself either: a connection from it to any
+          # local address (the bridge gateway, the shared address) never reaches forward. Replies
+          # to a connection that arrived from outside still pass.
+          ip saddr $FORGE_INTERNAL_NET fib daddr type local ct state new,invalid counter drop
+          # No IPv6 reaches the VM from a bridge; the stack has none.
+          iifname != { $SHARED_IF, "lo" } meta nfproto ipv6 counter drop
         }
         chain shared_in {
           ct state established,related accept
@@ -107,13 +113,16 @@ provision:
 
         chain forward {
           type filter hook forward priority filter - 10; policy accept;
-          jump forge_dnat
-          iifname $SHARED_IF ip daddr @svc_nets counter drop
-          iifname $SHARED_IF meta nfproto ipv6 counter drop
           # The internal network has no route out: a new connection from it to any address outside
           # it is dropped. nerdctl compose ignores internal: true, so nothing else enforces this.
           # Replies to a connection that arrived from outside (the DNATed forge port) still pass.
           ip saddr $FORGE_INTERNAL_NET ip daddr != $FORGE_INTERNAL_NET ct state new,invalid counter drop
+          # Nor may it use the forge port's DNAT from inside (a hairpin through the shared address):
+          # this comes before the exception below, which would let it through.
+          ip saddr $FORGE_INTERNAL_NET ct status dnat ct state new,invalid counter drop
+          jump forge_dnat
+          iifname $SHARED_IF ip daddr @svc_nets counter drop
+          iifname $SHARED_IF meta nfproto ipv6 counter drop
           # No IPv6 is forwarded from any bridge; the stack has none.
           meta nfproto ipv6 counter drop
         }

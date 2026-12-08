@@ -88,6 +88,16 @@ t_expect_eq "$(chain shared_in | grep -c 'ip saddr $LIMA_GW tcp dport 22 accept'
 t_expect_eq "$(chain shared_in | grep -c 'udp dport')" "1" "the one UDP accept is the DHCP reply"
 t_expect_eq "$(chain shared_in | grep 'accept' | grep -vc -e 'ct state established,related' -e 'tcp dport' -e 'udp sport 67 udp dport 68' -e 'icmpv6 type')" "0" "no other accept sits in the shared-interface chain"
 
+# input: the internal container network cannot open a connection to the VM itself either (traffic to a
+# local address, the bridge gateway and the shared address included, never reaches forward). Replies to
+# a connection that arrived from outside still pass, and no IPv6 from a bridge reaches the VM.
+I="${T_TMP}/input.txt"
+chain input | sed 's/^[[:space:]]*//; s/[[:space:]]*#.*$//' | grep -v '^$' >"${I}"
+t_expect_eq "$(grep -c '^ip saddr $FORGE_INTERNAL_NET fib daddr type local ct state new,invalid counter drop$' "${I}")" "1" "input drops a new connection from the internal network to any local address"
+t_expect_eq "$(grep -c 'FORGE_INTERNAL_NET' "${I}")" "1" "input names the internal subnet in that one rule only"
+t_expect_eq "$(grep -c '^iifname != { $SHARED_IF, "lo" } meta nfproto ipv6 counter drop$' "${I}")" "1" "input drops IPv6 from any bridge, the loopback and the shared interface excepted"
+t_expect_eq "$(grep -c 'accept' "${I}")" "0" "the input chain accepts nothing of its own"
+
 # forward: one exception, a DNATed connection to the forge port; nothing names the job runtime
 # (the exception is the named fragment forge_dnat, which forward and job_out both include)
 t_expect_eq "$(chain forward | grep -c 'jump forge_dnat')" "1" "the forward chain includes the exception fragment"
@@ -107,11 +117,12 @@ chain forward | sed 's/^[[:space:]]*//; s/[[:space:]]*#.*$//' | grep -v '^$' >"$
 t_expect_eq "$(grep -c '^define FORGE_INTERNAL_NET = 10\.4\.1\.0/24 ' "${N}")" "1" "the internal container network's subnet is defined once, as the decision record has it"
 t_expect_eq "$(grep -c '10\.4\.1\.0/24' "${N}")" "1" "the internal subnet is written nowhere else in the ruleset"
 t_expect_eq "$(grep -c '^ip saddr $FORGE_INTERNAL_NET ip daddr != $FORGE_INTERNAL_NET ct state new,invalid counter drop$' "${F}")" "1" "forward drops a new connection from the internal network to any address outside it"
-t_expect_eq "$(grep -c 'FORGE_INTERNAL_NET' "${F}")" "1" "forward names the internal subnet in that one rule only"
+t_expect_eq "$(grep -c '^ip saddr $FORGE_INTERNAL_NET ct status dnat ct state new,invalid counter drop$' "${F}")" "1" "forward drops a new DNATed connection from the internal network (a hairpin to the shared address)"
+t_expect_eq "$(grep -c 'FORGE_INTERNAL_NET' "${F}")" "2" "forward names the internal subnet in those two rules only"
 t_expect_eq "$(grep -c '^meta nfproto ipv6 counter drop$' "${F}")" "1" "forward drops all IPv6, whatever interface it arrives on"
 t_expect_eq "$(grep -c '^iifname $SHARED_IF meta nfproto ipv6 counter drop$' "${F}")" "1" "the shared interface's own IPv6 drop is kept"
 fline() { grep -nF -- "$1" "${F}" | head -n 1 | cut -d: -f1; }
-if [ "$(fline 'jump forge_dnat')" -lt "$(fline 'ip saddr $FORGE_INTERNAL_NET')" ]; then t_pass "the DNAT exception is evaluated before the internal network's drop"; else t_fail "the DNAT exception is evaluated before the internal network's drop" "$(cat "${F}")"; fi
+if [ "$(fline 'ip saddr $FORGE_INTERNAL_NET ct status dnat')" -lt "$(fline 'jump forge_dnat')" ] && [ "$(fline 'ip daddr != $FORGE_INTERNAL_NET')" -lt "$(fline 'jump forge_dnat')" ]; then t_pass "the internal network's drops are evaluated before the DNAT exception, which would accept its hairpin to the forge port"; else t_fail "the internal network's drops are evaluated before the DNAT exception" "$(cat "${F}")"; fi
 t_expect_eq "$( (chain forge_dnat; chain shared_in; chain job_out; chain output) | grep -c 'FORGE_INTERNAL_NET')" "0" "no other chain names the internal subnet"
 t_expect_eq "$(chain output | grep -c 'meta skuid $JOB_UID jump job_out')" "1" "the output chain sends meta skuid 2000 to job_out"
 t_expect_eq "$(chain job_out | grep -c 'jump forge_dnat')" "1" "job_out has the same single exception, through the fragment"

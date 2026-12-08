@@ -234,20 +234,25 @@ vm() { limactl shell "${VM}" -- "$@"; }
 probe() { vm sudo nerdctl exec postgres timeout 4 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
 LIMA_GW="$(vm getent ahostsv4 host.lima.internal | awk 'NR==1 {print $1}')"
 echo "internal subnet: $(vm sudo nerdctl network inspect forgejo_forge-internal | grep -o '"Subnet": *"[^"]*"')"
+vm sudo nft list chain inet services_fw input
 vm sudo nft list chain inet services_fw forward
 if probe forgejo 3300; then echo "control ok: postgres reaches forgejo:3300"; else echo "CONTROL FAILED"; fi
-for t in 192.168.104.2:53 "${LIMA_GW}:22" 192.168.104.3:22 1.1.1.1:443; do
+for t in 192.168.104.2:53 "${LIMA_GW}:22" 192.168.104.3:22 1.1.1.1:443 192.168.104.1:22 192.168.104.1:3300 10.4.1.1:22; do
   if probe "${t%:*}" "${t##*:}"; then echo "FAIL, connected: ${t}"; else echo "ok, no connection (exit $?): ${t}"; fi
 done
 vm curl -fsS http://127.0.0.1:3300/api/healthz
+vm sudo nft list chain inet services_fw input
 vm sudo nft list chain inet services_fw forward
 ```
 
-Expected: the subnet is `10.4.1.0/24`; the chain lists the `ip saddr 10.4.1.0/24 ip daddr != 10.4.1.0/24 ct
-state new,invalid counter drop` rule and a `meta nfproto ipv6 counter drop` rule; the control connects; the four
-probes (the Lima gateway, `host.lima.internal`, another `user-v2` address and a public address) all time out
-(exit 124); the health check reports the database as `pass`; and the second listing shows the first rule's
-packet counter raised by the probes. `192.168.104.3` is the second VM on `user-v2`; use any other VM's
+Expected: the subnet is `10.4.1.0/24`; the `input` chain lists the `ip saddr 10.4.1.0/24 fib daddr type local ct
+state new,invalid counter drop` rule and an `iifname != { "eth0", "lo" } meta nfproto ipv6 counter drop` rule; the
+`forward` chain lists the `ip saddr 10.4.1.0/24 ip daddr != 10.4.1.0/24 ct state new,invalid counter drop` rule
+and a `meta nfproto ipv6 counter drop` rule; the control connects; the seven probes (the Lima gateway,
+`host.lima.internal`, another `user-v2` address, a public address, and the VM itself: its shared address on ports
+22 and 3300, and the internal bridge gateway `10.4.1.1` on port 22) all time out (exit 124); the health check
+reports the database as `pass`; and the second listings show the packet counters of the `input` and `forward`
+drop rules raised by the probes. `192.168.104.3` is the second VM on `user-v2`; use any other VM's
 address if it differs. A refused connection (exit 1) is no failure of the filter but means the packet got
 through.
 
