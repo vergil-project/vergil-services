@@ -74,6 +74,7 @@ provision:
       define LIMA_GW = 192.168.104.2     # Lima's management path (SSH) source; also host.lima.internal
       define FORGE_PORT = @@FORGE_PORT@@
       define JOB_UID = 2000              # user "runner": rootless podman jobs and the runner daemon
+      define FORGE_INTERNAL_NET = 10.4.1.0/24 # forgejo_forge-internal, nerdctl's pool (decision record 0001): Forgejo <-> Postgres only
 
       table inet services_fw
       delete table inet services_fw
@@ -109,6 +110,12 @@ provision:
           jump forge_dnat
           iifname $SHARED_IF ip daddr @svc_nets counter drop
           iifname $SHARED_IF meta nfproto ipv6 counter drop
+          # The internal network has no route out: a new connection from it to any address outside
+          # it is dropped. nerdctl compose ignores internal: true, so nothing else enforces this.
+          # Replies to a connection that arrived from outside (the DNATed forge port) still pass.
+          ip saddr $FORGE_INTERNAL_NET ip daddr != $FORGE_INTERNAL_NET ct state new,invalid counter drop
+          # No IPv6 is forwarded from any bridge; the stack has none.
+          meta nfproto ipv6 counter drop
         }
 
         chain output {

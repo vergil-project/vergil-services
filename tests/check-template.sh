@@ -97,6 +97,22 @@ t_expect_eq "$(chain forge_dnat | grep 'accept' | grep -c 'ct status dnat ct ori
 t_expect_eq "$(chain forge_dnat | grep 'accept' | grep -c 'ip daddr @svc_nets')" "1" "the one accept is the exception toward the container subnets"
 t_expect_eq "$(chain forward | grep -c 'iifname $SHARED_IF ip daddr @svc_nets counter drop')" "1" "forwarding from the shared interface into the container subnets is dropped"
 t_expect_eq "$(chain forward | grep -ci -e 'skuid' -e 'JOB_UID' -e 'job' -e 'podman' -e 'tap')" "0" "no forward rule names the job runtime's uid or interface"
+
+# forward: the forge's internal container network keeps its traffic to itself. Its subnet is
+# defined once; a new connection from it to any address outside it is dropped (replies to a
+# connection that arrived from outside, the DNATed forge port, still pass), and no IPv6 is
+# forwarded, from it or from anywhere (the stack has none).
+F="${T_TMP}/forward.txt"
+chain forward | sed 's/^[[:space:]]*//; s/[[:space:]]*#.*$//' | grep -v '^$' >"${F}"
+t_expect_eq "$(grep -c '^define FORGE_INTERNAL_NET = 10\.4\.1\.0/24 ' "${N}")" "1" "the internal container network's subnet is defined once, as the decision record has it"
+t_expect_eq "$(grep -c '10\.4\.1\.0/24' "${N}")" "1" "the internal subnet is written nowhere else in the ruleset"
+t_expect_eq "$(grep -c '^ip saddr $FORGE_INTERNAL_NET ip daddr != $FORGE_INTERNAL_NET ct state new,invalid counter drop$' "${F}")" "1" "forward drops a new connection from the internal network to any address outside it"
+t_expect_eq "$(grep -c 'FORGE_INTERNAL_NET' "${F}")" "1" "forward names the internal subnet in that one rule only"
+t_expect_eq "$(grep -c '^meta nfproto ipv6 counter drop$' "${F}")" "1" "forward drops all IPv6, whatever interface it arrives on"
+t_expect_eq "$(grep -c '^iifname $SHARED_IF meta nfproto ipv6 counter drop$' "${F}")" "1" "the shared interface's own IPv6 drop is kept"
+fline() { grep -nF -- "$1" "${F}" | head -n 1 | cut -d: -f1; }
+if [ "$(fline 'jump forge_dnat')" -lt "$(fline 'ip saddr $FORGE_INTERNAL_NET')" ]; then t_pass "the DNAT exception is evaluated before the internal network's drop"; else t_fail "the DNAT exception is evaluated before the internal network's drop" "$(cat "${F}")"; fi
+t_expect_eq "$( (chain forge_dnat; chain shared_in; chain job_out; chain output) | grep -c 'FORGE_INTERNAL_NET')" "0" "no other chain names the internal subnet"
 t_expect_eq "$(chain output | grep -c 'meta skuid $JOB_UID jump job_out')" "1" "the output chain sends meta skuid 2000 to job_out"
 t_expect_eq "$(chain job_out | grep -c 'jump forge_dnat')" "1" "job_out has the same single exception, through the fragment"
 t_expect_eq "$(grep -c '^delete table inet services_fw$' "${N}")" "1" "reloading replaces the table rather than flushing the ruleset"

@@ -19,6 +19,7 @@ session the owner runs within its limits.
 - [Erasing the data disk](#erasing-the-data-disk)
 - [Growing the disk](#growing-the-disk)
 - [The patch routine](#the-patch-routine)
+- [Changing the template or the packet filter](#changing-the-template-or-the-packet-filter)
 - [Where the stack lives in the VM](#where-the-stack-lives-in-the-vm)
 
 ## One Mac
@@ -206,6 +207,49 @@ starts on the new images before a good snapshot exists. It then starts the stack
 reads the running Forgejo version and each running image's reference, tag and digest. It exits 1, naming both
 values and the snapshot it took, if either differs from the pins. On success it records the upgrade in the
 pre-upgrade snapshot's `status`, which releases that snapshot to retention. It changes no pin itself.
+
+## Changing the template or the packet filter
+
+The packet filter is written by the template's provisioning, which Lima runs once, when the VM is first
+created. A change to `lima/services.yaml` therefore reaches the running VM only when the VM is recreated:
+
+```sh
+git pull          # in this repository's main clone, on develop
+bin/services rebuild
+```
+
+`rebuild` is `down`, a recreate of the VM from the rendered template, and `up`. It never changes the data
+disk's contents, so Forgejo's and Postgres's data survive it, and `up` starts the stack again from the data
+disk. It takes the lifecycle lock and needs the VM stopped or absent, which its own `down` ensures. Forgejo
+is unavailable while it runs. A backup before it is cheap (`bin/services backup`).
+
+### Checking the internal network live
+
+After a rebuild, the services host session runs this on the Mac. Postgres must reach Forgejo (the control) and
+nothing else: each probe below it must time out, and Forgejo must still reach Postgres.
+
+```sh
+VM=services
+vm() { limactl shell "${VM}" -- "$@"; }
+probe() { vm sudo nerdctl exec postgres timeout 4 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
+LIMA_GW="$(vm getent ahostsv4 host.lima.internal | awk 'NR==1 {print $1}')"
+echo "internal subnet: $(vm sudo nerdctl network inspect forgejo_forge-internal | grep -o '"Subnet": *"[^"]*"')"
+vm sudo nft list chain inet services_fw forward
+if probe forgejo 3300; then echo "control ok: postgres reaches forgejo:3300"; else echo "CONTROL FAILED"; fi
+for t in 192.168.104.2:53 "${LIMA_GW}:22" 192.168.104.3:22 1.1.1.1:443; do
+  if probe "${t%:*}" "${t##*:}"; then echo "FAIL, connected: ${t}"; else echo "ok, no connection (exit $?): ${t}"; fi
+done
+vm curl -fsS http://127.0.0.1:3300/api/healthz
+vm sudo nft list chain inet services_fw forward
+```
+
+Expected: the subnet is `10.4.1.0/24`; the chain lists the `ip saddr 10.4.1.0/24 ip daddr != 10.4.1.0/24 ct
+state new,invalid counter drop` rule and a `meta nfproto ipv6 counter drop` rule; the control connects; the four
+probes (the Lima gateway, `host.lima.internal`, another `user-v2` address and a public address) all time out
+(exit 124); the health check reports the database as `pass`; and the second listing shows the first rule's
+packet counter raised by the probes. `192.168.104.3` is the second VM on `user-v2`; use any other VM's
+address if it differs. A refused connection (exit 1) is no failure of the filter but means the packet got
+through.
 
 ## Where the stack lives in the VM
 
