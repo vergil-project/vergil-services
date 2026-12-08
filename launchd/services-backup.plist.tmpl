@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  A per-user launchd agent of the services host, rendered by bin/services schedule install
+  (lib/schedule.sh) once for the daily backup and once for the weekly restore test, into
+  ~/Library/LaunchAgents. It runs without root. launchd gives an agent only
+  /usr/bin:/bin:/usr/sbin:/sbin, where bash is macOS's 3.2, so the interpreter and the PATH
+  below are fixed constants, never looked up. A run missed while the Mac slept runs at the
+  next wake (launchd's calendar behaviour; README.md records it).
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>@@LABEL@@</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/bash</string>
+    <string>@@SERVICES_ROOT@@/bin/services</string>
+    <string>@@COMMAND@@</string>
+    <string>--scheduled</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>@@HOUR@@</integer>
+    <key>Minute</key>
+    <integer>@@MINUTE@@</integer>
+    @@WEEKDAY@@
+  </dict>
+  <key>StandardOutPath</key>
+  <string>@@LOG@@</string>
+  <key>StandardErrorPath</key>
+  <string>@@LOG@@</string>
+</dict>
+</plist>

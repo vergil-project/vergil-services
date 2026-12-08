@@ -12,8 +12,12 @@
 #
 # status file, one line per fact, written only by the commands named:
 #   verified <UTC time>              cmd_verify
-#   restore-test passed <UTC time>   the restore test (task 6b)
+#   restore-test passed <UTC time>   the restore test (lib/restore_test.sh)
+#   restore-test failed <UTC time>   the restore test, when it did not pass
 #   upgrade-succeeded <UTC time>     cmd_upgrade, on a pre-upgrade snapshot
+#
+# backup.log, one line per outcome: "<UTC time> <snapshot or -> <outcome>". A scheduled run
+# that finds the lifecycle lock held adds "skipped: lifecycle lock held by <command> (PID n)".
 
 # shellcheck disable=SC2034 # BACKUP_SNAPSHOT is read by lib/upgrade.sh, which shellcheck cannot see file by file
 SNAPSHOT_KEEP=7                    # prune keeps this many verified snapshots
@@ -429,8 +433,17 @@ cmd_restore() {
 # snapshot_status: the newest verified snapshot's age and result, when a restore test last
 # passed, and the warnings: a snapshot older than two days, an excluded snapshot directory
 # and an unencrypted Time Machine destination. Exit 1 only when something cannot be read.
+# _last_skip: the newest backup.log line of a scheduled run that found the lock held; nothing
+# when there is none.
+_last_skip() {
+  [ -f "${SERVICES_SNAPSHOT_DIR}/backup.log" ] || return 0
+  awk 'index($0, "skipped: lifecycle lock held by ") { last = $0 } END { if (last != "") print last }' \
+    "${SERVICES_SNAPSHOT_DIR}/backup.log"
+}
+
 snapshot_status() {
-  local name dir verified newest="" newest_verified="" tested="" tested_at="" now age problems=0
+  local name dir verified newest="" newest_verified="" tested="" tested_at="" failed="" failed_at=""
+  local pass_at fail_at pass_epoch="" fail_epoch="" epoch now age skip problems=0
   while IFS= read -r name; do
     [ -n "${name}" ] || continue
     dir="${SERVICES_SNAPSHOT_DIR}/${name}"
@@ -440,6 +453,27 @@ snapshot_status() {
     if [ -z "${tested}" ] && [ -n "$(_status_get "${dir}" "restore-test passed")" ]; then
       tested="${name}"
       tested_at="$(_status_get "${dir}" "restore-test passed")"
+    fi
+    # The newest pass and the newest failure across all snapshots, compared as epochs.
+    pass_at="$(_status_get "${dir}" "restore-test passed")"
+    if [ -n "${pass_at}" ]; then
+      if ! epoch="$(_iso_epoch "${pass_at}")"; then
+        err "cannot read the restore-test passed time ${pass_at} in ${dir}/status"
+        problems=1
+      elif [ -z "${pass_epoch}" ] || [ "${epoch}" -gt "${pass_epoch}" ]; then
+        pass_epoch="${epoch}"
+      fi
+    fi
+    fail_at="$(_status_get "${dir}" "restore-test failed")"
+    if [ -n "${fail_at}" ]; then
+      if ! epoch="$(_iso_epoch "${fail_at}")"; then
+        err "cannot read the restore-test failed time ${fail_at} in ${dir}/status"
+        problems=1
+      elif [ -z "${fail_epoch}" ] || [ "${epoch}" -gt "${fail_epoch}" ]; then
+        fail_epoch="${epoch}"
+        failed="${name}"
+        failed_at="${fail_at}"
+      fi
     fi
   done < <(_snapshots_newest_first)
 
@@ -463,6 +497,12 @@ snapshot_status() {
   else
     echo "  restore test: never passed"
   fi
+  # A failure is the last test only when no pass is recorded at or after it.
+  if [ -n "${failed}" ] && { [ -z "${pass_epoch}" ] || [ "${fail_epoch}" -gt "${pass_epoch}" ]; }; then
+    echo "  restore test: last failed ${failed_at} (${failed})"
+  fi
+  skip="$(_last_skip)" || problems=1
+  if [ -n "${skip}" ]; then echo "  last skipped run: ${skip}"; fi
   _snapshot_dir_tm_warn || problems=1
   _tm_encryption_warn || problems=1
   return "${problems}"

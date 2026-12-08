@@ -98,6 +98,12 @@ _config_set() {
       fi
       value="$((10#${value}))"
       ;;
+    SERVICES_BACKUP_TIME | SERVICES_RESTORE_TEST_TIME)
+      [[ "${value}" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || { err "config.env: ${key}='${value}' is not a time of day, HH:MM"; return 1; }
+      ;;
+    SERVICES_RESTORE_TEST_DAY)
+      [[ "${value}" =~ ^(Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday)$ ]] || { err "config.env: ${key}='${value}' is not a day name, such as Sunday"; return 1; }
+      ;;
     SERVICES_ADDRESS)
       [[ "${value}" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || { err "config.env: SERVICES_ADDRESS='${value}' is not an IPv4 address"; return 1; }
       local octet
@@ -116,7 +122,8 @@ _config_set() {
 # config_load: set the configuration from its defaults, ~/.config/vergil-services/config.env
 # (KEY=VALUE lines; never sourced, so a value is never executed) and identities.toml.
 # Sets SERVICES_DATA_DISK (read only by the first bootstrap), SERVICES_DATA_DISK_SIZE,
-# SERVICES_SNAPSHOT_DIR, SERVICES_VM, FORGE_ORG, FORGE_PORT, SERVICES_ADDRESS, and the
+# SERVICES_SNAPSHOT_DIR, SERVICES_VM, FORGE_ORG, FORGE_PORT, SERVICES_ADDRESS, the schedule's
+# SERVICES_BACKUP_TIME, SERVICES_RESTORE_TEST_DAY and SERVICES_RESTORE_TEST_TIME, and the
 # account and team names (FORGE_HUMAN_USER, FORGE_ADMIN_USER, FORGE_AGENT_USER,
 # FORGE_RELEASE_TEAM, FORGE_AGENTS_TEAM: the only place these names are written) and
 # PROJECTS_DIR (canonical). Exits non-zero, saying why, on anything it cannot accept.
@@ -133,6 +140,9 @@ config_load() {
   FORGE_AGENTS_TEAM="agents"
   FORGE_PORT="3300"
   SERVICES_ADDRESS="192.168.104.1"
+  SERVICES_BACKUP_TIME="03:30"           # the scheduled backup, daily (lib/schedule.sh)
+  SERVICES_RESTORE_TEST_DAY="Sunday"     # the scheduled restore test, weekly, after the backup
+  SERVICES_RESTORE_TEST_TIME="04:30"
   SERVICES_CONFIG_DIR="${HOME}/.config/${SERVICES_CONFIG_DIR_NAME}"
 
   local file="${SERVICES_CONFIG_DIR}/config.env" line key value

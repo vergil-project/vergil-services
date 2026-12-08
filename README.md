@@ -20,6 +20,7 @@ Vergil's portable services host: a Lima VM, its services (Forgejo first) and the
 - [The active disk](#the-active-disk)
 - [The data disk and Time Machine](#the-data-disk-and-time-machine)
 - [Snapshots, restore and upgrade](#snapshots-restore-and-upgrade)
+- [The restore test and the schedule](#the-restore-test-and-the-schedule)
 - [The VM's sizes](#the-vms-sizes)
 - [The network](#the-network)
 - [Growing the data disk](#growing-the-data-disk)
@@ -31,7 +32,7 @@ Vergil's portable services host: a Lima VM, its services (Forgejo first) and the
 
 Early development. The VM, its lifecycle commands, the Forgejo and Postgres stack, the first
 `bootstrap`, the runner with its isolated job runtime, snapshots with their verify, retention,
-restore and upgrade, and the forge's accounts, protection and agent token exist
+restore and upgrade, the forge's accounts, protection and agent token, the restore test and the per-user backup schedule exist
 ([vergil-project/.github#1996](https://github.com/vergil-project/.github/issues/1996)).
 
 ## Overview
@@ -58,6 +59,8 @@ and the managed Python that `vrg-host` installs with `uv`.
 | `bin/services backup [--pre-upgrade]` | A verified snapshot of the stopped data disk, then retention. See [Snapshots, restore and upgrade](#snapshots-restore-and-upgrade). |
 | `bin/services verify <snapshot>` | Recomputes a snapshot's image checksum against its manifest. |
 | `bin/services restore <snapshot> <new disk>` | Writes a verified snapshot into a new data disk, makes it the active disk and recreates the VM with it attached, leaving the VM stopped. It never changes the earlier disk. |
+| `bin/services restore-test [<snapshot>]` | Restores the newest verified snapshot (or the one named) into a throwaway VM and checks it; deletes the throwaway VM and disk and records the result in the snapshot. See [The restore test and the schedule](#the-restore-test-and-the-schedule). |
+| `bin/services schedule install\|remove\|status` | Installs, removes or reports the two per-user launchd agents: the daily `backup --scheduled` and the weekly `restore-test --scheduled`. See [The restore test and the schedule](#the-restore-test-and-the-schedule). |
 | `bin/services upgrade` | Backs up, starts whatever `versions.env` pins, and checks the running version and image digests against the pins. |
 | `bin/services setup-accounts` | Creates the forge's accounts, the private organization `FORGE_ORG`, its `release` and `agents` teams, the agent's limits and the agent's token, and checks the agent's limits. Idempotent. See [The forge's accounts, protection and the agent token](#the-forges-accounts-protection-and-the-agent-token). |
 | `bin/services protect-repo <repo> --require-check <context>...` | Protects `develop` and `main` of `FORGE_ORG/<repo>`, and every tag, then reads each rule back. At least one `--require-check` is required. |
@@ -89,8 +92,9 @@ VM's stored rule at run time.
 `config.env` holds `KEY=VALUE` lines; it is read, never sourced, and an unknown key is refused. The keys:
 `SERVICES_DATA_DISK` (default `services-data`; read only by the first `bootstrap`),
 `SERVICES_DATA_DISK_SIZE` (`256GiB`), `SERVICES_SNAPSHOT_DIR` (`~/dev/services-snapshots`),
-`SERVICES_VM` (`services`), `FORGE_ORG` (`home`), `FORGE_HUMAN_USER` (`pmoore`), `FORGE_ADMIN_USER` (`forge-admin`), `FORGE_AGENT_USER` (`agent-user`), `FORGE_RELEASE_TEAM` (`release`), `FORGE_AGENTS_TEAM` (`agents`), `FORGE_PORT` (`3300`) and `SERVICES_ADDRESS`
-(`192.168.104.1`). The projects directory is not here: it is read from the top-level `projects_dir` of
+`SERVICES_VM` (`services`), `FORGE_ORG` (`home`), `FORGE_HUMAN_USER` (`pmoore`), `FORGE_ADMIN_USER` (`forge-admin`), `FORGE_AGENT_USER` (`agent-user`), `FORGE_RELEASE_TEAM` (`release`), `FORGE_AGENTS_TEAM` (`agents`), `FORGE_PORT` (`3300`), `SERVICES_ADDRESS`
+(`192.168.104.1`), and the schedule's `SERVICES_BACKUP_TIME` (`03:30`), `SERVICES_RESTORE_TEST_DAY`
+(`Sunday`) and `SERVICES_RESTORE_TEST_TIME` (`04:30`). The projects directory is not here: it is read from the top-level `projects_dir` of
 `~/.config/vergil/identities.toml` (epic
 [vergil-project/.github#1976](https://github.com/vergil-project/.github/issues/1976)), and the host refuses to
 run without it and accepts no per-identity fallback.
@@ -537,6 +541,60 @@ directory is excluded from Time Machine.
 
 [docs/operating.md](docs/operating.md) covers planned restarts, retention, restore, what a snapshot does not
 carry, `rotate-agent-token` after every restore, erasing and growing the disk, and the patch routine.
+
+## The restore test and the schedule
+
+`bin/services restore-test [<snapshot>]` proves that a snapshot restores. It takes the lifecycle lock and
+restores the newest verified snapshot by default, or the one named. It runs `verify` first and refuses a
+snapshot that fails it, creating nothing. Then it:
+
+1. imports the snapshot's image with `limactl disk import` into a throwaway disk, and excludes that disk from
+   Time Machine;
+2. creates and starts a throwaway VM from the services template, with the shared-network stanza removed (no
+   shared network) and the forwards replaced by Lima's ignore-all rule alone (no port forwarded to the Mac),
+   and the throwaway disk attached in place of the data disk. Before it starts the stack, it reads Lima's
+   forwards for the throwaway VM, and exits 1 after cleaning up if any host port is forwarded;
+3. inside that VM, checks the owners and modes of every path `apply_ownership` sets, starts Postgres and
+   Forgejo, and checks that Postgres opens Forgejo's database and that Forgejo's `/api/v1/version` answers on
+   the VM's own loopback (each polled for up to `RESTORE_TEST_WAIT_SECONDS`, 120 by default);
+4. deletes the throwaway VM and disk, on success and on failure, and records `restore-test passed <time>` or
+   `restore-test failed <time>` in the snapshot's `status` file. `status` shows the last pass, the last
+   failure and the newest scheduled skip.
+
+Both throwaway names start with `vrg-restore-test-` and carry a per-run suffix. The test never names the live
+VM or the live disk, and it does not stop the live VM. It exits 1, and reuses and deletes nothing, when a name
+with that prefix already exists; the owner removes the leftover by hand. Its delete is the only
+`limactl disk delete` the CLI runs, and it refuses any name without the prefix, the active disk, the disk
+attached to the `services` instance, and any disk this run did not create.
+
+**The schedule.** `bin/services schedule install` writes two per-user launchd agents into
+`~/Library/LaunchAgents` and loads them with `launchctl bootstrap gui/<uid>`. It runs without root:
+
+| Agent | Runs | When |
+|---|---|---|
+| `com.vergil.services-backup` | `bin/services backup --scheduled` | daily at `SERVICES_BACKUP_TIME` (`03:30`) |
+| `com.vergil.services-restore-test` | `bin/services restore-test --scheduled` | weekly, on `SERVICES_RESTORE_TEST_DAY` (`Sunday`) at `SERVICES_RESTORE_TEST_TIME` (`04:30`), after the backup |
+
+Both append their output to `<SERVICES_SNAPSHOT_DIR>/backup.log`. Each starts with `/opt/homebrew/bin/bash` and
+runs with the PATH `/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin`, both fixed in the plist: launchd gives an
+agent only the bare system PATH, where `bash` is macOS's 3.2, so neither is looked up. The plists run this
+checkout's `bin/services`; after moving the checkout, run `schedule install` again.
+
+`schedule install` refuses to run as root, writing nothing. It refuses, naming what is missing and loading nothing, unless `/opt/homebrew/bin/bash` exists
+and every tool the CLI calls (`limactl`, `uv` and the rest) is on that PATH. It replaces agents already loaded.
+`schedule remove` unloads both agents and deletes their plists. `schedule status` prints whether each agent is
+loaded and when it next runs.
+
+A scheduled run that finds the lifecycle lock held (an `up`, `rebuild`, `upgrade` or manual `backup` in
+progress) skips: it appends `skipped: lifecycle lock held by <command> (PID <n>)` to `backup.log` and exits 0.
+A manual command refuses, naming the holder, as before.
+
+launchd's calendar intervals run a job that was missed while the Mac was asleep at its next wake. So a backup
+that falls due while the Mac sleeps runs at the next wake, not at the scheduled time.
+
+Each day the scheduled backup stops the VM for about 280 seconds at 256 GiB, while the plain `cp` copies the
+stopped disk (`SNAPSHOT_COPY` in [docs/decisions/0001-bootstrap-spike.md](docs/decisions/0001-bootstrap-spike.md)).
+[docs/operating.md](docs/operating.md) covers when to run these by hand.
 
 ## The VM's sizes
 

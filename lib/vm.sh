@@ -51,15 +51,23 @@ _unmarked_snapshots() {
   done
 }
 
-# lifecycle_lock <command>: take the host-wide lock for the whole run of <command>: an
-# atomic mkdir of ~/.config/vergil-services/lifecycle.lock holding the holder's command,
-# PID and the Mac's boot time, released on every exit path. Refuses at once, naming the
-# holder, when it is held. A lock recorded in an earlier boot cannot have a live holder:
-# it is taken over, logged to <SERVICES_SNAPSHOT_DIR>/backup.log and printed, naming any
-# snapshot directory a restart interrupted. A lock from this boot whose PID is gone is
+# _scheduled_skip <holder command> <holder PID>: a scheduled run that finds the lock held
+# logs the skip to backup.log, where `status` shows the newest one, and exits 0.
+_scheduled_skip() {
+  _snapshot_dir_prepare || return 1
+  _snapshot_log - "skipped: lifecycle lock held by $1 (PID $2)"
+}
+
+# lifecycle_lock <command> [<scheduled 0|1>]: take the host-wide lock for the whole run of
+# <command>: an atomic mkdir of ~/.config/vergil-services/lifecycle.lock holding the holder's
+# command, PID and the Mac's boot time, released on every exit path. Refuses at once, naming
+# the holder, when it is held; a scheduled run (1) instead logs the skip and returns 3, which
+# the dispatcher turns into exit 0. A lock recorded in an earlier boot cannot have a live
+# holder: it is taken over, logged to <SERVICES_SNAPSHOT_DIR>/backup.log and printed, naming
+# any snapshot directory a restart interrupted. A lock from this boot whose PID is gone is
 # reported, never taken over. Only bin/services's dispatcher calls it, once.
 lifecycle_lock() {
-  local command="$1" dir rc=0 holder_cmd holder_pid holder_boot boot stale msg stamp d unmarked
+  local command="$1" scheduled="${2:-0}" dir rc=0 holder_cmd holder_pid holder_boot boot stale msg stamp d unmarked
   dir="$(_lock_dir)"
   _lock_claim "${command}" || rc=$?
   case "${rc}" in 0) return 0 ;; 2) ;; *) return 1 ;; esac
@@ -73,6 +81,10 @@ lifecycle_lock() {
   fi
   boot="$(_boot_sec)" || return 1
   if [ "${holder_boot}" = "${boot}" ]; then
+    if [ "${scheduled}" = "1" ]; then
+      _scheduled_skip "${holder_cmd}" "${holder_pid}" || return 1
+      return 3
+    fi
     if kill -0 "${holder_pid}" 2>/dev/null; then
       err "the lifecycle lock is held by ${holder_cmd} (PID ${holder_pid}); wait for it to finish"
     else
@@ -137,13 +149,13 @@ lock_report() {
 
 # --- the instance -----------------------------------------------------------------
 
-# vm_status: print the instance's state (Running, Stopped, ...), or nothing when it does
-# not exist.
+# vm_status [<instance name>]: print the instance's state (Running, Stopped, ...), or nothing
+# when it does not exist. The name defaults to the services VM.
 vm_status() {
-  local out rc=0 status
+  local name="${1:-${SERVICES_VM}}" out rc=0 status
   out="$(limactl list --json)" || { err "limactl list failed"; return 1; }
-  status="$(printf '%s\n' "${out}" | json_select "${SERVICES_VM}" status)" || rc=$?
-  case "${rc}" in 0) printf '%s\n' "${status}" ;; 3) ;; *) err "cannot read the ${SERVICES_VM} instance's state"; return 1 ;; esac
+  status="$(printf '%s\n' "${out}" | json_select "${name}" status)" || rc=$?
+  case "${rc}" in 0) printf '%s\n' "${status}" ;; 3) ;; *) err "cannot read the ${name} instance's state"; return 1 ;; esac
 }
 
 # vm_address: the services VM's address on the shared network, read inside the VM.
@@ -163,20 +175,45 @@ except (ValueError, KeyError, IndexError) as exc:
 '
 }
 
-# vm_render_template: print lima/services.yaml with its placeholders filled from the
-# configuration and the active disk. Every value was validated by config_load or
-# active_disk, so none holds a character sed treats specially.
-vm_render_template() {
-  local disk template="${SERVICES_ROOT}/lima/services.yaml"
-  disk="$(active_disk)" || return 1
+# _render_template <disk> <throwaway 0|1>: print lima/services.yaml with its placeholders
+# filled from the configuration and <disk>. The live VM keeps every block; a throwaway VM
+# (the restore test, lib/restore_test.sh) drops the blocks the template marks for it:
+# shared-network (the networks stanza) and forge-forward (the Forgejo rule), so it has no
+# shared network and forwards nothing to the Mac. Every value was validated by config_load
+# or the caller's disk name, so none holds a character sed treats specially.
+_render_template() {
+  local disk="$1" throwaway="$2" template="${SERVICES_ROOT}/lima/services.yaml"
+  local -a omit=(-e '/^[[:space:]]*# @@BEGIN [a-z-]*@@$/d' -e '/^[[:space:]]*# @@END [a-z-]*@@$/d')
   [ -f "${template}" ] || { err "${template} does not exist"; return 1; }
+  if [ "${throwaway}" = "1" ]; then
+    omit=(
+      -e '/^[[:space:]]*# @@BEGIN shared-network@@$/,/^[[:space:]]*# @@END shared-network@@$/d'
+      -e '/^[[:space:]]*# @@BEGIN forge-forward@@$/,/^[[:space:]]*# @@END forge-forward@@$/d'
+    )
+  fi
   sed \
+    "${omit[@]}" \
     -e "s/\"@@FORGE_PORT@@\"/${FORGE_PORT}/g" \
     -e "s/@@FORGE_PORT@@/${FORGE_PORT}/g" \
     -e "s/@@SERVICES_ADDRESS@@/${SERVICES_ADDRESS}/g" \
     -e "s/@@HOSTS_LINE@@/$(hosts_line "${SERVICES_ADDRESS}")/g" \
     -e "s/@@ACTIVE_DISK@@/${disk}/g" \
     "${template}"
+}
+
+# vm_render_template: the live services VM's template, with the active disk attached.
+vm_render_template() {
+  local disk
+  disk="$(active_disk)" || return 1
+  _render_template "${disk}" 0
+}
+
+# vm_render_restore_test_template <disk>: the throwaway VM's template for the restore test,
+# with <disk> (the throwaway disk) attached in place of the active one. Same rendering as
+# vm_render_template: only the marked blocks differ.
+vm_render_restore_test_template() {
+  [ "$#" -eq 1 ] && [ -n "$1" ] || { err "vm_render_restore_test_template needs the throwaway disk's name"; return 1; }
+  _render_template "$1" 1
 }
 
 # vm_recreate: delete the services instance (when it exists) and create it again from the

@@ -12,6 +12,8 @@ session the owner runs within its limits.
 - [Backups](#backups)
 - [Retention](#retention)
 - [Restore](#restore)
+- [The restore test](#the-restore-test)
+- [The schedule](#the-schedule)
 - [What a snapshot does not carry](#what-a-snapshot-does-not-carry)
 - [After a restore or a manual data reset](#after-a-restore-or-a-manual-data-reset)
 - [Erasing the data disk](#erasing-the-data-disk)
@@ -116,6 +118,38 @@ existing one. With the VM stopped (`bin/services down`) it:
 
 It prints the new and the earlier disk's names. The earlier disk is neither deleted nor changed. The switch
 needs no edit of `config.env`. Run `bin/services up` next, then `bin/services rotate-agent-token`.
+
+## The restore test
+
+`bin/services restore-test` restores the newest verified snapshot (or the one named) into a throwaway VM
+with no shared network and no port forwarded to the Mac. Inside it, the test checks the restored owners and
+modes, that Postgres opens Forgejo's database and that Forgejo answers on the VM's own loopback. It then
+deletes the throwaway VM and disk, whatever the outcome, and records `restore-test passed <time>` or
+`restore-test failed <time>` in the snapshot's `status` file. It does not need the live VM stopped.
+
+Run it after a backup that changed the snapshots, after a change to the stack, and by hand whenever
+`status` shows that the last pass is old. A run that reports a throwaway name already in use, or one it could
+not delete, leaves those names for the owner: each holds a copy of a snapshot, so delete them by hand with
+Lima's own command.
+
+## The schedule
+
+`bin/services schedule install` loads two per-user launchd agents, which run without root, and it refuses to run as root:
+
+- `backup --scheduled` every day at `SERVICES_BACKUP_TIME` (03:30 by default);
+- `restore-test --scheduled` every week, on `SERVICES_RESTORE_TEST_DAY` (Sunday) at `SERVICES_RESTORE_TEST_TIME`
+  (04:30), after the backup.
+
+Their output goes to `backup.log` in the snapshot directory. The daily backup stops the VM for about 280
+seconds at 256 GiB, so Forgejo is unreachable for that time each day; the weekly restore test does not stop
+the live VM. A Mac that is asleep at a scheduled time runs the job at its next wake. A scheduled run that
+finds the lifecycle lock held (an `up`, `rebuild` or `upgrade` is running, say) skips and writes a
+`skipped: lifecycle lock held by ...` line to `backup.log`; `bin/services status` shows the newest one, so
+look there when a backup seems to have been missed.
+
+`bin/services schedule status` prints whether each agent is loaded and when it next runs.
+`bin/services schedule remove` unloads both agents and deletes their plists. The plists run this checkout's
+`bin/services`, so after moving the checkout run `bin/services schedule install` again.
 
 ## What a snapshot does not carry
 

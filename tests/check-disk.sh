@@ -116,8 +116,8 @@ t_expect_out "[Excluded]" "status prints the Time Machine exclusion"
 t_expect_out "Stopped" "status prints the VM's state"
 
 # --- which files may touch the active disk ---
-t_run "cd '${T_ROOT}' && grep -rn 'disk delete' lib bin | grep -v '^[^:]*:[0-9]*:[[:space:]]*#'"
-t_expect_rc 1 "no file in lib/ or bin/ runs limactl disk delete (task 6b adds its own fenced delete)"
+t_run "cd '${T_ROOT}' && grep -rn 'disk delete' lib bin | grep -v '^[^:]*:[0-9]*:[[:space:]]*#' | grep -v '^lib/restore_test.sh:'"
+t_expect_rc 1 "no file in lib/ or bin/ outside the restore test's fence runs limactl disk delete (task 6b)"
 t_run "cd '${T_ROOT}' && grep -rln 'active-disk' lib bin tests/lib | grep -v '^lib/disk.sh$'"
 t_expect_rc 1 "no file but lib/disk.sh names the active-disk file"
 t_run "cd '${T_ROOT}' && grep -rln 'active_disk_set' lib bin | grep -v -e '^lib/disk.sh$' -e '^lib/forgejo.sh$' -e '^lib/snapshot.sh$'"

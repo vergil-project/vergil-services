@@ -413,6 +413,44 @@ mksnap 20260101T000000Z "verified ${now}" "restore-test passed 2026-01-02T00:00:
 t_run "'${SVC}' status"
 t_expect_no_out "older than two days" "status does not warn on a fresh snapshot"
 t_expect_out "restore test: last passed 2026-01-02T00:00:00Z (20260101T000000Z)" "status says when a restore test last passed"
+
+# ===== status: restore test last failed shows only when no later pass is recorded =====
+fresh Running
+mksnap 20260301T000000Z "verified 2026-03-01T00:00:00Z" "restore-test failed 2026-03-02T00:00:00Z"
+t_run "'${SVC}' status"
+t_expect_out "restore test: last failed 2026-03-02T00:00:00Z (20260301T000000Z)" "status shows last failed when the only test failed"
+t_expect_out "restore test: never passed" "...and says it never passed"
+
+fresh Running
+mksnap 20260301T000000Z "verified 2026-03-01T00:00:00Z" "restore-test failed 2026-03-02T00:00:00Z" "restore-test passed 2026-03-03T00:00:00Z"
+t_run "'${SVC}' status"
+t_expect_no_out "restore test: last failed" "status hides an earlier failure on the same snapshot once a later pass is recorded"
+t_expect_out "restore test: last passed 2026-03-03T00:00:00Z (20260301T000000Z)" "...and shows the later pass"
+
+fresh Running
+mksnap 20260301T000000Z "verified 2026-03-01T00:00:00Z" "restore-test failed 2026-03-02T00:00:00Z"
+mksnap 20260302T000000Z "verified 2026-03-02T00:00:00Z" "restore-test passed 2026-03-04T00:00:00Z"
+t_run "'${SVC}' status"
+t_expect_no_out "restore test: last failed" "status hides a failure on an older snapshot once a newer snapshot records a later pass"
+t_expect_out "restore test: last passed 2026-03-04T00:00:00Z (20260302T000000Z)" "...and shows the newer pass"
+
+fresh Running
+mksnap 20260301T000000Z "verified 2026-03-01T00:00:00Z" "restore-test passed 2026-03-02T00:00:00Z"
+mksnap 20260302T000000Z "verified 2026-03-02T00:00:00Z" "restore-test failed 2026-03-04T00:00:00Z"
+t_run "'${SVC}' status"
+t_expect_out "restore test: last failed 2026-03-04T00:00:00Z (20260302T000000Z)" "status shows last failed when a failure follows the last pass"
+
+fresh Running
+mksnap 20260301T000000Z "verified 2026-03-01T00:00:00Z" "restore-test failed 2026-03-05T00:00:00Z"
+mksnap 20260302T000000Z "verified 2026-03-02T00:00:00Z" "restore-test failed 2026-03-02T00:00:00Z"
+t_run "'${SVC}' status"
+t_expect_out "restore test: last failed 2026-03-05T00:00:00Z (20260301T000000Z)" "status shows the newest failure across snapshots, not the first one found"
+
+fresh Running
+mksnap 20260301T000000Z "verified 2026-03-01T00:00:00Z" "restore-test failed not-a-time"
+t_run "'${SVC}' status"
+t_expect_rc 1 "status exits 1 when a restore-test failed time cannot be read"
+t_expect_out "cannot read the time" "...and says so"
 echo "${SNAPDIR}" >>"${T_STATE}/excluded"
 t_run "'${SVC}' status"
 t_expect_out "warning: the snapshot directory ${SNAPDIR} is excluded from Time Machine" "status warns when the snapshot directory is excluded"
@@ -440,8 +478,8 @@ t_run "'${SVC}' backup"
 t_expect_out "warning: the snapshot directory ${SNAPDIR} is excluded from Time Machine" "backup warns when the snapshot directory is excluded"
 
 # ===== static: what may erase =====
-t_run "cd '${T_ROOT}' && grep -rn 'disk delete' lib bin | grep -v -e '^[^:]*:[0-9]*:[[:space:]]*#'"
-t_expect_rc 1 "no file in lib/ or bin/ runs limactl disk delete"
+t_run "cd '${T_ROOT}' && grep -rn 'disk delete' lib bin | grep -v -e '^[^:]*:[0-9]*:[[:space:]]*#' | grep -v '^lib/restore_test.sh:'"
+t_expect_rc 1 "no file in lib/ or bin/ outside the restore test's fence runs limactl disk delete"
 t_run "cd '${T_ROOT}' && grep -rlE 'rm +-[a-zA-Z]*r' lib bin | sort | tr '\\n' ' '"
 t_expect_eq "${T_OUT}" "lib/runner.sh lib/snapshot.sh lib/vm.sh " "only the lock, the runner's temporary directory and the snapshot library remove directories"
 t_run "cd '${T_ROOT}' && awk '/^[a-z_]+\\(\\) *\\{/ { fn = \$1 } /rm +-[a-zA-Z]*r/ && !/^[[:space:]]*#/ { print fn }' lib/snapshot.sh | sort -u | tr '\\n' ' '"

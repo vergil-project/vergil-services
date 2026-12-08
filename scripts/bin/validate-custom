@@ -20,7 +20,9 @@ checks=(
   check-hosts
   check-lock
   check-protect-repo
+  check-restore-test
   check-runner
+  check-schedule
   check-setup-accounts
   check-snapshot
   check-template
