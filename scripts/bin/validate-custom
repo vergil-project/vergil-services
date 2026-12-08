@@ -19,6 +19,7 @@ checks=(
   check-forgejo-stack
   check-hosts
   check-lock
+  check-runner
   check-template
   check-validator-list
 )

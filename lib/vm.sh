@@ -216,7 +216,9 @@ stack_up() {
   else echo "no service stack is defined in this build; only the VM is up"; return 3; fi
 }
 
+# stack_down: the runner stops first, so no job is running when the stack it reports to stops.
 stack_down() {
+  if declare -F runner_down >/dev/null; then runner_down || return 1; fi
   if declare -F forgejo_stack_down >/dev/null; then forgejo_stack_down; fi
 }
 
@@ -268,6 +270,11 @@ cmd_up() {
   if ! forward_wait; then
     stack_down
     err "stopped the stack: the Mac's forge port ${FORGE_PORT} is not the ${SERVICES_VM} VM's"
+    return 1
+  fi
+  # The runner registers and starts after Forgejo, on every up (lib/runner.sh).
+  if declare -F runner_up >/dev/null && ! runner_up; then
+    err "the runner did not start; the forge itself is up"
     return 1
   fi
   echo "the ${SERVICES_VM} VM and its stack are up; the forge is ${FORGE_NAME}:${FORGE_PORT}"

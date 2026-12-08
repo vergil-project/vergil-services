@@ -89,10 +89,16 @@ provision:
           counter drop
         }
 
+        # The single exception, written once: a connection DNATed to Forgejo's published port
+        # (the forward chain and the job runtime's job_out chain both jump here, and nothing
+        # else in this ruleset accepts traffic toward a container subnet).
+        chain forge_dnat {
+          ip daddr @svc_nets ct status dnat ct original ip daddr $SHARED_ADDR ct original proto-dst $FORGE_PORT meta l4proto tcp accept
+        }
+
         chain forward {
           type filter hook forward priority filter - 10; policy accept;
-          # The single exception: a connection DNATed to Forgejo's published port.
-          ip daddr @svc_nets ct status dnat ct original ip daddr $SHARED_ADDR ct original proto-dst $FORGE_PORT meta l4proto tcp accept
+          jump forge_dnat
           iifname $SHARED_IF ip daddr @svc_nets counter drop
           iifname $SHARED_IF meta nfproto ipv6 counter drop
         }
@@ -104,7 +110,7 @@ provision:
         chain job_out {
           ct state established,related accept
           # The same single exception, for the job runtime.
-          ip daddr @svc_nets ct status dnat ct original ip daddr $SHARED_ADDR ct original proto-dst $FORGE_PORT meta l4proto tcp accept
+          jump forge_dnat
           ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept  # systemd-resolved stub (image pulls)
           ip daddr $LIMA_GW meta l4proto { tcp, udp } th dport 53 accept   # DNS through Lima's resolver
           fib daddr type local counter drop                                # every port of the VM itself
@@ -124,6 +130,25 @@ provision:
       systemctl daemon-reload
       systemctl enable nftables.service
       systemctl restart nftables.service
+
+  # RUNNER_RUNTIME: the job runtime, rootless Podman under its own user, uid 2000 (JOB_UID in
+  # the ruleset above), separate from the rootful containerd that runs Forgejo and Postgres:
+  # a different socket, different storage and no root. The runner user has no login shell
+  # and no group beyond its own. Its traffic is matched by owner in the ruleset's output
+  # chain. The runner daemon, its binary and its config are installed by `bin/services up`
+  # (lib/runner.sh), not here: the pinned runner image is not known to this template.
+  - mode: system
+    script: |
+      #!/usr/bin/env bash
+      set -eu
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update
+      apt-get install -y podman slirp4netns uidmap
+      id runner >/dev/null 2>&1 || useradd --system --create-home --home-dir /var/lib/runner --shell /usr/sbin/nologin --uid 2000 --user-group runner
+      { grep -q '^runner:' /etc/subuid && grep -q '^runner:' /etc/subgid; } 2>/dev/null || usermod --add-subuids 200000-265535 --add-subgids 200000-265535 runner
+      loginctl enable-linger runner
+      systemctl start user@2000.service
+      systemctl --user -M runner@ enable --now podman.socket
 
   # DATA_DISK: the by-path device name (the guest has no serial or by-id name), mounted at
   # /srv/services with nofail so a VM whose disk holds no file system yet still boots, the

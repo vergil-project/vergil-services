@@ -114,6 +114,7 @@ t_vm_stub() {
 #   blkid_rc       the exit status of `blkid -p <dev>` (default 2: no signature)
 #   mounted        present once /srv/services is mounted
 #   nerdctl_fail   present: `nerdctl run` exits 1
+#   register_fail  present: the runner's forge-side registration (`nerdctl exec ... register`) exits 1
 # chown only logs (the container's user may not own what the VM's table names); chmod logs
 # and applies, so a check can read the modes back with `stat -f %Lp`.
 t_install_vm_stubs() {
@@ -121,7 +122,7 @@ t_install_vm_stubs() {
   t_stub vm-exec <<'EOF'
 remap() {
   case "$1" in
-    /srv/services* | /etc/services*) printf '%s\n' "${T_VM}$1" ;;
+    /srv/services* | /etc/services* | /etc/forgejo-runner* | /etc/systemd/system* | /usr/local/bin/forgejo-runner*) printf '%s\n' "${T_VM}$1" ;;
     *) printf '%s\n' "$1" ;;
   esac
 }
@@ -129,7 +130,9 @@ args=()
 for a in "$@"; do args+=("$(remap "$a")"); done
 export PATH="${T_STATE}/vmbin:${PATH}"
 if [ "${args[0]}" = "bash" ] && [ "${args[1]:-}" = "-s" ]; then
-  sed -e "s#/srv/services#${T_VM}/srv/services#g" -e "s#/etc/services#${T_VM}/etc/services#g" | "${args[@]}"
+  sed -e "s#/srv/services#${T_VM}/srv/services#g" -e "s#/etc/services#${T_VM}/etc/services#g" \
+    -e "s#/etc/forgejo-runner#${T_VM}/etc/forgejo-runner#g" -e "s#/etc/systemd/system#${T_VM}/etc/systemd/system#g" \
+    -e "s#/usr/local/bin/forgejo-runner#${T_VM}/usr/local/bin/forgejo-runner#g" | "${args[@]}"
 else
   "${args[@]}"
 fi
@@ -174,8 +177,34 @@ case "${1:-}" in
     [ ! -e "${T_STATE}/nerdctl_fail" ] || { echo "nerdctl stub: run failed" >&2; exit 1; }
     printf 'secret-%s-%s' "$7" "${RANDOM}${RANDOM}" | shasum -a 256 | cut -c1-64
     ;;
-  compose | exec) ;;
+  exec)
+    # The forge-side registration: the secret arrives on stdin, never in argv; the UUID it
+    # prints is a function of the secret, so the same secret gives the same UUID.
+    case " $* " in
+      *" forgejo-cli actions register "*)
+        secret="$(cat)"
+        echo "nerdctl register stdin-bytes=${#secret}" >>"${T_LOG}"
+        [ ! -e "${T_STATE}/register_fail" ] || { echo "nerdctl stub: register failed" >&2; exit 1; }
+        [ -n "${secret}" ] || { echo "nerdctl stub: register read no secret on stdin" >&2; exit 1; }
+        hash="$(printf '%s' "${secret}" | shasum -a 256 | cut -c1-32)"
+        printf '%s-%s-%s-%s-%s\n' "${hash:0:8}" "${hash:8:4}" "${hash:12:4}" "${hash:16:4}" "${hash:20:12}"
+        ;;
+    esac
+    ;;
+  compose) ;;
+  create) echo "ctr-runner-binary" ;;
+  cp)
+    [ "${2:-}" = "ctr-runner-binary:/bin/forgejo-runner" ] || { echo "nerdctl stub: unexpected cp: $*" >&2; exit 64; }
+    echo "forgejo-runner binary" >"$3"
+    ;;
+  rm) ;;
   *) echo "nerdctl stub: unexpected call: $*" >&2; exit 64 ;;
+esac
+EOF
+  t_vm_stub systemctl <<'EOF'
+echo "systemctl $*" >>"${T_LOG}"
+case "${1:-}" in
+  cat) [ -e "${T_VM}/etc/systemd/system/forgejo-runner.service" ] ;;
 esac
 EOF
 }

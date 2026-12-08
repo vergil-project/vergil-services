@@ -11,6 +11,7 @@ Vergil's portable services host: a Lima VM, its services (Forgejo first) and the
 - [First run](#first-run)
 - [Bootstrap](#bootstrap)
 - [The stack](#the-stack)
+- [The runner and its job runtime](#the-runner-and-its-job-runtime)
 - [Data-disk ownership](#data-disk-ownership)
 - [Sign-in and private repositories](#sign-in-and-private-repositories)
 - [Mermaid diagrams](#mermaid-diagrams)
@@ -27,7 +28,7 @@ Vergil's portable services host: a Lima VM, its services (Forgejo first) and the
 ## Status
 
 Early development. The VM, its lifecycle commands, the Forgejo and Postgres stack and the first
-`bootstrap` exist; accounts, the runner and snapshots come in later tasks of the epic
+`bootstrap` exist, and the runner with its isolated job runtime; accounts and snapshots come in later tasks of the epic
 ([vergil-project/.github#1996](https://github.com/vergil-project/.github/issues/1996)).
 
 ## Overview
@@ -46,8 +47,8 @@ and the managed Python that `vrg-host` installs with `uv`.
 | Command | What it does |
 |---|---|
 | `bin/services bootstrap` | The first run on a data disk: creates and excludes the disk (or checks an existing one), starts the VM, formats and mounts the disk, generates the instance secrets and `app.ini` inside the VM and sets every owner and mode. It refuses a disk that carries a file system. See [Bootstrap](#bootstrap). |
-| `bin/services up` | Checks the data disk, starts the VM, checks its shared-network address, writes `~/.config/vergil/services-hosts` and `services-forge-origin`, checks the Mac's `/etc/hosts`, then starts the stack once its data exists and checks the forge's port. With no `forgejo/conf/app.ini` on the disk it starts the VM only and says `bootstrap` comes next. |
-| `bin/services down` | Stops the stack cleanly, so Postgres shuts down first, then the VM. |
+| `bin/services up` | Checks the data disk, starts the VM, checks its shared-network address, writes `~/.config/vergil/services-hosts` and `services-forge-origin`, checks the Mac's `/etc/hosts`, then starts the stack once its data exists, checks the forge's port, then registers and starts the runner (see [The runner and its job runtime](#the-runner-and-its-job-runtime)). With no `forgejo/conf/app.ini` on the disk it starts the VM only and says `bootstrap` comes next. |
+| `bin/services down` | Stops the runner, then the stack cleanly, so Postgres shuts down first, then the VM. |
 | `bin/services status` | Shows the VM, its address, the data disk (name, size, use, Time Machine exclusion), the lifecycle lock, the forward and, once the stack runs, each container network's subnet and each container's address. It takes no lock and exits 1 when anything is wrong. |
 | `bin/services rebuild` | `down`, recreate the VM from its template with the active disk attached, then `up`. It never changes a disk's contents. |
 | `bin/services exclude-disk [<disk>]` | Excludes the data disk's directory from Time Machine (the active disk when none is named), then checks it. |
@@ -156,6 +157,51 @@ secret) to `/etc/services/forgejo/` in the VM and runs `nerdctl compose up -d`.
 - The Forgejo image is the `-rootless` one (uid 1000, no s6 or root inside it) on rootful containerd.
   `lib/forgejo.sh`'s `forgejo_exec` runs `forgejo` inside its container, for the accounts and the runner's
   registration.
+
+## The runner and its job runtime
+
+One runner, `services-runner`, runs the forge's Actions jobs. Its daemon is the systemd unit
+`forgejo-runner.service` in the services VM, not a container, running as the dedicated `runner` user
+(uid 2000). Jobs run on a second, separate container runtime in the same VM: rootless Podman under that user,
+with its own socket and storage and no root, apart from the rootful containerd that runs Forgejo and Postgres.
+The runner's version is `RUNNER_IMAGE` in `services/forgejo/versions.env`; `up` copies the binary out of that
+image into `/usr/local/bin/forgejo-runner` in the VM, once per image.
+
+**The fixed registration.** `up` runs `lib/runner.sh`'s `runner_register` every time, before it starts the
+runner. Both halves come from the one `runner_secret` on the data disk, so a rebuild or a restore gets the same
+runner:
+
+- The forge side: `forgejo forgejo-cli actions register --secret-stdin --name services-runner --labels ...`,
+  in the Forgejo container, with the secret file on stdin, so the secret is never in an argument and never
+  reaches the Mac. It prints the runner's UUID, the same one on every run.
+- The runner side: `/etc/forgejo-runner/config.yaml` (from `services/forgejo/runner/config.yaml`, owner
+  `root:runner`, mode `0640`) names the forge's origin, the UUID and `token_url:
+  file:$CREDENTIALS_DIRECTORY/token`; the unit loads the secret with `LoadCredential=`. Neither
+  `create-runner-file` nor `register` is used (deprecated in runner v13.3.0).
+
+A changed binary, config or unit restarts the runner; an unchanged one is only started when it is not running,
+so a re-run of `up` never cuts a job short.
+
+**What a job gets.** No privilege, no runtime socket, no volume and no service network (`privileged: false`,
+`docker_host: "-"`, `valid_volumes: []`, an empty `container.network`). The one thing it can reach is the
+forge, by name, at `http://forge.home.arpa:<FORGE_PORT>/`: the runner adds `forge.home.arpa` at the services
+VM's address to every job, and the packet filter drops everything else the job runtime sends. The rules are
+the `output` and `job_out` chains of the ruleset in `lima/services.yaml`. The job runtime's traffic is matched
+by its owner (`meta skuid` 2000) in `output`, not by interface in `forward`, and `job_out`:
+
+1. accepts replies to connections it already has;
+2. includes `forge_dnat`, the one exception written once, which the `forward` chain includes too: a connection
+   DNATed to Forgejo's published port (conntrack status `dnat`, original destination TCP `FORGE_PORT` on the
+   shared-network address). It is the only accept toward a container subnet anywhere in the ruleset;
+3. accepts DNS on port 53 to the systemd-resolved stub and to Lima's resolver, and nothing else toward an
+   address;
+4. drops every address of the VM itself (`fib daddr type local`), every private range, which covers the
+   container subnets, the shared VM network (so a job cannot reach an agent VM), `host.lima.internal` (the
+   Mac's loopback, on every port, `FORGE_PORT` included) and the LAN, and IPv6;
+5. accepts the rest: the internet, for images and actions.
+
+So a job reaches `forge.home.arpa:<FORGE_PORT>` and nothing else of the VM or the network. What a job can
+reach is shown from a trial job at D1 and again at V2.
 
 ## Data-disk ownership
 

@@ -1,0 +1,33 @@
+# The Forgejo runner's configuration (docs/decisions/0001-bootstrap-spike.md, RUNNER_RUNTIME).
+# A template: lib/runner.sh's runner_render_config fills the placeholders between two pairs of
+# at signs, from the configuration and from the UUID the forge's registration prints, and
+# runner_install writes the result to /etc/forgejo-runner/config.yaml in the services VM
+# (owner root:runner, mode 0640). It is valid YAML as it stands.
+#
+# Jobs run on the job runtime, rootless Podman under uid 2000 with its own socket, which the
+# unit's DOCKER_HOST names. A job gets no socket, no volume and no privilege, and no
+# service network: from a job only Forgejo's published port is reachable, by name, through
+# the one DNAT exception in the VM's packet filter (lima/services.yaml, job_out).
+runner:
+  file: /var/lib/runner/.runner
+  capacity: 1
+  fetch_interval: 5s
+  labels: ["@@RUNNER_LABELS@@"]
+
+container:
+  # Empty: a job uses the job runtime's own network, never a compose network.
+  network: ""
+  privileged: false
+  # The forge's name at the services VM's address, so a job reaches the forge at its origin.
+  options: "--add-host=forge.home.arpa:@@SERVICES_ADDRESS@@"
+  valid_volumes: []
+  # "-": no runtime socket is mounted into a job.
+  docker_host: "-"
+
+server:
+  connections:
+    services:
+      url: "http://forge.home.arpa:@@FORGE_PORT@@/"
+      uuid: "@@RUNNER_UUID@@"
+      # The credential the unit's LoadCredential= loads; the value is never in this file.
+      token_url: file:$CREDENTIALS_DIRECTORY/token
