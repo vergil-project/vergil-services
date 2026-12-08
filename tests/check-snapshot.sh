@@ -76,8 +76,8 @@ fresh() {
   t_instances services "$1" services-data
   echo 5555 >"${HOME}/.lima/services/ha.pid"
   printf 'p5555\ncjlimactl\n' >"${T_STATE}/lsof.out"
-  mkdir -p "${T_VM}/etc/services/forgejo"
-  : >"${T_VM}/etc/services/forgejo/compose.yaml"
+  mkdir -p "${T_VM}/etc/vergil-services/forgejo"
+  : >"${T_VM}/etc/vergil-services/forgejo/compose.yaml"
   mkdir -p "${T_VM}/srv/services/forgejo/secrets"
   printf "0123456789abcdef0123456789abcdef01234567\n" >"${T_VM}/srv/services/forgejo/secrets/runner_secret"
   rm -f "${T_STATE}/appini"

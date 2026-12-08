@@ -12,7 +12,7 @@
 #
 #   3. The services VM's own filesystem and commands: `limactl shell <vm> -- sudo <command>`
 #      and `sudo bash -s` run the command, or the script on stdin, locally, with every
-#      /srv/services and /etc/services path moved under $T_VM, and the VM-side tools
+#      /srv/services and /etc/vergil-services path moved under $T_VM, and the VM-side tools
 #      (blkid, mkfs.ext4, mount, mountpoint, chattr, chown, chmod, nerdctl) stubbed first
 #      on PATH, each logging its calls to $T_LOG (vm-exec, installed by t_init).
 #
@@ -35,11 +35,19 @@ t_init() {
   export T_LOG="${T_TMP}/calls.log"
   export T_STATE="${T_TMP}/state"
   export T_VM="${T_TMP}/vm"
-  mkdir -p "${HOME}/.config" "${T_STUBS}" "${T_STATE}" "${T_VM}/srv/services" "${T_VM}/etc/services"
+  mkdir -p "${HOME}/.config" "${T_STUBS}" "${T_STATE}" "${T_VM}/srv/services" "${T_VM}/etc"
   : >"${T_LOG}"
   t_install_bsd_stubs
   t_install_vm_stubs
+  t_vm_stock_files
   export PATH="${T_STUBS}:${PATH}"
+}
+
+# t_vm_stock_files: what a stock Ubuntu 24.04 guest holds that the CLI must not meet. /etc/services is
+# the port-name file, so a directory made there fails as it did at D1 (vergil-services#23).
+t_vm_stock_files() {
+  mkdir -p "${T_VM}/etc"
+  printf "ssh 22/tcp\n" >"${T_VM}/etc/services"
 }
 
 t_cleanup() { rm -rf "${T_TMP:-/nonexistent-never-set}"; }
@@ -123,7 +131,7 @@ t_install_vm_stubs() {
   t_stub vm-exec <<'EOF'
 remap() {
   case "$1" in
-    /srv/services* | /etc/services* | /etc/forgejo-runner* | /etc/systemd/system* | /usr/local/bin/forgejo-runner*) printf '%s\n' "${T_VM}$1" ;;
+    /srv/services* | /etc/services | /etc/vergil-services* | /etc/forgejo-runner* | /etc/systemd/system* | /usr/local/bin/forgejo-runner*) printf '%s\n' "${T_VM}$1" ;;
     *) printf '%s\n' "$1" ;;
   esac
 }
@@ -131,7 +139,7 @@ args=()
 for a in "$@"; do args+=("$(remap "$a")"); done
 export PATH="${T_STATE}/vmbin:${PATH}"
 if [ "${args[0]}" = "bash" ] && [ "${args[1]:-}" = "-s" ]; then
-  sed -e "s#/srv/services#${T_VM}/srv/services#g" -e "s#/etc/services#${T_VM}/etc/services#g" \
+  sed -e "s#/srv/services#${T_VM}/srv/services#g" -e "s#/etc/vergil-services#${T_VM}/etc/vergil-services#g" \
     -e "s#/etc/forgejo-runner#${T_VM}/etc/forgejo-runner#g" -e "s#/etc/systemd/system#${T_VM}/etc/systemd/system#g" \
     -e "s#/usr/local/bin/forgejo-runner#${T_VM}/usr/local/bin/forgejo-runner#g" | "${args[@]}"
 else

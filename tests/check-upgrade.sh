@@ -40,7 +40,7 @@ running() {
 fresh() {
   : >"${T_LOG}"
   rm -f "${T_STATE}"/cp_corrupt "${T_STATE}"/tm.plist
-  rm -rf "${SNAPDIR}" "${HOME}/.config/vergil-services/lifecycle.lock" "${HOME}/.lima/_disks" "${T_VM}/etc/services"
+  rm -rf "${SNAPDIR}" "${HOME}/.config/vergil-services/lifecycle.lock" "${HOME}/.lima/_disks" "${T_VM}/etc/vergil-services"
   : >"${T_STATE}/disks.json"
   t_disk services-data
   printf 'the data disk image' >"${DISKDIR}/datadisk"
@@ -50,8 +50,8 @@ fresh() {
   t_instances services Running services-data
   echo 5555 >"${HOME}/.lima/services/ha.pid"
   printf 'p5555\ncjlimactl\n' >"${T_STATE}/lsof.out"
-  mkdir -p "${T_VM}/etc/services/forgejo"
-  : >"${T_VM}/etc/services/forgejo/compose.yaml"
+  mkdir -p "${T_VM}/etc/vergil-services/forgejo"
+  : >"${T_VM}/etc/vergil-services/forgejo/compose.yaml"
   mkdir -p "${T_VM}/srv/services/forgejo/secrets"
   printf "0123456789abcdef0123456789abcdef01234567\n" >"${T_VM}/srv/services/forgejo/secrets/runner_secret"
   touch "${T_STATE}/appini"
@@ -81,8 +81,8 @@ t_expect_eq "$(grep -c '^pre-upgrade=yes$' "${SNAPDIR}/${SNAP}/manifest.txt")" "
 t_expect_eq "$(grep -c '^verified ' "${SNAPDIR}/${SNAP}/status")" "1" "...which verify passed"
 before "^cp ${DISKDIR}/datadisk" "nerdctl compose .* up" "upgrade backs up before it starts anything on the pinned images"
 before "limactl stop services" "limactl start" "the VM is stopped for the backup and started again by upgrade"
-t_expect_eq "$(sed -n 's/^FORGEJO_IMAGE=//p' "${T_VM}/etc/services/forgejo/compose.env")" "${FORGEJO_PIN}" "upgrade starts the stack on the Forgejo image versions.env pins"
-t_expect_eq "$(sed -n 's/^POSTGRES_IMAGE=//p' "${T_VM}/etc/services/forgejo/compose.env")" "${POSTGRES_PIN}" "...and the Postgres image it pins"
+t_expect_eq "$(sed -n 's/^FORGEJO_IMAGE=//p' "${T_VM}/etc/vergil-services/forgejo/compose.env")" "${FORGEJO_PIN}" "upgrade starts the stack on the Forgejo image versions.env pins"
+t_expect_eq "$(sed -n 's/^POSTGRES_IMAGE=//p' "${T_VM}/etc/vergil-services/forgejo/compose.env")" "${POSTGRES_PIN}" "...and the Postgres image it pins"
 t_expect_log "nerdctl exec forgejo forgejo --version" "upgrade reads the running Forgejo version"
 t_expect_eq "$(grep -c '^upgrade-succeeded ' "${SNAPDIR}/${SNAP}/status")" "1" "a successful upgrade is recorded in the pre-upgrade snapshot's status, which releases it to prune"
 t_expect_eq "$(pins_hash)" "${PINS}" "upgrade never writes versions.env"

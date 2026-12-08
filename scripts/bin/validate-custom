@@ -17,6 +17,7 @@ checks=(
   check-config
   check-disk
   check-forgejo-stack
+  check-guest-paths
   check-hosts
   check-lock
   check-protect-repo
