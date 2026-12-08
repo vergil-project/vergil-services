@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+# tests/lib/forge-fake.sh - a fake Forgejo for the account and protection checks.
+#
+# forge_fake_install (after t_init) puts a curl stub on PATH. It accepts only the form the
+# CLI uses, `curl -sS -K - -w '\n%{http_code}' [--data-binary BODY]`, reads the request from
+# the config on stdin, and answers from the state directory $T_STATE/forge. The fake
+# forgejo_exec, which the checks source after bin/services so it overrides the real one,
+# answers the `forgejo admin user ...` calls the same way. Each call is logged to $T_LOG with
+# its method, path, the user the token resolves to, the header NAMES and the body: never a
+# token, never an Authorization value, never a generated password (the fake prints a
+# password on `create --random-password`, and that output is for the caller only).
+#
+# State, under $T_STATE/forge:
+#   users/<name>          the account; "admin=0" or "admin=1"
+#   tokens/<token>        "<user>|<token name>|<id>", one per token
+#   orgs/<name>           the organization; "visibility=<v>"
+#   teams/<org>__<name>   the team's id
+#   members/<id>          one member per line
+#   limits/<user>         max_repo_creation, once PATCH has set it
+#   bp/<repo>/<branch>    a stored branch protection body; tp/<repo>/<id>, a tag protection
+#   counter               the last id handed out
+# Knobs, files a check creates to force a case:
+#   fail                  lines "METHOD /path-prefix"; a matching call answers 500
+#   tamper                a sed expression applied to every protection GET (a read-back that differs)
+#   fail-delete           every `admin user delete` fails
+#   repo-allowed          POST /user/repos answers 201 whatever the limit (the limit is not working)
+
+# forge_fake_install: write the curl stub, and the directories the fake keeps.
+forge_fake_install() {
+  mkdir -p "${T_STATE}/forge"
+  t_stub curl <<'EOF'
+S="${T_STATE}/forge"
+[ "${1:-}" = "-sS" ] && [ "${2:-}" = "-K" ] && [ "${3:-}" = "-" ] \
+  || { echo "curl stub: the CLI must call curl -sS -K -; got: $*" >&2; exit 64; }
+shift 3
+body=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -w)
+      [ "${2:-}" = '\n%{http_code}' ] || { echo "curl stub: unexpected -w $2" >&2; exit 64; }
+      shift 2
+      ;;
+    --data-binary) body="$2"; shift 2 ;;
+    *) echo "curl stub: unexpected argument $1" >&2; exit 64 ;;
+  esac
+done
+method="" url="" token="" headers=""
+unq() { local v="$1"; v="${v//\\\"/\"}"; v="${v//\\\\/\\}"; printf '%s' "${v}"; }
+while IFS= read -r line; do
+  key="${line%%=*}"; key="${key% }"
+  val="${line#*= \"}"; val="${val%\"}"
+  case "${key}" in
+    url) url="$(unq "${val}")" ;;
+    request) method="$(unq "${val}")" ;;
+    header)
+      h="$(unq "${val}")"
+      headers="${headers} ${h%%:*}"
+      case "${h}" in "Authorization: token "*) token="${h#Authorization: token }" ;; esac
+      ;;
+    max-time) ;;
+    *) echo "curl stub: unexpected config key ${key}" >&2; exit 64 ;;
+  esac
+done
+path="${url#*/api/v1}"
+user=""
+if [ -n "${token}" ] && [ -e "${S}/tokens/${token}" ]; then
+  user="$(cut -d'|' -f1 "${S}/tokens/${token}")"
+fi
+echo "curl ${method} ${path} as=${user:-none} headers=${headers# } body=${body}" >>"${T_LOG}"
+respond() { printf '%s\n%s' "$1" "$2"; exit 0; }
+[ -n "${user}" ] || respond '{"message":"invalid token"}' 401
+if [ -e "${S}/fail" ]; then
+  while IFS= read -r f; do
+    [[ "${method} ${path}" == "${f}"* ]] && respond '{"message":"forced failure"}' 500
+  done <"${S}/fail"
+fi
+next_id() {
+  local n; n="$(cat "${S}/counter" 2>/dev/null || echo 0)"; n=$((n + 1))
+  echo "${n}" >"${S}/counter"; echo "${n}"
+}
+jstr() { printf '%s' "${body}" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
+case "${method} ${path}" in
+  "GET /users/"*"/tokens")
+    n="${path#/users/}"; n="${n%/tokens}"; list=""
+    for f in "${S}"/tokens/*; do
+      [ -e "${f}" ] || continue
+      [ "$(cut -d'|' -f1 "${f}")" = "${n}" ] || continue
+      tok="$(basename "${f}")"
+      list="${list:+${list},}{\"id\":$(cut -d'|' -f3 "${f}"),\"name\":\"$(cut -d'|' -f2 "${f}")\",\"token_last_eight\":\"${tok: -8}\"}"
+    done
+    respond "[${list}]" 200
+    ;;
+  "GET /users/"*)
+    n="${path#/users/}"
+    if [ -e "${S}/users/${n}" ]; then respond "{\"login\":\"${n}\"}" 200; fi
+    respond '{"message":"user does not exist"}' 404
+    ;;
+  "POST /admin/users/"*"/orgs")
+    o="$(jstr username)"
+    if [ -e "${S}/orgs/${o}" ]; then respond '{"message":"exists"}' 422; fi
+    mkdir -p "${S}/orgs"
+    printf 'visibility=%s\n' "$(jstr visibility)" >"${S}/orgs/${o}"
+    respond "{\"username\":\"${o}\",\"visibility\":\"$(jstr visibility)\"}" 201
+    ;;
+  "GET /orgs/"*"/teams")
+    o="${path#/orgs/}"; o="${o%/teams}"; list=""
+    for f in "${S}"/teams/"${o}"__*; do
+      [ -e "${f}" ] || continue
+      name="${f##*__}"
+      list="${list:+${list},}{\"id\":$(cat "${f}"),\"name\":\"${name}\"}"
+    done
+    respond "[${list}]" 200
+    ;;
+  "POST /orgs/"*"/teams")
+    o="${path#/orgs/}"; o="${o%/teams}"
+    name="$(jstr name)"
+    if [ -e "${S}/teams/${o}__${name}" ]; then respond '{"message":"exists"}' 422; fi
+    mkdir -p "${S}/teams"
+    id="$(next_id)"; echo "${id}" >"${S}/teams/${o}__${name}"
+    respond "{\"id\":${id},\"name\":\"${name}\"}" 201
+    ;;
+  "GET /orgs/"*)
+    o="${path#/orgs/}"
+    if [ -e "${S}/orgs/${o}" ]; then respond "{\"username\":\"${o}\",$(cat "${S}/orgs/${o}" | sed 's/visibility=\(.*\)/"visibility":"\1"/')}" 200; fi
+    respond '{"message":"org does not exist"}' 404
+    ;;
+  "PUT /teams/"*"/members/"*)
+    rest="${path#/teams/}"; id="${rest%%/*}"; u="${rest##*/}"
+    mkdir -p "${S}/members"
+    grep -qxF "${u}" "${S}/members/${id}" 2>/dev/null || echo "${u}" >>"${S}/members/${id}"
+    respond "" 204
+    ;;
+  "PATCH /admin/users/"*)
+    n="${path#/admin/users/}"
+    [ -e "${S}/users/${n}" ] || respond '{"message":"no user"}' 404
+    mkdir -p "${S}/limits"
+    m="$(printf '%s' "${body}" | sed -n 's/.*"max_repo_creation":\([0-9]*\).*/\1/p')"
+    [ -z "${m}" ] || echo "${m}" >"${S}/limits/${n}"
+    respond "{\"login\":\"${n}\"}" 200
+    ;;
+  "POST /user/repos")
+    if [ -e "${S}/limits/${user}" ] && [ "$(cat "${S}/limits/${user}")" = 0 ] && [ ! -e "${S}/repo-allowed" ]; then
+      respond '{"message":"user has reached maximum limit of repositories [limit: 0]"}' 500
+    fi
+    respond '{"name":"repo"}' 201
+    ;;
+  "POST /orgs/"*"/repos")
+    if [ -e "${S}/limits/${user}" ] && [ ! -e "${S}/repo-allowed" ]; then
+      respond '{"message":"not allowed to create repository in organization"}' 403
+    fi
+    respond '{"name":"repo"}' 201
+    ;;
+  "POST /orgs")
+    if [ -e "${S}/limits/${user}" ] && [ ! -e "${S}/repo-allowed" ]; then
+      respond '{"message":"not allowed to create organization"}' 403
+    fi
+    respond '{"username":"org"}' 201
+    ;;
+  "POST /repos/"*"/branch_protections")
+    repo="${path#/repos/}"; repo="${repo%%/branch_protections}"; repo="${repo#*/}"
+    b="$(jstr rule_name)"
+    if [ -e "${S}/bp/${repo}/${b}" ]; then respond '{"message":"exists"}' 422; fi
+    mkdir -p "${S}/bp/${repo}"; printf '%s' "${body}" >"${S}/bp/${repo}/${b}"
+    respond "${body}" 201
+    ;;
+  "PATCH /repos/"*"/branch_protections/"*)
+    repo="${path#/repos/}"; repo="${repo#*/}"; repo="${repo%%/branch_protections/*}"
+    b="${path##*/branch_protections/}"
+    [ -e "${S}/bp/${repo}/${b}" ] || respond '{"message":"no rule"}' 404
+    printf '%s' "${body}" >"${S}/bp/${repo}/${b}"
+    respond "${body}" 200
+    ;;
+  "GET /repos/"*"/branch_protections/"*)
+    repo="${path#/repos/}"; repo="${repo#*/}"; repo="${repo%%/branch_protections/*}"
+    b="${path##*/branch_protections/}"
+    if [ -e "${S}/bp/${repo}/${b}" ]; then
+      out="$(cat "${S}/bp/${repo}/${b}")"
+      [ -e "${S}/tamper" ] && out="$(printf '%s' "${out}" | sed -e "$(cat "${S}/tamper")")"
+      respond "${out}" 200
+    fi
+    respond '{"message":"no rule"}' 404
+    ;;
+  "GET /repos/"*"/tag_protections")
+    repo="${path#/repos/}"; repo="${repo#*/}"; repo="${repo%/tag_protections}"; list=""
+    for f in "${S}/tp/${repo}"/*; do
+      [ -e "${f}" ] || continue
+      list="${list:+${list},}$(cat "${f}")"
+    done
+    respond "[${list}]" 200
+    ;;
+  "POST /repos/"*"/tag_protections")
+    repo="${path#/repos/}"; repo="${repo#*/}"; repo="${repo%/tag_protections}"
+    id="$(next_id)"; mkdir -p "${S}/tp/${repo}"
+    stored="{\"id\":${id},${body#\{}"
+    printf '%s' "${stored}" >"${S}/tp/${repo}/${id}"
+    respond "${stored}" 201
+    ;;
+  "PATCH /repos/"*"/tag_protections/"*)
+    repo="${path#/repos/}"; repo="${repo#*/}"; repo="${repo%%/tag_protections/*}"
+    id="${path##*/}"
+    [ -e "${S}/tp/${repo}/${id}" ] || respond '{"message":"no tag rule"}' 404
+    stored="{\"id\":${id},${body#\{}"
+    printf '%s' "${stored}" >"${S}/tp/${repo}/${id}"
+    respond "${stored}" 200
+    ;;
+  "GET /repos/"*"/tag_protections/"*)
+    repo="${path#/repos/}"; repo="${repo#*/}"; repo="${repo%%/tag_protections/*}"
+    id="${path##*/}"
+    if [ -e "${S}/tp/${repo}/${id}" ]; then
+      out="$(cat "${S}/tp/${repo}/${id}")"
+      [ -e "${S}/tamper" ] && out="$(printf '%s' "${out}" | sed -e "$(cat "${S}/tamper")")"
+      respond "${out}" 200
+    fi
+    respond '{"message":"no tag rule"}' 404
+    ;;
+  *)
+    echo "curl stub: no route for ${method} ${path}" >>"${T_LOG}"
+    respond '{"message":"no route"}' 404
+    ;;
+esac
+EOF
+}
+
+# forge_fake_reset: an empty forge, a clean log, and no token file from an earlier run.
+forge_fake_reset() {
+  rm -rf "${T_STATE}/forge" "${HOME}/.config/vergil/forge"
+  mkdir -p "${T_STATE}/forge"
+  : >"${T_LOG}"
+}
+
+# forgejo_exec: the fake of `forgejo <args>` in the Forgejo container.
+forgejo_exec() {
+  local S="${T_STATE}/forge" name="" user="" tname="" tok id n=0 f arg prev="" admin=0
+  echo "forgejo $*" >>"${T_LOG}"
+  case " $* " in *" --admin "*) admin=1 ;; esac
+  case "$1 $2 $3" in
+    "admin user create")
+      for arg in "$@"; do
+        [ "${prev}" = "--username" ] && name="${arg}"
+        prev="${arg}"
+      done
+      [ -n "${name}" ] || { echo "fake: create without --username" >&2; return 64; }
+      if [ -e "${S}/users/${name}" ]; then echo "user already exists" >&2; return 1; fi
+      mkdir -p "${S}/users"
+      echo "admin=${admin}" >"${S}/users/${name}"
+      case " $* " in
+        *" --random-password "*) echo "generated random password is 'PW-${name}-${RANDOM}${RANDOM}'" ;;
+      esac
+      ;;
+    "admin user generate-access-token")
+      for arg in "$@"; do
+        case "${prev}" in
+          -u) user="${arg}" ;;
+          --token-name) tname="${arg}" ;;
+        esac
+        prev="${arg}"
+      done
+      [ -e "${S}/users/${user}" ] || { echo "fake: no user ${user}" >&2; return 1; }
+      tok="$(printf '%s-%s-%s' "${user}" "${tname}" "${RANDOM}${RANDOM}${RANDOM}" | shasum -a 256 | cut -c1-40)"
+      id="$(cat "${S}/counter" 2>/dev/null || echo 0)"; id=$((id + 1)); echo "${id}" >"${S}/counter"
+      mkdir -p "${S}/tokens"
+      printf '%s|%s|%s\n' "${user}" "${tname}" "${id}" >"${S}/tokens/${tok}"
+      echo "${tok}"
+      ;;
+    "admin user delete")
+      for arg in "$@"; do
+        [ "${prev}" = "--username" ] && name="${arg}"
+        prev="${arg}"
+      done
+      if [ -e "${S}/fail-delete" ]; then echo "fake: delete refused" >&2; return 1; fi
+      [ -e "${S}/users/${name}" ] || { echo "fake: no user ${name}" >&2; return 1; }
+      rm -f "${S}/users/${name}"
+      for f in "${S}"/tokens/*; do
+        [ -e "${f}" ] || continue
+        [ "$(cut -d'|' -f1 "${f}")" = "${name}" ] && rm -f "${f}"
+      done
+      return 0
+      ;;
+    "admin user list")
+      printf 'ID  Username  Email  IsAdmin\n'
+      for f in "${S}"/users/*; do
+        [ -e "${f}" ] || continue
+        n=$((n + 1))
+        printf '%s  %s  %s@forge.home.arpa  %s\n' "${n}" "$(basename "${f}")" "$(basename "${f}")" \
+          "$(sed -n 's/^admin=//p' "${f}")"
+      done
+      return 0
+      ;;
+    *) echo "fake: unexpected forgejo $*" >&2; return 64 ;;
+  esac
+  return 0
+}
