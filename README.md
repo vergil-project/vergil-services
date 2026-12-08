@@ -605,17 +605,18 @@ The sizes are the spike's proposal, inferred from its measurements, and run for 
 ## The network
 
 The services VM and the agent VMs share Lima's `user-v2` network, with no root-installed helper and no
-bridged mode. The services VM's MAC address is pinned in its template so its address on that network does
-not depend on Lima's derivation or on which Mac runs it:
+bridged mode. The template pins no MAC address: Lima derives the services VM's interface MAC itself
+(`52:55:55` followed by a hash of the Mac's machine ID and the instance directory).
 
 | Setting | Value |
 |---|---|
-| MAC address | `02:76:72:67:73:01` (locally administered, unicast) |
 | `SERVICES_ADDRESS` default | `192.168.104.1` |
 
-The address rests on the pinned MAC and on `~/.lima/_networks/user-v2/leases.json`. If that file is lost, the
-first VM to start gets `.1`, so the services VM must start first. `up` exits 1 when the VM's address is not
-`SERVICES_ADDRESS`. That `user-v2` accepts the pinned MAC is shown on the Mac, at D1's first start.
+The address is held by `~/.lima/_networks/user-v2/leases.json`, which the `user-v2` daemon saves when it stops
+cleanly and reloads at start, and by `up`, which exits 1 when the VM's address is not `SERVICES_ADDRESS`. After an
+unclean stop of the daemon (a crash, a forced kill, or a reboot without stopping it) the address is not
+guaranteed, and `up`'s check fails loudly. If the lease file is lost, the first VM to start gets `.1`, so the
+services VM must start first.
 
 Only the services VM may hold the Mac's `127.0.0.1:<FORGE_PORT>`. `up` and `status` check, with `lsof`, that
 its only listener is the services VM's own Lima host agent, and exit 1 naming the process otherwise.

@@ -28,13 +28,14 @@ containerd:
 # The blocks that the restore test's throwaway VM leaves out are fenced by BEGIN and END
 # comments with their block names (lib/vm.sh, _render_template); the live VM keeps them all.
 
-# NETWORK_MODE: Lima's user-v2, no bridged mode and no root-installed helper. The MAC is
-# pinned (a locally administered, unicast address) so the VM's address does not depend on
-# Lima's derivation or on which Mac runs it; see the README.
+# NETWORK_MODE: Lima's user-v2, no bridged mode and no root-installed helper. The template pins
+# no MAC: Lima derives the interface's MAC itself (52:55:55 and a hash of the Mac's machine ID
+# and the instance directory). The address is held by user-v2's leases.json, which the daemon
+# saves when it stops cleanly, and by up's check that the address is SERVICES_ADDRESS; see the
+# README.
 # @@BEGIN shared-network@@
 networks:
   - lima: "user-v2"
-    macAddress: "02:76:72:67:73:01"
 # @@END shared-network@@
 
 # DATA_DISK: the active disk, attached with Lima's formatting off. The provisioning below

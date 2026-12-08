@@ -42,6 +42,11 @@ Security-sensitive findings of the trials are held by the human and are not part
 | `DATA_DISK` | Raw Lima disk, ext4 inside the VM, mounted at `/srv/services`; Time Machine exclusion | Trial; meets the spec; ruling 7 for flush durability |
 | `SNAPSHOT_COPY` | Plain `cp`; restore by `limactl disk import`; size bound by `du -k` ratio | Ruling 6 |
 
+Note, 2026-12-08: the "MAC pinned" in the `NETWORK_MODE` row above, and the MAC pin in ruling 8, is not applied
+under `user-v2`. D1's host session saw the guest's `eth0` at `52:55:55:7a:b5:cb`, Lima's derived MAC, not the
+template's pinned `02:76:72:67:73:01`. The address is held by the `user-v2` lease file and by `up`'s
+`SERVICES_ADDRESS` check. The template no longer pins a MAC (vergil-project/vergil-services#24).
+
 ## SERVICE_RUNTIME
 
 **Trials** (the trial, `SERVICE_RUNTIME`):

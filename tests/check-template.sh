@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/check-template.sh - the services VM's rendered Lima template and its packet
-# filter (plan task 2; Review focus 8). The MAC and the ruleset's load at boot are
-# shown on the Mac at D1; this check pins what the template says.
+# filter (plan task 2; Review focus 8). The ruleset's load at boot is shown on the Mac
+# at D1; this check pins what the template says.
 # shellcheck disable=SC2016,SC2088 # patterns match literal $NAMES; a literal ~ is what identities.toml holds
 set -uo pipefail
 # shellcheck source=/dev/null
@@ -46,10 +46,7 @@ t_expect_eq "$(q '.containerd.user')" "false" "no user containerd"
 # network
 t_expect_eq "$(q '.networks | length')" "1" "it has one networks: entry"
 t_expect_eq "$(q '.networks[0].lima')" "user-v2" "the entry is lima: user-v2"
-MAC="$(q '.networks[0].macAddress')"
-if [[ "${MAC}" =~ ^[0-9a-f]{2}(:[0-9a-f]{2}){5}$ ]]; then t_pass "the entry pins a MAC address"; else t_fail "the entry pins a MAC address" "got '${MAC}'"; fi
-t_expect_eq "$((16#${MAC:0:2} & 3))" "2" "the MAC is locally administered and unicast"
-t_expect_eq "$(grep -c "${MAC}" "${T_ROOT}/README.md")" "1" "the README records the MAC"
+t_expect_eq "$(q '.networks[0] | has("macAddress")')" "false" "the entry pins no MAC address; Lima derives the interface's MAC"
 t_expect_eq "$(grep -ci 'mode: *bridged\|bridged:' "${R}")" "0" "no networks: entry is bridged"
 t_expect_eq "$(q '[.networks[] | select(has("mode"))] | length')" "0" "no networks: entry sets a mode"
 
