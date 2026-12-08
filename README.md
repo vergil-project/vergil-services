@@ -9,6 +9,12 @@ Vergil's portable services host: a Lima VM, its services (Forgejo first) and the
 - [Commands](#commands)
 - [The forge's one origin](#the-forges-one-origin)
 - [First run](#first-run)
+- [Bootstrap](#bootstrap)
+- [The stack](#the-stack)
+- [Data-disk ownership](#data-disk-ownership)
+- [Sign-in and private repositories](#sign-in-and-private-repositories)
+- [Mermaid diagrams](#mermaid-diagrams)
+- [Accepted constraint: the local socket](#accepted-constraint-the-local-socket)
 - [The active disk](#the-active-disk)
 - [The data disk and Time Machine](#the-data-disk-and-time-machine)
 - [The VM's sizes](#the-vms-sizes)
@@ -20,8 +26,8 @@ Vergil's portable services host: a Lima VM, its services (Forgejo first) and the
 
 ## Status
 
-Early development. The VM and its lifecycle commands exist; the Forgejo stack, accounts, runner
-and snapshots come in later tasks of the epic
+Early development. The VM, its lifecycle commands, the Forgejo and Postgres stack and the first
+`bootstrap` exist; accounts, the runner and snapshots come in later tasks of the epic
 ([vergil-project/.github#1996](https://github.com/vergil-project/.github/issues/1996)).
 
 ## Overview
@@ -39,8 +45,9 @@ and the managed Python that `vrg-host` installs with `uv`.
 
 | Command | What it does |
 |---|---|
-| `bin/services up` | Checks the data disk, starts the VM, checks its shared-network address, writes `~/.config/vergil/services-hosts` and `services-forge-origin`, checks the Mac's `/etc/hosts`, then starts the stack once its data exists and checks the forge's port. |
-| `bin/services down` | Stops the VM. |
+| `bin/services bootstrap` | The first run on a data disk: creates and excludes the disk (or checks an existing one), starts the VM, formats and mounts the disk, generates the instance secrets and `app.ini` inside the VM and sets every owner and mode. It refuses a disk that carries a file system. See [Bootstrap](#bootstrap). |
+| `bin/services up` | Checks the data disk, starts the VM, checks its shared-network address, writes `~/.config/vergil/services-hosts` and `services-forge-origin`, checks the Mac's `/etc/hosts`, then starts the stack once its data exists and checks the forge's port. With no `forgejo/conf/app.ini` on the disk it starts the VM only and says `bootstrap` comes next. |
+| `bin/services down` | Stops the stack cleanly, so Postgres shuts down first, then the VM. |
 | `bin/services status` | Shows the VM, its address, the data disk (name, size, use, Time Machine exclusion), the lifecycle lock, the forward and, once the stack runs, each container network's subnet and each container's address. It takes no lock and exits 1 when anything is wrong. |
 | `bin/services rebuild` | `down`, recreate the VM from its template with the active disk attached, then `up`. It never changes a disk's contents. |
 | `bin/services exclude-disk [<disk>]` | Excludes the data disk's directory from Time Machine (the active disk when none is named), then checks it. |
@@ -85,8 +92,113 @@ run without it and accepts no per-identity fallback.
    The Mac reaches the forge only through its loopback forward, so the human's sessions never cross the
    shared VM network. `up` refuses to go on while `/etc/hosts` maps the name to anything else.
 
-2. `bin/services bootstrap` (a later task) creates and formats the data disk and fills it.
+2. `bin/services bootstrap` creates, formats and fills the data disk (see [Bootstrap](#bootstrap)).
 3. `bin/services up`.
+
+## Bootstrap
+
+`bin/services bootstrap` runs once per data disk, under the lifecycle lock, and needs no stack running.
+In order, it:
+
+1. records `SERVICES_DATA_DISK` as the active disk when none is recorded yet; then creates the active disk
+   (`limactl disk create`, `SERVICES_DATA_DISK_SIZE`, raw) and excludes it from Time Machine when it does not
+   exist, or checks it (containment, Time Machine) when it does;
+2. starts the VM, with the disk attached and unmounted while it is blank;
+3. probes the disk inside the VM with `blkid -p` on its by-path device. Exit 2 (no signature) means blank.
+   Exit 0 (a signature) stops it with `the data disk <name> already carries a file system; bootstrap
+   creates new data only`, before any `mkfs`; any other exit stops it with an error. The disk's name is also
+   its file system's label, so a name of more than 16 characters is refused;
+4. formats the disk (`mkfs.ext4`) and mounts it at `/srv/services`, with `chattr +i` set on the empty
+   mountpoint first;
+5. creates `forgejo/` and `postgres/` and generates the five instance secrets under
+   `/srv/services/forgejo/secrets/`, inside the VM: `secret_key`, `internal_token` and `jwt_secret` from a
+   one-shot `nerdctl run --rm` of the pinned Forgejo image, the runner secret from `openssl rand -hex 20`
+   and the database password from `openssl rand -hex 24`. None is ever printed or an argument on the Mac.
+   It renders `app.ini` from `services/forgejo/app.ini.tmpl`, with `[database] PASSWD` from `db_password`;
+6. sets every owner and mode (`apply_ownership`).
+
+The secrets are generated once and never regenerated: a second `bootstrap` finds a disk with a file system
+and stops. This is why `bootstrap` never formats a disk that has a file system, whether or not it holds
+data: the secrets and the Forgejo and Postgres data on it cannot be rebuilt from anything.
+
+### Starting over
+
+A `bootstrap` that fails after step 4 leaves a formatted disk, which a second `bootstrap` refuses. No
+command erases a data disk. Starting over is a deliberate manual step, by hand, with the VM stopped
+(`bin/services down`):
+
+```sh
+limactl disk delete <disk name>
+```
+
+then remove `~/.config/vergil-services/active-disk` (or leave it, naming a disk that no longer exists, and
+`bootstrap` creates it again) and run `bin/services bootstrap`. This destroys the disk's data and secrets.
+
+## The stack
+
+`services/forgejo/compose.yaml` runs Forgejo and Postgres on the VM's rootful containerd, with the images
+pinned, each by tag and content digest, in `services/forgejo/versions.env` (the only place a version is
+written). `up` copies the compose file and `compose.env` (the images, `FORGE_PORT` and `SERVICES_ADDRESS`; no
+secret) to `/etc/services/forgejo/` in the VM and runs `nerdctl compose up -d`.
+
+- Postgres sits only on `forge-internal`, an internal compose network, and publishes nothing. It reads its
+  password only through `POSTGRES_PASSWORD_FILE` from the `db_password` secret, and every network connection
+  authenticates with it. No committed file holds a password.
+- Forgejo is on `forge-internal` and on a second network that carries its one published port, `FORGE_PORT`,
+  published on exactly two addresses: the VM's shared-network address and the VM's own `127.0.0.1` (for the
+  Mac's forward). Nothing publishes on `0.0.0.0` or on port 80. The VM's packet filter, not these
+  declarations, is the network boundary.
+- Forgejo cannot read its database password from a file, so `bootstrap` writes it into `app.ini`
+  (`[database] PASSWD`, mode `0600`, owner `1000:1000`, on the data disk).
+- `app.ini` also sets `DOMAIN = forge.home.arpa`, `HTTP_PORT` and `ROOT_URL` from `FORGE_PORT`, no SSH,
+  `OFFLINE_MODE`, `INSTALL_LOCK`, Actions on, registration off, and the instance secrets as `file:` URIs
+  under `/run/forgejo-secrets/`.
+- The Forgejo image is the `-rootless` one (uid 1000, no s6 or root inside it) on rootful containerd.
+  `lib/forgejo.sh`'s `forgejo_exec` runs `forgejo` inside its container, for the accounts and the runner's
+  registration.
+
+## Data-disk ownership
+
+Every path the containers read or write on the data disk has the owner, group and mode in the decision
+record's `DATA_DISK` table, set inside the VM by `apply_ownership` (`lib/forgejo.sh`), which `bootstrap`
+calls. Nothing grants the group anything, and a restore carries the owners in the image.
+
+| Path | Owner | Mode |
+|---|---|---|
+| `/srv/services` | `0:0` | `0755` |
+| `forgejo/`, `forgejo/data/`, `forgejo/conf/` | `1000:1000` | `0700` |
+| `forgejo/conf/app.ini` | `1000:1000` | `0600` |
+| `forgejo/secrets/` | `0:0` | `0711` |
+| `secret_key`, `internal_token`, `jwt_secret` | `1000:1000` | `0400` |
+| `db_password` | `999:999` | `0400` |
+| `runner_secret` | `0:0` | `0400` |
+| `postgres/` | `999:999` | `0700` |
+
+The Mac's Apple virtiofs mount enforced none of this inside the guest, which is why the data lives on a
+data disk formatted inside the VM, where a non-owner uid can neither read an owner-only file nor write into
+an owner-only directory.
+
+## Sign-in and private repositories
+
+Nothing on the forge is visible without signing in. `app.ini` sets `[service] REQUIRE_SIGNIN_VIEW = true`,
+`[service] DISABLE_REGISTRATION = true` and `[repository] FORCE_PRIVATE = true` (every repository, present
+and future, is private), and the organization is created private by a later task. An unauthenticated
+request, from any VM or any job, reads no user, organization or repository content.
+
+## Mermaid diagrams
+
+Forgejo refuses to render a Mermaid source longer than `[markup] MERMAID_MAX_SOURCE_CHARACTERS` (default
+5000 characters). The fleet's docs carry generated task graphs (epic
+[vergil-project/.github#2053](https://github.com/vergil-project/.github/issues/2053)), so `app.ini` sets it to
+100000. Raise it when a generated graph needs more; `-1` would disable the check and is not used.
+
+## Accepted constraint: the local socket
+
+Postgres authenticates every network connection with the `db_password` secret. The local socket inside the
+Postgres container keeps the image's `trust` method, and that is an accepted constraint: only root on the
+`services` VM can reach that socket (through `nerdctl exec`), and root there can already read the Postgres
+data directory and `db_password`, so authenticating the socket adds no boundary and would complicate backup
+and restore, whose `pg_dump` and `pg_restore` run inside the container.
 
 ## The active disk
 

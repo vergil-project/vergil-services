@@ -4,8 +4,9 @@
 # runs within its limits. See README.md.
 #
 # usage: bin/services <command>
+#   bootstrap    create, format and fill the data disk (the first run only)
 #   up           start the VM, then the stack once its data exists
-#   down         stop the VM
+#   down         stop the stack, then the VM
 #   status       show the VM, the data disk, the lock and the forward
 #   rebuild      recreate the VM from its template, keeping the data disk
 #   exclude-disk [<disk>]   exclude the data disk from Time Machine
@@ -26,6 +27,8 @@ source "${SERVICES_ROOT}/lib/disk.sh"
 source "${SERVICES_ROOT}/lib/hosts.sh"
 # shellcheck source=../lib/vm.sh
 source "${SERVICES_ROOT}/lib/vm.sh"
+# shellcheck source=../lib/forgejo.sh
+source "${SERVICES_ROOT}/lib/forgejo.sh"
 
 # Every command that starts, stops or changes the VM, the data disk or the forge's
 # accounts, rights and tokens takes the one host-wide lock, here and nowhere else. A
@@ -45,7 +48,7 @@ is_locked_command() {
 }
 
 usage() {
-  echo "usage: bin/services <up|down|status|rebuild|exclude-disk [<disk>]>" >&2
+  echo "usage: bin/services <bootstrap|up|down|status|rebuild|exclude-disk [<disk>]>" >&2
 }
 
 main() {

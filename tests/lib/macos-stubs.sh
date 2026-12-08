@@ -10,6 +10,12 @@
 #   2. A throwaway HOME, and stubs of the tools the CLI drives on the Mac (limactl,
 #      tmutil, lsof, sysctl, uv, nerdctl), each logging its calls to $T_LOG.
 #
+#   3. The services VM's own filesystem and commands: `limactl shell <vm> -- sudo <command>`
+#      and `sudo bash -s` run the command, or the script on stdin, locally, with every
+#      /srv/services and /etc/services path moved under $T_VM, and the VM-side tools
+#      (blkid, mkfs.ext4, mount, mountpoint, chattr, chown, chmod, nerdctl) stubbed first
+#      on PATH, each logging its calls to $T_LOG (vm-exec, installed by t_init).
+#
 # Source it from a check: `source "$(dirname "$0")/lib/macos-stubs.sh"`, then call
 # t_init. Tasks 3 and 6 reuse it.
 
@@ -28,9 +34,11 @@ t_init() {
   export T_STUBS="${T_TMP}/bin"
   export T_LOG="${T_TMP}/calls.log"
   export T_STATE="${T_TMP}/state"
-  mkdir -p "${HOME}/.config" "${T_STUBS}" "${T_STATE}"
+  export T_VM="${T_TMP}/vm"
+  mkdir -p "${HOME}/.config" "${T_STUBS}" "${T_STATE}" "${T_VM}/srv/services" "${T_VM}/etc/services"
   : >"${T_LOG}"
   t_install_bsd_stubs
+  t_install_vm_stubs
   export PATH="${T_STUBS}:${PATH}"
 }
 
@@ -91,6 +99,84 @@ for a in "\$@"; do
   esac
 done
 exec ${real} "\$@"
+EOF
+}
+
+# t_vm_stub <name>: write the script on stdin as a stub of a command inside the services VM.
+t_vm_stub() {
+  mkdir -p "${T_STATE}/vmbin"
+  { echo '#!/usr/bin/env bash'; cat; } >"${T_STATE}/vmbin/$1"
+  chmod +x "${T_STATE}/vmbin/$1"
+}
+
+# t_install_vm_stubs: `vm-exec`, which the limactl stub runs for `limactl shell <vm> --
+# sudo <command>`, and the VM-side tools it puts first on PATH. State, under $T_STATE:
+#   blkid_rc       the exit status of `blkid -p <dev>` (default 2: no signature)
+#   mounted        present once /srv/services is mounted
+#   nerdctl_fail   present: `nerdctl run` exits 1
+# chown only logs (the container's user may not own what the VM's table names); chmod logs
+# and applies, so a check can read the modes back with `stat -f %Lp`.
+t_install_vm_stubs() {
+  local real_openssl
+  t_stub vm-exec <<'EOF'
+remap() {
+  case "$1" in
+    /srv/services* | /etc/services*) printf '%s\n' "${T_VM}$1" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+args=()
+for a in "$@"; do args+=("$(remap "$a")"); done
+export PATH="${T_STATE}/vmbin:${PATH}"
+if [ "${args[0]}" = "bash" ] && [ "${args[1]:-}" = "-s" ]; then
+  sed -e "s#/srv/services#${T_VM}/srv/services#g" -e "s#/etc/services#${T_VM}/etc/services#g" | "${args[@]}"
+else
+  "${args[@]}"
+fi
+EOF
+  t_vm_stub blkid <<'EOF'
+echo "blkid $*" >>"${T_LOG}"
+[ "${1:-}" = "-p" ] && [ "$#" -eq 2 ] || { echo "blkid stub: unexpected call: $*" >&2; exit 64; }
+exit "$(cat "${T_STATE}/blkid_rc" 2>/dev/null || echo 2)"
+EOF
+  t_vm_stub mkfs.ext4 <<'EOF'
+echo "mkfs.ext4 $*" >>"${T_LOG}"
+EOF
+  t_vm_stub mount <<'EOF'
+echo "mount $*" >>"${T_LOG}"
+: >"${T_STATE}/mounted"
+EOF
+  t_vm_stub mountpoint <<'EOF'
+[ "${1:-}" = "-q" ] && [ "$#" -eq 2 ] || { echo "mountpoint stub: unexpected call: $*" >&2; exit 64; }
+[ -e "${T_STATE}/mounted" ]
+EOF
+  t_vm_stub chattr <<'EOF'
+echo "chattr $*" >>"${T_LOG}"
+EOF
+  t_vm_stub chown <<'EOF'
+echo "chown $*" >>"${T_LOG}"
+EOF
+  real_openssl="$(command -v openssl)"
+  t_vm_stub openssl <<EOF
+echo "openssl \$*" >>"\${T_LOG}"
+exec ${real_openssl} "\$@"
+EOF
+  t_vm_stub chmod <<EOF
+echo "chmod \$*" >>"\${T_LOG}"
+exec $(command -v chmod) "\$@"
+EOF
+  t_vm_stub nerdctl <<'EOF'
+echo "nerdctl $*" >>"${T_LOG}"
+case "${1:-}" in
+  run)
+    [ "${2:-}" = "--rm" ] && [ "${4:-}" = "forgejo" ] && [ "${5:-}" = "generate" ] && [ "${6:-}" = "secret" ] \
+      || { echo "nerdctl stub: unexpected run: $*" >&2; exit 64; }
+    [ ! -e "${T_STATE}/nerdctl_fail" ] || { echo "nerdctl stub: run failed" >&2; exit 1; }
+    printf 'secret-%s-%s' "$7" "${RANDOM}${RANDOM}" | shasum -a 256 | cut -c1-64
+    ;;
+  compose | exec) ;;
+  *) echo "nerdctl stub: unexpected call: $*" >&2; exit 64 ;;
+esac
 EOF
 }
 
@@ -163,6 +249,16 @@ case "${1:-}" in
   disk)
     case "${2:-}" in
       list) cat "${T_STATE}/disks.json" 2>/dev/null ;;
+      create)
+        # limactl disk create <name> --size <size> --format raw
+        if [ "$#" -ne 7 ] || [ "$4" != "--size" ] || [ "$6" != "--format" ] || [ "$7" != "raw" ]; then
+          echo "limactl stub: unexpected: $*" >&2
+          exit 64
+        fi
+        printf '{"name":"%s","size":1,"dir":"%s/.lima/_disks/%s"}\n' "$3" "${HOME}" "$3" >>"${T_STATE}/disks.json"
+        mkdir -p "${HOME}/.lima/_disks/$3"
+        : >"${HOME}/.lima/_disks/$3/datadisk"
+        ;;
       *) echo "limactl stub: unexpected: $*" >&2; exit 64 ;;
     esac
     ;;
@@ -190,12 +286,17 @@ case "${1:-}" in
         echo "[{\"ifname\":\"eth0\",\"addr_info\":[{\"family\":\"inet\",\"local\":\"$(cat "${T_STATE}/vm_address")\"}]}]"
         ;;
       "sudo test -f /srv/services/forgejo/conf/app.ini")
-        [ -e "${T_STATE}/appini" ]
+        [ -e "${T_STATE}/appini" ] || [ -e "${T_VM}/srv/services/forgejo/conf/app.ini" ]
         ;;
       "sudo nerdctl ps -q") cat "${T_STATE}/ps" 2>/dev/null; exit 0 ;;
       "sudo nerdctl network ls --format {{.Name}}") echo bridge ;;
       "sudo nerdctl network inspect "*) cat "${T_STATE}/network-inspect.json" ;;
       "sudo nerdctl inspect "*) cat "${T_STATE}/inspect.json" ;;
+      "sudo "*)
+        # the services VM's own commands (t_install_vm_stubs)
+        shift   # sudo
+        exec vm-exec "$@"
+        ;;
       *) echo "limactl stub: unexpected shell call: $*" >&2; exit 64 ;;
     esac
     ;;

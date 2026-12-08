@@ -1,0 +1,50 @@
+; Forgejo's app.ini, rendered by `bin/services bootstrap` inside the services VM into
+; /srv/services/forgejo/conf/app.ini (owner 1000:1000, mode 0600). The two placeholders,
+; each between two pairs of at signs, are the only values it fills: FORGE_PORT from
+; config.env and DB_PASSWD from the generated db_password secret, which never leaves the
+; VM. Keys are the ones docs/decisions/0001-bootstrap-spike.md (SERVICE_RUNTIME) records.
+
+APP_NAME = Home forge
+RUN_MODE = prod
+
+[server]
+DOMAIN = forge.home.arpa
+HTTP_PORT = @@FORGE_PORT@@
+ROOT_URL = http://forge.home.arpa:@@FORGE_PORT@@/
+DISABLE_SSH = true
+START_SSH_SERVER = false
+OFFLINE_MODE = true
+
+[database]
+DB_TYPE = postgres
+HOST = postgres:5432
+NAME = forgejo
+USER = forgejo
+PASSWD = @@DB_PASSWD@@
+
+[security]
+INSTALL_LOCK = true
+SECRET_KEY_URI = file:/run/forgejo-secrets/secret_key
+INTERNAL_TOKEN_URI = file:/run/forgejo-secrets/internal_token
+
+[oauth2]
+JWT_SECRET_URI = file:/run/forgejo-secrets/jwt_secret
+
+; Nothing is visible without signing in, no repository is ever public, and nobody
+; registers themselves (spec section 5.1).
+[service]
+DISABLE_REGISTRATION = true
+REQUIRE_SIGNIN_VIEW = true
+
+[repository]
+FORCE_PRIVATE = true
+
+[actions]
+ENABLED = true
+
+; Epic vergil-project/.github#2053 (epic-visuals) renders Mermaid diagrams in the fleet's
+; docs, and Forgejo refuses a source longer than this many characters (default 5000). The
+; value is a ceiling set above the largest generated task graph the fleet expects; it is
+; raised, not removed (-1 would disable the check), when a graph needs more.
+[markup]
+MERMAID_MAX_SOURCE_CHARACTERS = 100000
