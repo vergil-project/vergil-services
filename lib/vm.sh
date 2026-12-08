@@ -1,0 +1,366 @@
+#!/usr/bin/env bash
+# lib/vm.sh - the services VM: its template, the host-wide lifecycle lock and the up,
+# down, status and rebuild commands. Sourced by bin/services after lib/config.sh,
+# lib/disk.sh and lib/hosts.sh.
+
+SERVICES_ROOT="${SERVICES_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+SNAPSHOT_MARKER=".vrg-services-snapshot"
+APP_INI="/srv/services/forgejo/conf/app.ini"
+SHARED_IF="eth0"
+
+# --- the lifecycle lock -----------------------------------------------------------
+
+_lock_dir() { printf '%s\n' "${SERVICES_CONFIG_DIR}/lifecycle.lock"; }
+
+# _boot_sec: the Mac's boot time, in seconds, from `sysctl -n kern.boottime`.
+_boot_sec() {
+  local out sec
+  out="$(sysctl -n kern.boottime)" || { err "sysctl -n kern.boottime failed"; return 1; }
+  sec="$(printf '%s\n' "${out}" | sed -n 's/^{ sec = \([0-9][0-9]*\),.*/\1/p')"
+  [ -n "${sec}" ] || { err "cannot read the boot time from: ${out}"; return 1; }
+  printf '%s\n' "${sec}"
+}
+
+# _lock_field <field>: one field of the lock's holder record.
+_lock_field() { sed -n "s/^$1=//p" "$(_lock_dir)/holder" 2>/dev/null | head -n 1; }
+
+_lock_claim() {
+  local dir boot
+  dir="$(_lock_dir)"
+  boot="$(_boot_sec)" || return 1
+  mkdir -p "$(dirname "${dir}")" || return 1
+  if ! mkdir "${dir}" 2>/dev/null; then return 2; fi
+  printf 'command=%s\npid=%s\nboot=%s\n' "$1" "$$" "${boot}" >"${dir}/holder" || { rm -rf "${dir}"; return 1; }
+  LIFECYCLE_LOCK_HELD=1
+  trap 'lifecycle_unlock' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+}
+
+# _unmarked_snapshots: the snapshot directories that hold an image but no marker, the
+# ones a backup the restart interrupted leaves behind.
+_unmarked_snapshots() {
+  local d
+  [ -d "${SERVICES_SNAPSHOT_DIR}" ] || return 0
+  for d in "${SERVICES_SNAPSHOT_DIR}"/*/; do
+    [ -d "${d}" ] || continue
+    if [ -e "${d}datadisk" ] && [ ! -e "${d}${SNAPSHOT_MARKER}" ]; then
+      printf '%s\n' "${d%/}"
+    fi
+  done
+}
+
+# lifecycle_lock <command>: take the host-wide lock for the whole run of <command>: an
+# atomic mkdir of ~/.config/vergil-services/lifecycle.lock holding the holder's command,
+# PID and the Mac's boot time, released on every exit path. Refuses at once, naming the
+# holder, when it is held. A lock recorded in an earlier boot cannot have a live holder:
+# it is taken over, logged to <SERVICES_SNAPSHOT_DIR>/backup.log and printed, naming any
+# snapshot directory a restart interrupted. A lock from this boot whose PID is gone is
+# reported, never taken over. Only bin/services's dispatcher calls it, once.
+lifecycle_lock() {
+  local command="$1" dir rc=0 holder_cmd holder_pid holder_boot boot stale msg stamp d unmarked
+  dir="$(_lock_dir)"
+  _lock_claim "${command}" || rc=$?
+  case "${rc}" in 0) return 0 ;; 2) ;; *) return 1 ;; esac
+
+  holder_cmd="$(_lock_field command)"
+  holder_pid="$(_lock_field pid)"
+  holder_boot="$(_lock_field boot)"
+  if [ -z "${holder_cmd}" ] || [ -z "${holder_pid}" ] || [ -z "${holder_boot}" ]; then
+    err "the lifecycle lock ${dir} exists but has no readable holder record; remove it by hand once no bin/services command is running"
+    return 1
+  fi
+  boot="$(_boot_sec)" || return 1
+  if [ "${holder_boot}" = "${boot}" ]; then
+    if kill -0 "${holder_pid}" 2>/dev/null; then
+      err "the lifecycle lock is held by ${holder_cmd} (PID ${holder_pid}); wait for it to finish"
+    else
+      err "the lifecycle lock is held by ${holder_cmd} (PID ${holder_pid}), which is no longer running, from this boot; check what it left half done, then remove ${dir} by hand"
+    fi
+    return 1
+  fi
+
+  # A lock from an earlier boot: its holder died with the restart. Move it aside first
+  # (an atomic rename, so two commands cannot both take it over), then claim a fresh one.
+  stale="${dir}.stale.$$"
+  mv "${dir}" "${stale}" 2>/dev/null || { err "another command took over the stale lifecycle lock first; run this command again"; return 1; }
+  rm -rf "${stale}"
+  msg="took over a lifecycle lock left by ${holder_cmd} (PID ${holder_pid}) from an earlier boot"
+  stamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "services: ${msg}" >&2
+  unmarked="$(_unmarked_snapshots)"
+  if [ -n "${unmarked}" ]; then
+    while IFS= read -r d; do
+      echo "services: ${d} holds an image but no marker (a backup the restart interrupted); remove it by hand" >&2
+    done <<<"${unmarked}"
+  fi
+  if [ -d "${SERVICES_SNAPSHOT_DIR}" ]; then
+    {
+      echo "${stamp} ${msg}"
+      if [ -n "${unmarked}" ]; then
+        while IFS= read -r d; do echo "${stamp} unmarked snapshot directory ${d}"; done <<<"${unmarked}"
+      fi
+    } >>"${SERVICES_SNAPSHOT_DIR}/backup.log" || { err "cannot append to ${SERVICES_SNAPSHOT_DIR}/backup.log"; return 1; }
+  else
+    echo "services: ${SERVICES_SNAPSHOT_DIR} does not exist, so the takeover is not logged to backup.log" >&2
+  fi
+  _lock_claim "${command}" || { err "cannot take the lifecycle lock after the takeover"; return 1; }
+}
+
+# lifecycle_unlock: release the lock this process holds.
+lifecycle_unlock() {
+  if [ "${LIFECYCLE_LOCK_HELD:-0}" = "1" ]; then
+    LIFECYCLE_LOCK_HELD=0
+    rm -rf "$(_lock_dir)"
+    trap - EXIT INT TERM
+  fi
+}
+
+# lock_report: print the lock's state for `status`; exit 1 when it is held by a process
+# that is gone.
+lock_report() {
+  local dir cmd pid boot now
+  dir="$(_lock_dir)"
+  if [ ! -d "${dir}" ]; then echo "lifecycle lock: not held"; return 0; fi
+  cmd="$(_lock_field command)"; pid="$(_lock_field pid)"; boot="$(_lock_field boot)"
+  now="$(_boot_sec)" || return 1
+  if [ "${boot}" != "${now}" ]; then
+    echo "lifecycle lock: left by ${cmd} (PID ${pid}) from an earlier boot; the next command takes it over"
+  elif kill -0 "${pid}" 2>/dev/null; then
+    echo "lifecycle lock: held by ${cmd} (PID ${pid})"
+  else
+    echo "lifecycle lock: held by ${cmd} (PID ${pid}), which is no longer running (this boot); remove ${dir} by hand after checking what it left half done"
+    return 1
+  fi
+}
+
+# --- the instance -----------------------------------------------------------------
+
+# vm_status: print the instance's state (Running, Stopped, ...), or nothing when it does
+# not exist.
+vm_status() {
+  local out rc=0 status
+  out="$(limactl list --json)" || { err "limactl list failed"; return 1; }
+  status="$(printf '%s\n' "${out}" | json_select "${SERVICES_VM}" status)" || rc=$?
+  case "${rc}" in 0) printf '%s\n' "${status}" ;; 3) ;; *) err "cannot read the ${SERVICES_VM} instance's state"; return 1 ;; esac
+}
+
+# vm_address: the services VM's address on the shared network, read inside the VM.
+vm_address() {
+  local out py
+  py="$(services_python)" || return 1
+  out="$(limactl shell "${SERVICES_VM}" -- ip -j -4 addr show dev "${SHARED_IF}")" \
+    || { err "cannot read the ${SHARED_IF} address inside the ${SERVICES_VM} VM"; return 1; }
+  printf '%s\n' "${out}" | "${py}" -I -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    print(data[0]["addr_info"][0]["local"])
+except (ValueError, KeyError, IndexError) as exc:
+    print(f"services: cannot read the VM address from ip -j output: {exc!r}", file=sys.stderr)
+    sys.exit(1)
+'
+}
+
+# vm_render_template: print lima/services.yaml with its placeholders filled from the
+# configuration and the active disk. Every value was validated by config_load or
+# active_disk, so none holds a character sed treats specially.
+vm_render_template() {
+  local disk template="${SERVICES_ROOT}/lima/services.yaml"
+  disk="$(active_disk)" || return 1
+  [ -f "${template}" ] || { err "${template} does not exist"; return 1; }
+  sed \
+    -e "s/\"@@FORGE_PORT@@\"/${FORGE_PORT}/g" \
+    -e "s/@@FORGE_PORT@@/${FORGE_PORT}/g" \
+    -e "s/@@SERVICES_ADDRESS@@/${SERVICES_ADDRESS}/g" \
+    -e "s/@@HOSTS_LINE@@/$(hosts_line "${SERVICES_ADDRESS}")/g" \
+    -e "s/@@ACTIVE_DISK@@/${disk}/g" \
+    "${template}"
+}
+
+# vm_recreate: delete the services instance (when it exists) and create it again from the
+# rendered template with the active disk attached, never starting it. Exits 1, changing
+# nothing, unless the instance is stopped or absent. It never changes a disk's contents.
+vm_recreate() {
+  local status disk tmp rc
+  status="$(vm_status)" || return 1
+  case "${status}" in
+    "" | Stopped) ;;
+    *) err "the ${SERVICES_VM} instance is ${status}; stop it with bin/services down first"; return 1 ;;
+  esac
+  disk="$(active_disk)" || return 1
+  disk_exists "${disk}"; rc=$?
+  case "${rc}" in 0) ;; 1) err "the data disk ${disk} does not exist; run bin/services bootstrap"; return 1 ;; *) return 1 ;; esac
+  tmp="$(mktemp "${TMPDIR:-/tmp}/services-vm.XXXXXX")" || { err "cannot create a temporary template"; return 1; }
+  if ! vm_render_template >"${tmp}"; then rm -f "${tmp}"; return 1; fi
+  rc=0
+  if [ -n "${status}" ]; then
+    limactl delete "${SERVICES_VM}" || { err "limactl delete ${SERVICES_VM} failed"; rc=1; }
+  fi
+  if [ "${rc}" -eq 0 ]; then
+    limactl create --tty=false --name "${SERVICES_VM}" "${tmp}" || { err "limactl create ${SERVICES_VM} failed"; rc=1; }
+  fi
+  rm -f "${tmp}"
+  return "${rc}"
+}
+
+# --- the stack hooks --------------------------------------------------------------
+# lib/forgejo.sh (task 3) defines forgejo_stack_up and forgejo_stack_down. Until then the
+# commands say so rather than pretend.
+
+# stack_up: start the services whose data exists. Exit 0 and prints nothing more than a
+# notice when no stack is defined yet.
+stack_up() {
+  if declare -F forgejo_stack_up >/dev/null; then forgejo_stack_up
+  else echo "no service stack is defined in this build; only the VM is up"; return 3; fi
+}
+
+stack_down() {
+  if declare -F forgejo_stack_down >/dev/null; then forgejo_stack_down; fi
+}
+
+# _data_ready: exit 0 when the data disk holds forgejo/conf/app.ini, 1 when it does not.
+_data_ready() {
+  local rc=0
+  limactl shell "${SERVICES_VM}" -- sudo test -f "${APP_INI}" || rc=$?
+  case "${rc}" in 0 | 1) return "${rc}" ;; *) err "cannot look for ${APP_INI} inside the ${SERVICES_VM} VM (exit ${rc})"; return 2 ;; esac
+}
+
+# --- the commands -----------------------------------------------------------------
+
+# cmd_up: the checks, then the VM, then the stack once its data exists.
+cmd_up() {
+  local disk status address rc
+  disk="$(active_disk)" || return 1
+  disk_exists "${disk}"; rc=$?
+  case "${rc}" in 0) ;; 1) err "the data disk ${disk} does not exist; run bin/services bootstrap next"; return 1 ;; *) return 1 ;; esac
+  disk_check "${disk}" || return 1
+  status="$(vm_status)" || return 1
+  if [ -n "${status}" ]; then
+    attached_check || return 1
+  else
+    vm_recreate || return 1
+    status="Stopped"
+  fi
+  if [ "${status}" != "Running" ]; then
+    limactl start --tty=false "${SERVICES_VM}" || { err "limactl start ${SERVICES_VM} failed"; return 1; }
+  fi
+  address="$(vm_address)" || return 1
+  if [ "${address}" != "${SERVICES_ADDRESS}" ]; then
+    err "the ${SERVICES_VM} VM's address on the shared network is ${address}, but SERVICES_ADDRESS is ${SERVICES_ADDRESS}; the forge's address must be stable, so nothing was written"
+    return 1
+  fi
+  hosts_write "${address}" || return 1
+  hosts_check || return 1
+  _data_ready; rc=$?
+  case "${rc}" in
+    0) ;;
+    1) echo "the data disk holds no ${APP_INI} yet: the VM is up and no stack is started; run bin/services bootstrap next"; return 0 ;;
+    *) return 1 ;;
+  esac
+  stack_up; rc=$?
+  case "${rc}" in
+    0) ;;
+    3) return 0 ;;
+    *) err "the stack did not start"; return 1 ;;
+  esac
+  if ! forward_wait; then
+    stack_down
+    err "stopped the stack: the Mac's forge port ${FORGE_PORT} is not the ${SERVICES_VM} VM's"
+    return 1
+  fi
+  echo "the ${SERVICES_VM} VM and its stack are up; the forge is ${FORGE_NAME}:${FORGE_PORT}"
+}
+
+# cmd_down: stop the VM.
+cmd_down() {
+  local status
+  status="$(vm_status)" || return 1
+  case "${status}" in
+    "") echo "the ${SERVICES_VM} instance does not exist; nothing to stop" ;;
+    Stopped) echo "the ${SERVICES_VM} VM is already stopped" ;;
+    *) limactl stop "${SERVICES_VM}" || { err "limactl stop ${SERVICES_VM} failed"; return 1; } ;;
+  esac
+}
+
+# cmd_rebuild: recreate the VM and re-attach the active disk as it is: down, vm_recreate,
+# up. It never changes a disk's contents.
+cmd_rebuild() {
+  cmd_down || return 1
+  vm_recreate || return 1
+  cmd_up
+}
+
+# _stack_status: each container network's subnet and each service container's address,
+# read from nerdctl in the VM. D1 records them for V1 and V2.
+_stack_status() {
+  local py ids networks nets_json ctrs_json
+  py="$(services_python)" || return 1
+  ids="$(limactl shell "${SERVICES_VM}" -- sudo nerdctl ps -q)" || { err "nerdctl ps failed in the ${SERVICES_VM} VM"; return 1; }
+  if [ -z "${ids}" ]; then echo "containers: none running"; return 0; fi
+  networks="$(limactl shell "${SERVICES_VM}" -- sudo nerdctl network ls --format '{{.Name}}')" || { err "nerdctl network ls failed"; return 1; }
+  # The ids and names are separate arguments, so they are left unquoted on purpose.
+  # shellcheck disable=SC2086
+  nets_json="$(limactl shell "${SERVICES_VM}" -- sudo nerdctl network inspect ${networks})" || { err "nerdctl network inspect failed"; return 1; }
+  # shellcheck disable=SC2086
+  ctrs_json="$(limactl shell "${SERVICES_VM}" -- sudo nerdctl inspect ${ids})" || { err "nerdctl inspect failed"; return 1; }
+  printf '%s\n---\n%s\n' "${nets_json}" "${ctrs_json}" | "${py}" -I -c '
+import json, sys
+
+nets_text, _, ctrs_text = sys.stdin.read().partition("\n---\n")
+for net in json.loads(nets_text):
+    configs = (net.get("IPAM") or {}).get("Config") or []
+    subnets = ", ".join(c.get("Subnet", "") for c in configs)
+    print("network", net.get("Name"), "subnet", subnets)
+for ctr in json.loads(ctrs_text):
+    name = str(ctr.get("Name", "")).lstrip("/")
+    networks = (ctr.get("NetworkSettings") or {}).get("Networks") or {}
+    for net, info in networks.items():
+        print("container", name, "address", info.get("IPAddress"), "on", net)
+'
+}
+
+# cmd_status: print the VM, the data disk, the lock and, once the stack runs, the forward
+# and the container networks. Takes no lock. Exit 1 when anything is wrong.
+cmd_status() {
+  local status problems=0 disk dir state address rc
+  status="$(vm_status)" || return 1
+  if [ -z "${status}" ]; then echo "vm: ${SERVICES_VM} does not exist"; else echo "vm: ${SERVICES_VM} ${status}"; fi
+  if [ "${status}" = "Running" ]; then
+    address="$(vm_address)" || problems=1
+    [ -z "${address:-}" ] || echo "address: ${address} (expected ${SERVICES_ADDRESS})"
+  fi
+
+  if disk="$(active_disk)"; then
+    echo "data disk: ${disk}"
+    dir="$(disk_dir "${disk}")" || problems=1
+    if [ -n "${dir:-}" ]; then
+      echo "  directory: ${dir}"
+      echo "  size: $(limactl disk list --json | json_select "${disk}" size) bytes (sparse)"
+      [ ! -e "${dir}/datadisk" ] || echo "  use: $(du -k "${dir}/datadisk" | awk '{ print $1 }') KiB allocated"
+      if state="$(_time_machine_state "${dir}")"; then echo "  Time Machine: [${state}]"; else problems=1; fi
+      contained_check "${dir}" || problems=1
+    else
+      err "the data disk ${disk} does not exist; run bin/services bootstrap"
+      problems=1
+    fi
+    if [ -n "${status}" ]; then attached_check || problems=1; fi
+  else
+    problems=1
+  fi
+
+  lock_report || problems=1
+
+  if [ "${status}" = "Running" ]; then
+    _data_ready; rc=$?
+    case "${rc}" in
+      0)
+        forward_check || problems=1
+        _stack_status || problems=1
+        ;;
+      1) echo "stack: no ${APP_INI} yet; run bin/services bootstrap" ;;
+      *) problems=1 ;;
+    esac
+  fi
+  return "${problems}"
+}

@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# bin/services - the lifecycle CLI of the services host (Lima VM `services`, Forgejo and
+# the services after it). Runs on the Mac, by the human or by the host session the human
+# runs within its limits. See README.md.
+#
+# usage: bin/services <command>
+#   up           start the VM, then the stack once its data exists
+#   down         stop the VM
+#   status       show the VM, the data disk, the lock and the forward
+#   rebuild      recreate the VM from its template, keeping the data disk
+#   exclude-disk [<disk>]   exclude the data disk from Time Machine
+
+if [ "${BASH_VERSINFO[0]:-0}" -lt 5 ]; then
+  echo "services: Bash 5 or newer is required (this is ${BASH_VERSION:-unknown}); on the Mac use Homebrew's bash" >&2
+  exit 1
+fi
+
+set -u
+SERVICES_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export SERVICES_ROOT
+# shellcheck source=../lib/config.sh
+source "${SERVICES_ROOT}/lib/config.sh"
+# shellcheck source=../lib/disk.sh
+source "${SERVICES_ROOT}/lib/disk.sh"
+# shellcheck source=../lib/hosts.sh
+source "${SERVICES_ROOT}/lib/hosts.sh"
+# shellcheck source=../lib/vm.sh
+source "${SERVICES_ROOT}/lib/vm.sh"
+
+# Every command that starts, stops or changes the VM, the data disk or the forge's
+# accounts, rights and tokens takes the one host-wide lock, here and nowhere else. A
+# command built from others (rebuild from down, vm_recreate and up) runs under the one
+# lock the dispatcher took for it. Commands later tasks add are listed already.
+LOCKED_COMMANDS=(
+  up down rebuild bootstrap exclude-disk backup verify restore restore-test upgrade
+  setup-accounts protect-repo rotate-agent-token revoke-agent-token
+)
+
+is_locked_command() {
+  local c
+  for c in "${LOCKED_COMMANDS[@]}"; do
+    [ "$1" = "${c}" ] && return 0
+  done
+  return 1
+}
+
+usage() {
+  echo "usage: bin/services <up|down|status|rebuild|exclude-disk [<disk>]>" >&2
+}
+
+main() {
+  local command="${1:-}" fn rc
+  if [ -z "${command}" ]; then usage; return 2; fi
+  fn="cmd_${command//-/_}"
+  if ! declare -F "${fn}" >/dev/null; then
+    err "unknown command '${command}'"
+    usage
+    return 2
+  fi
+  shift
+  config_load || return 1
+  if is_locked_command "${command}"; then
+    lifecycle_lock "${command}" || return 1
+  fi
+  "${fn}" "$@"; rc=$?
+  lifecycle_unlock
+  return "${rc}"
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+  exit $?
+fi

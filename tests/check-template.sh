@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# tests/check-template.sh - the services VM's rendered Lima template and its packet
+# filter (plan task 2; Review focus 8). The MAC and the ruleset's load at boot are
+# shown on the Mac at D1; this check pins what the template says.
+# shellcheck disable=SC2016,SC2088 # patterns match literal $NAMES; a literal ~ is what identities.toml holds
+set -uo pipefail
+# shellcheck source=/dev/null
+source "$(dirname "$0")/lib/macos-stubs.sh"
+
+t_init
+t_stub_uv
+t_write_identities "~/dev/projects"
+mkdir -p "${HOME}/dev/projects"
+
+LIBS="source '${T_ROOT}/lib/config.sh'; source '${T_ROOT}/lib/disk.sh'; source '${T_ROOT}/lib/hosts.sh'; source '${T_ROOT}/lib/vm.sh'; config_load || exit 9"
+R="${T_TMP}/rendered.yaml"
+
+render() {
+  t_run "${LIBS}; active_disk_set services-data; vm_render_template > '${R}'"
+  if [ "${T_RC}" -ne 0 ]; then t_fail "the template renders" "${T_OUT}"; t_summary; exit 1; fi
+}
+q() { yq -r "$1" "${R}"; }
+qj() { yq -o=json -I=0 "$1" "${R}"; }
+
+render
+t_pass "the template renders"
+t_expect_eq "$(grep -c '@@' "${R}")" "0" "no placeholder is left in the rendered template"
+t_expect_test "the template is lima/services.yaml" -f "${T_ROOT}/lima/services.yaml"
+
+# FOOTPRINT
+t_expect_eq "$(q .cpus)" "2" "cpus is the FOOTPRINT value"
+t_expect_eq "$(q .memory)" "4GiB" "memory is the FOOTPRINT value"
+t_expect_eq "$(q .disk)" "20GiB" "disk is the FOOTPRINT value"
+t_expect_eq "$(q .arch)" "aarch64" "the architecture is arm64"
+t_expect_eq "$(q '.images[0].location' | grep -c '24.04')" "1" "the image is Ubuntu 24.04"
+
+# mounts, the data disk
+t_expect_eq "$(q 'has("mounts")')" "true" "the template states its mounts"
+t_expect_eq "$(q '.mounts | length')" "0" "its mounts: list is empty"
+t_expect_eq "$(q '.additionalDisks | length')" "1" "it has one additionalDisks entry"
+t_expect_eq "$(q '.additionalDisks[0].name')" "services-data" "the entry names the active disk"
+t_expect_eq "$(q '.additionalDisks[0].format')" "false" "Lima's formatting is off"
+t_expect_eq "$(q '.containerd.system')" "true" "containerd is the system one"
+t_expect_eq "$(q '.containerd.user')" "false" "no user containerd"
+
+# network
+t_expect_eq "$(q '.networks | length')" "1" "it has one networks: entry"
+t_expect_eq "$(q '.networks[0].lima')" "user-v2" "the entry is lima: user-v2"
+MAC="$(q '.networks[0].macAddress')"
+if [[ "${MAC}" =~ ^[0-9a-f]{2}(:[0-9a-f]{2}){5}$ ]]; then t_pass "the entry pins a MAC address"; else t_fail "the entry pins a MAC address" "got '${MAC}'"; fi
+t_expect_eq "$((16#${MAC:0:2} & 3))" "2" "the MAC is locally administered and unicast"
+t_expect_eq "$(grep -c "${MAC}" "${T_ROOT}/README.md")" "1" "the README records the MAC"
+t_expect_eq "$(grep -ci 'mode: *bridged\|bridged:' "${R}")" "0" "no networks: entry is bridged"
+t_expect_eq "$(q '[.networks[] | select(has("mode"))] | length')" "0" "no networks: entry sets a mode"
+
+# portForwards: exactly the Forgejo rule, then the ignore-all rule; nothing on port 80
+t_expect_eq "$(q '.portForwards | length')" "2" "portForwards holds exactly two rules"
+t_expect_eq "$(qj '.portForwards[0]')" '{"guestIP":"127.0.0.1","guestPort":3300,"hostIP":"127.0.0.1","hostPort":3300}' "the first rule is the Forgejo rule, loopback to loopback on FORGE_PORT"
+t_expect_eq "$(qj '.portForwards[1]')" '{"guestIP":"0.0.0.0","guestIPMustBeZero":false,"proto":"any","guestPortRange":[1,65535],"ignore":true}' "the second rule turns off every other automatic forward"
+t_expect_eq "$(grep -cE '(guestPort|hostPort): *80$' "${R}")" "0" "no rule names port 80"
+
+# scripts: shebangs, provisioning
+t_expect_eq "$(grep -E '^ *#!' "${R}" | grep -vc '^ *#!/usr/bin/env bash$')" "0" "every embedded script starts #!/usr/bin/env bash"
+yq -r '.provision[].script' "${R}" >"${T_TMP}/provision.txt"
+P="${T_TMP}/provision.txt"
+t_expect_eq "$(grep -cF '192.168.104.1 forge.home.arpa' "${P}")" "1" "the VM's /etc/hosts gets the services-hosts line"
+t_expect_eq "$(grep -cF '/dev/disk/by-path/virtio-pci-0000:00:07.0 /srv/services ext4 defaults,noatime,nofail,x-systemd.device-timeout=30s 0 2' "${P}")" "1" "the data disk is mounted at /srv/services by its by-path device, with nofail"
+t_expect_eq "$(grep -c 'chattr +i /srv/services' "${P}")" "1" "the empty mountpoint is made immutable"
+t_expect_eq "$(grep -cF 'include "/etc/services.nft"' "${P}")" "1" "/etc/nftables.conf includes /etc/services.nft"
+t_expect_eq "$(grep -c 'flush ruleset' "${P}")" "0" "no Ubuntu flush ruleset line remains"
+t_expect_eq "$(grep -c 'systemctl enable.* nftables.service' "${P}")" "1" "the ruleset is loaded at boot through nftables.service"
+t_expect_eq "$(grep -c '^After=nftables.service$' "${P}")" "1" "containerd starts after nftables.service"
+
+# the ruleset
+awk '/^cat > \/etc\/services.nft <<.NFT.$/{on=1; next} /^NFT$/{on=0} on' "${P}" >"${T_TMP}/services.nft"
+N="${T_TMP}/services.nft"
+if [ -s "${N}" ]; then t_pass "the ruleset is written to /etc/services.nft"; else t_fail "the ruleset is written to /etc/services.nft"; fi
+# chain <name>: the rules of one chain (its comments included, its `type ... policy` line not).
+chain() { awk -v c="$1" '$0 ~ "^[[:space:]]*chain " c " \\{" {on=1; next} on && /^[[:space:]]*}/ {on=0} on && !/^[[:space:]]*type /' "${N}"; }
+
+t_expect_eq "$(grep -c '^define FORGE_PORT = 3300$' "${N}")" "1" "the ruleset's FORGE_PORT is the configured port"
+t_expect_eq "$(grep -c '^define SHARED_ADDR = 192.168.104.1 ' "${N}")" "1" "the ruleset's SHARED_ADDR is SERVICES_ADDRESS"
+t_expect_eq "$(grep -c '^define JOB_UID = 2000 ' "${N}")" "1" "the job runtime's uid is 2000"
+
+# input: the shared interface ends in a drop; only the forge port and Lima's management path
+t_expect_eq "$(chain input | grep -c 'iifname $SHARED_IF jump shared_in')" "1" "the input chain sends the shared interface to shared_in"
+t_expect_eq "$(chain shared_in | grep -v '^[[:space:]]*#' | grep -v '^[[:space:]]*$' | tail -1 | grep -c 'drop')" "1" "the shared-interface input chain ends in a drop"
+t_expect_eq "$(chain shared_in | grep 'tcp dport' | grep -vc -e 'tcp dport $FORGE_PORT accept' -e 'ip saddr $LIMA_GW tcp dport 22 accept')" "0" "TCP accepts are the forge port and Lima's management source only"
+t_expect_eq "$(chain shared_in | grep -c 'tcp dport $FORGE_PORT accept')" "1" "TCP FORGE_PORT is accepted"
+t_expect_eq "$(chain shared_in | grep -c 'ip saddr $LIMA_GW tcp dport 22 accept')" "1" "Lima's management source is accepted on SSH, keyed by its address"
+t_expect_eq "$(chain shared_in | grep -c 'udp dport')" "1" "the one UDP accept is the DHCP reply"
+t_expect_eq "$(chain shared_in | grep 'accept' | grep -vc -e 'ct state established,related' -e 'tcp dport' -e 'udp sport 67 udp dport 68' -e 'icmpv6 type')" "0" "no other accept sits in the shared-interface chain"
+
+# forward: one exception, a DNATed connection to the forge port; nothing names the job runtime
+t_expect_eq "$(chain forward | grep -c 'accept')" "1" "the forward chain has exactly one accept"
+t_expect_eq "$(chain forward | grep 'accept' | grep -c 'ct status dnat ct original ip daddr $SHARED_ADDR ct original proto-dst $FORGE_PORT meta l4proto tcp accept')" "1" "the one accept is conntrack dnat, original destination TCP FORGE_PORT on the shared address"
+t_expect_eq "$(chain forward | grep 'accept' | grep -c 'ip daddr @svc_nets')" "1" "the one accept is the exception toward the container subnets"
+t_expect_eq "$(chain forward | grep -c 'iifname $SHARED_IF ip daddr @svc_nets counter drop')" "1" "forwarding from the shared interface into the container subnets is dropped"
+t_expect_eq "$(chain forward | grep -ci -e 'skuid' -e 'JOB_UID' -e 'job' -e 'podman' -e 'tap')" "0" "no forward rule names the job runtime's uid or interface"
+t_expect_eq "$(chain output | grep -c 'meta skuid $JOB_UID jump job_out')" "1" "the output chain sends meta skuid 2000 to job_out"
+t_expect_eq "$(chain job_out | grep -c 'ct original proto-dst $FORGE_PORT')" "1" "job_out has the same single exception"
+t_expect_eq "$(grep -c '^delete table inet services_fw$' "${N}")" "1" "reloading replaces the table rather than flushing the ruleset"
+
+# every value comes from config_load: change FORGE_PORT and SERVICES_ADDRESS
+t_write_config "FORGE_PORT=4400" "SERVICES_ADDRESS=192.168.104.9"
+render
+t_expect_eq "$(qj '.portForwards[0]')" '{"guestIP":"127.0.0.1","guestPort":4400,"hostIP":"127.0.0.1","hostPort":4400}' "FORGE_PORT reaches the forward rule"
+yq -r '.provision[].script' "${R}" >"${P}"
+t_expect_eq "$(grep -cF '192.168.104.9 forge.home.arpa' "${P}")" "1" "SERVICES_ADDRESS reaches the hosts line"
+t_expect_eq "$(grep -c '^define FORGE_PORT = 4400$' "${P}")" "1" "FORGE_PORT reaches the ruleset"
+t_write_config "FORGE_PORT=3300"
+
+# every script in the repository starts #!/usr/bin/env bash
+bad=""
+for f in "${T_ROOT}"/bin/* "${T_ROOT}"/lib/*.sh "${T_ROOT}"/tests/*.sh "${T_ROOT}"/tests/lib/*.sh "${T_ROOT}"/scripts/bin/*; do
+  [ -f "${f}" ] || continue
+  [ "$(head -1 "${f}")" = '#!/usr/bin/env bash' ] || bad="${bad} ${f#"${T_ROOT}"/}"
+done
+t_expect_eq "${bad}" "" "every script starts #!/usr/bin/env bash"
+
+t_summary

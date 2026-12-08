@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# scripts/bin/validate-custom - repo-specific validation, auto-discovered by vrg-validate
+# (vergil_tooling.bin.vrg_validate._find_custom_validator looks for exactly this path).
+# vergil-services has no primary language, so this is the only validation the repository
+# runs besides the common checks: it runs every tests/check-*.sh, listed one per line
+# between the markers below. tests/check-validator-list.sh fails when the list and the
+# files differ. fail-defer: run everything, report every failure, exit nonzero if any
+# check failed. Each later task adds its checks to the list.
+set -uo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "${HERE}/../.." && pwd)"
+fail=0
+
+# --- BEGIN checks ---
+checks=(
+  check-config
+  check-disk
+  check-hosts
+  check-lock
+  check-template
+  check-validator-list
+)
+# --- END checks ---
+
+for chk in "${checks[@]}"; do
+  script="${ROOT}/tests/${chk}.sh"
+  if [ ! -f "${script}" ]; then
+    echo "ERROR: check script not found: ${script}" >&2
+    fail=1
+    continue
+  fi
+  echo "-> ${chk}"
+  bash "${script}" || { echo "FAILED: ${chk}" >&2; fail=1; }
+done
+
+exit "${fail}"
