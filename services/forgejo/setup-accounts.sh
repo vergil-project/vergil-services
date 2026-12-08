@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+# services/forgejo/setup-accounts.sh - the forge's accounts, organization, teams, the agent's
+# limits and the agent's token (plan task 4; spec §3.2 and §5.3; the record's
+# FORGE_CAPABILITIES). A library: bin/services sources it, and it runs no code of its own.
+# Every account, team and organization name comes from config_load, never from a literal here.
+# Setup is idempotent: it creates nothing that exists. Every API call goes through forge_api,
+# under the one throwaway administrator of the run (lib/forge_api.sh), which is deleted on every
+# exit.
+
+# The agent token: its name on the forge, its scopes (the narrowest the record's v17 offers that
+# cover clone, push, pull requests, issues, merge, commit status and Actions runs), its file's
+# directory under $HOME. Its file is <agent user>.token in that directory, mode 0600.
+FORGE_AGENT_TOKEN_NAME="vergil-services-agent"
+FORGE_AGENT_SCOPES="write:repository,write:issue,read:user"
+FORGE_TOKEN_DIR_REL=".config/vergil/forge"
+# The name the agent's limit checks try to create (they must fail; none is left behind).
+FORGE_LIMIT_PROBE="vrg-limit-check"
+# The agent token as the run holds it, in memory: the file's, or the one minted. Empty otherwise.
+FORGE_AGENT_TOKEN=""
+
+# setup_accounts_run: the whole setup, in order. Any failure stops it; the throwaway
+# administrator is deleted on the way out whether it stops or ends.
+setup_accounts_run() {
+  forge_api_leftovers_remove || return 1
+  forge_api_session || return 1
+  _setup_users || return 1
+  _setup_org || return 1
+  _setup_teams || return 1
+  _setup_agent_limit || return 1
+  _setup_agent_token || return 1
+  _setup_limit_checks || return 1
+  FORGE_AGENT_TOKEN=""
+  forge_api_end
+}
+
+# _setup_user_ensure <name> <show|hide> <create flags>...: create the account unless it exists.
+# The generated password is printed once when <show> is "show", and dropped otherwise.
+_setup_user_ensure() {
+  local name="$1" show="$2"
+  shift 2
+  forge_api --ok 200,404 GET "/users/${name}" >/dev/null || return 1
+  if [ "${FORGE_API_STATUS}" = 200 ]; then
+    echo "the account ${name} exists"
+    return 0
+  fi
+  forge_user_create "${name}" "$@" || return 1
+  if [ "${show}" = show ]; then
+    echo "the generated password for ${name}, shown once, is: ${FORGE_CREATED_CREDENTIAL}"
+  fi
+  FORGE_CREATED_CREDENTIAL=""
+  echo "created the account ${name}"
+}
+
+# _setup_users: the human account, the organization administrator (a site administrator, for the
+# web UI only) and the agent account, which authenticates by token alone, so its password is
+# dropped.
+_setup_users() {
+  _setup_user_ensure "${FORGE_HUMAN_USER}" show --must-change-password || return 1
+  _setup_user_ensure "${FORGE_ADMIN_USER}" show --admin --must-change-password || return 1
+  _setup_user_ensure "${FORGE_AGENT_USER}" hide --must-change-password=false || return 1
+}
+
+# _setup_org: the organization, owned by the human account, private. An organization that exists
+# must already be private; setup does not change it.
+_setup_org() {
+  local visibility
+  forge_api --ok 200,404 GET "/orgs/${FORGE_ORG}" >/dev/null || return 1
+  if [ "${FORGE_API_STATUS}" = 200 ]; then
+    visibility="$(printf '%s' "${FORGE_API_BODY}" | _forge_json_value visibility)" || return 1
+    [ "${visibility}" = private ] \
+      || { err "the organization ${FORGE_ORG} exists and is ${visibility}, not private; setup does not change it"; return 1; }
+    echo "the organization ${FORGE_ORG} exists"
+    return 0
+  fi
+  forge_api --ok 201 POST "/admin/users/${FORGE_HUMAN_USER}/orgs" \
+    "$(printf '{"username":%s,"visibility":"private"}' "$(_json_str "${FORGE_ORG}")")" >/dev/null || return 1
+  echo "created the organization ${FORGE_ORG}"
+}
+
+# _setup_team <team> <extra members>: the team's id, created with write on every repository of the
+# organization when it does not exist. <extra members> is a JSON fragment, each member led by a comma.
+_setup_team() {
+  local team="$1" extra="$2" reply id
+  reply="$(forge_api --ok 200 GET "/orgs/${FORGE_ORG}/teams")" || return 1
+  id="$(printf '%s' "${reply}" | _forge_json_find name "${team}")" || return 1
+  if [ -n "${id}" ]; then
+    printf '%s\n' "${id}"
+    return 0
+  fi
+  reply="$(forge_api --ok 201 POST "/orgs/${FORGE_ORG}/teams" \
+    "$(printf '{"name":%s,"permission":"write","includes_all_repositories":true%s}' "$(_json_str "${team}")" "${extra}")")" \
+    || return 1
+  id="$(printf '%s' "${reply}" | _forge_json_value id)" || return 1
+  printf '%s\n' "${id}"
+}
+
+# _setup_teams: the team FORGE_RELEASE_TEAM names holds the human account; the team FORGE_AGENTS_TEAM
+# names holds the agent account and may not create repositories. Each membership is set, and no other account is added.
+_setup_teams() {
+  local release_id agents_id
+  release_id="$(_setup_team "${FORGE_RELEASE_TEAM}" "")" || return 1
+  agents_id="$(_setup_team "${FORGE_AGENTS_TEAM}" ',"can_create_org_repo":false')" || return 1
+  forge_api --ok 204 PUT "/teams/${release_id}/members/${FORGE_HUMAN_USER}" >/dev/null || return 1
+  forge_api --ok 204 PUT "/teams/${agents_id}/members/${FORGE_AGENT_USER}" >/dev/null || return 1
+  echo "the teams ${FORGE_RELEASE_TEAM} and ${FORGE_AGENTS_TEAM} hold their members"
+}
+
+# _setup_agent_limit: the agent's own repository limit is 0 and it may not create organizations.
+# The instance-wide limit is not set.
+_setup_agent_limit() {
+  forge_api --ok 200 PATCH "/admin/users/${FORGE_AGENT_USER}" \
+    '{"admin":false,"max_repo_creation":0,"allow_create_organization":false}' >/dev/null || return 1
+  echo "the account ${FORGE_AGENT_USER} may create no repository and no organization"
+}
+
+# _setup_token_mismatch: the refusal for a token file the forge does not know, or no file while the
+# forge holds a token. Nothing is minted or written.
+_setup_token_mismatch() {
+  err "the agent token does not match the forge; run bin/services rotate-agent-token"
+  return 1
+}
+
+# agent_token_file: the agent token's file, <agent user>.token in the token directory under $HOME.
+agent_token_file() {
+  printf '%s/%s/%s.token\n' "${HOME}" "${FORGE_TOKEN_DIR_REL}" "${FORGE_AGENT_USER}"
+}
+
+# _agent_token_write <file> <token>: write the token with umask 077. The directory is 0700 and the
+# file 0600, both set before the token is written; the file is replaced in one rename.
+_agent_token_write() {
+  local file="$1" token="$2" dir tmp
+  dir="${file%/*}"
+  tmp="${file}.new"
+  (umask 077 && mkdir -p "${dir}") || { err "cannot make ${dir}"; return 1; }
+  chmod 0700 "${dir}" || { err "cannot set ${dir} to mode 0700"; return 1; }
+  (umask 077 && printf '%s' "${token}" >"${tmp}") || { err "cannot write ${tmp}"; return 1; }
+  chmod 0600 "${tmp}" || { err "cannot set ${tmp} to mode 0600"; return 1; }
+  mv -f "${tmp}" "${file}" || { err "cannot move ${tmp} to ${file}"; return 1; }
+}
+
+# agent_token_mint <file>: mint the agent's token with the narrow scopes and no expiry (v17 gives
+# none), and write it to <file>. Sets FORGE_AGENT_TOKEN. A value that is not a token is refused
+# before any file is written. Setup and rotate-agent-token both mint through this.
+agent_token_mint() {
+  local file="$1" minted
+  minted="$(forgejo_exec admin user generate-access-token -u "${FORGE_AGENT_USER}" \
+    --token-name "${FORGE_AGENT_TOKEN_NAME}" --scopes "${FORGE_AGENT_SCOPES}" --raw)" \
+    || { err "cannot mint the agent token for ${FORGE_AGENT_USER}"; return 1; }
+  [[ "${minted}" =~ ^[0-9a-f]{40}$ ]] \
+    || { err "the agent token minted for ${FORGE_AGENT_USER} is not a token; no token file was written"; return 1; }
+  _agent_token_write "${file}" "${minted}" || return 1
+  FORGE_AGENT_TOKEN="${minted}"
+}
+
+# _setup_agent_token: the agent's token. With no file and no token on the forge, mint one (with no
+# expiry: v17 has none) and write it. Otherwise the file must match the forge: a token of the
+# agent's name whose last eight characters are the file's last eight. A mismatch is refused,
+# naming rotate-agent-token; nothing is minted.
+_setup_agent_token() {
+  local file reply summary count token last8
+  file="$(agent_token_file)"
+  reply="$(forge_api --ok 200 GET "/users/${FORGE_AGENT_USER}/tokens")" || return 1
+  if [ -e "${file}" ]; then
+    [ -f "${file}" ] || { err "${file} is not a regular file"; return 1; }
+    token="$(<"${file}")" || { err "cannot read ${file}"; return 1; }
+    [[ "${token}" =~ ^[0-9a-f]{40}$ ]] || _setup_token_mismatch || return 1
+    last8="${token: -8}"
+    summary="$(printf '%s' "${reply}" | _forge_token_summary "${FORGE_AGENT_TOKEN_NAME}" "${last8}")" || return 1
+    if [ "${summary##*$'\n'}" = match ]; then
+      FORGE_AGENT_TOKEN="${token}"
+      echo "the agent token in ${file} matches the forge"
+      return 0
+    fi
+    _setup_token_mismatch
+    return 1
+  fi
+  summary="$(printf '%s' "${reply}" | _forge_token_summary "${FORGE_AGENT_TOKEN_NAME}" "")" || return 1
+  count="${summary%%$'\n'*}"
+  if [ "${count}" != 0 ]; then
+    _setup_token_mismatch
+    return 1
+  fi
+  agent_token_mint "${file}" || return 1
+  echo "minted the agent token and wrote ${file}"
+}
+
+# _setup_probe <expected status> <method> <path> <body>: the agent, with its own token, makes one
+# call that must be refused. A 201 means the agent was allowed; the forge_api error names it.
+_setup_probe() {
+  local expected="$1" method="$2" path="$3" body="$4"
+  forge_api --token "${FORGE_AGENT_TOKEN}" --ok "${expected}" "${method}" "${path}" "${body}" >/dev/null && return 0
+  if [ "${FORGE_API_STATUS}" = 201 ]; then
+    err "the agent was allowed ${method} ${path}; a ${FORGE_LIMIT_PROBE} may now exist and must be deleted"
+  fi
+  return 1
+}
+
+# _setup_limit_checks: the agent's limits hold. A repository under its own account fails with
+# the limit (HTTP 500 in v17, which records the limit in the forge's log), and a repository in the
+# organization or an organization of its own fails with 403. Any 201 fails the setup.
+_setup_limit_checks() {
+  local probe
+  probe="$(printf '{"name":%s}' "$(_json_str "${FORGE_LIMIT_PROBE}")")"
+  _setup_probe 500 POST /user/repos "${probe}" || return 1
+  _setup_probe 403 POST "/orgs/${FORGE_ORG}/repos" "${probe}" || return 1
+  _setup_probe 403 POST /orgs "$(printf '{"username":%s}' "$(_json_str "${FORGE_LIMIT_PROBE}")")" || return 1
+  echo "the agent's limits hold: it creates no repository and no organization"
+}

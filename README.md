@@ -12,6 +12,7 @@ Vergil's portable services host: a Lima VM, its services (Forgejo first) and the
 - [Bootstrap](#bootstrap)
 - [The stack](#the-stack)
 - [The runner and its job runtime](#the-runner-and-its-job-runtime)
+- [The forge's accounts, protection and the agent token](#the-forges-accounts-protection-and-the-agent-token)
 - [Data-disk ownership](#data-disk-ownership)
 - [Sign-in and private repositories](#sign-in-and-private-repositories)
 - [Mermaid diagrams](#mermaid-diagrams)
@@ -29,8 +30,8 @@ Vergil's portable services host: a Lima VM, its services (Forgejo first) and the
 ## Status
 
 Early development. The VM, its lifecycle commands, the Forgejo and Postgres stack, the first
-`bootstrap`, the runner with its isolated job runtime, and snapshots with their verify, retention,
-restore and upgrade exist; accounts come in a later task of the epic
+`bootstrap`, the runner with its isolated job runtime, snapshots with their verify, retention,
+restore and upgrade, and the forge's accounts, protection and agent token exist
 ([vergil-project/.github#1996](https://github.com/vergil-project/.github/issues/1996)).
 
 ## Overview
@@ -58,6 +59,12 @@ and the managed Python that `vrg-host` installs with `uv`.
 | `bin/services verify <snapshot>` | Recomputes a snapshot's image checksum against its manifest. |
 | `bin/services restore <snapshot> <new disk>` | Writes a verified snapshot into a new data disk, makes it the active disk and recreates the VM with it attached, leaving the VM stopped. It never changes the earlier disk. |
 | `bin/services upgrade` | Backs up, starts whatever `versions.env` pins, and checks the running version and image digests against the pins. |
+| `bin/services setup-accounts` | Creates the forge's accounts, the private organization `FORGE_ORG`, its `release` and `agents` teams, the agent's limits and the agent's token, and checks the agent's limits. Idempotent. See [The forge's accounts, protection and the agent token](#the-forges-accounts-protection-and-the-agent-token). |
+| `bin/services protect-repo <repo> --require-check <context>...` | Protects `develop` and `main` of `FORGE_ORG/<repo>`, and every tag, then reads each rule back. At least one `--require-check` is required. |
+| `bin/services rotate-agent-token` | Deletes every `agent-user` token on the forge, mints a new one and writes its file. The control for a token that must stop working, and the remedy after a data reset or a restore. It also works with no token file, or with the forge holding none. |
+| `bin/services revoke-agent-token` | Deletes every `agent-user` token on the forge and removes the token file, minting nothing. The response to a suspected exposure: the agent VMs then hold a token the forge refuses until `rotate-agent-token` runs. |
+
+All four forge commands take the lifecycle lock, so none runs while another command holds it. They are described in [The forge's accounts, protection and the agent token](#the-forges-accounts-protection-and-the-agent-token).
 
 An unknown command exits 2 with the usage line.
 
@@ -82,7 +89,7 @@ VM's stored rule at run time.
 `config.env` holds `KEY=VALUE` lines; it is read, never sourced, and an unknown key is refused. The keys:
 `SERVICES_DATA_DISK` (default `services-data`; read only by the first `bootstrap`),
 `SERVICES_DATA_DISK_SIZE` (`256GiB`), `SERVICES_SNAPSHOT_DIR` (`~/dev/services-snapshots`),
-`SERVICES_VM` (`services`), `FORGE_ORG` (`home`), `FORGE_PORT` (`3300`) and `SERVICES_ADDRESS`
+`SERVICES_VM` (`services`), `FORGE_ORG` (`home`), `FORGE_HUMAN_USER` (`pmoore`), `FORGE_ADMIN_USER` (`forge-admin`), `FORGE_AGENT_USER` (`agent-user`), `FORGE_RELEASE_TEAM` (`release`), `FORGE_AGENTS_TEAM` (`agents`), `FORGE_PORT` (`3300`) and `SERVICES_ADDRESS`
 (`192.168.104.1`). The projects directory is not here: it is read from the top-level `projects_dir` of
 `~/.config/vergil/identities.toml` (epic
 [vergil-project/.github#1976](https://github.com/vergil-project/.github/issues/1976)), and the host refuses to
@@ -208,6 +215,237 @@ by its owner (`meta skuid` 2000) in `output`, not by interface in `forward`, and
 
 So a job reaches `forge.home.arpa:<FORGE_PORT>` and nothing else of the VM or the network. What a job can
 reach is shown from a trial job at D1 and again at V2.
+
+## The forge's accounts, protection and the agent token
+
+`bin/services setup-accounts`, `protect-repo`, `rotate-agent-token` and `revoke-agent-token` call the forge
+through its admin CLI in the Forgejo container and through its API. This section first records the facts those
+calls rest on, copied from the decision record's `FORGE_CAPABILITIES` section in
+[`docs/decisions/0001-bootstrap-spike.md`](docs/decisions/0001-bootstrap-spike.md). It then describes what the
+CLI does with them. Nothing here goes beyond the record. The parts the record does not test are listed at the
+end, in the list headed "Not yet confirmed live".
+
+### The spike's facts
+
+The spike ran Forgejo 17.0.2 (v17) on a scratch instance.
+
+**Account names.** Every default name passed the reserved-name check: `forge-admin` (with `--admin`), `pmoore`
+and `agent-user`. The record also tested `agent-reviewer` and `owner-test`, which are test names.
+
+**The throwaway administrator.** A site administrator is made with `forgejo admin user create --admin`, given a
+token with `forgejo admin user generate-access-token`, and deleted with `forgejo admin user delete --username
+<name>`. The delete removes the user and its token: the token then answers 401 and the user 404.
+
+**Setup calls.** The record ran these with one `forge-admin` token, and each succeeded:
+
+| Call | Result |
+|---|---|
+| `POST /admin/users/pmoore/orgs` with `{"username":"home","visibility":"private"}` | 201 |
+| `POST /orgs/home/teams` for `release` and `agents` (`permission: write`, `includes_all_repositories: true`) | 201 each |
+| `PUT /teams/{id}/members/{user}` | 204 |
+| `PATCH /admin/users/agent-user` with `{"max_repo_creation":0,"allow_create_organization":false,...}` | 200 |
+| `POST /orgs/home/repos` | 201 |
+| `POST /repos/home/playground/branch_protections` and `.../tag_protections` | 201 |
+| `PATCH /repos/home/playground/branch_protections/main` | 200 |
+| Reads: `/admin/users` and a user's token list | 200 |
+
+The record's decision 1 takes the throwaway administrator to be a site administrator of the same kind as
+`forge-admin`, so the setup run makes these calls with its token instead.
+
+**The agent's own limits.** With `agent-user`'s token:
+
+| Attempt | Result |
+|---|---|
+| `POST /user/repos` | 500; the log says `user has reached maximum limit of repositories [limit: 0]` |
+| `POST /orgs/home/repos` | 403, `not allowed to create repository in organization` |
+| `POST /orgs` | 403 |
+
+v17 reports a refused repository creation as a 500, not a 403. The setup check reads that 500, with the limit
+message in the forge's log, as the limit working.
+
+**Tokens.**
+
+- Listing another user's tokens, `GET /users/agent-user/tokens`, with `forge-admin`'s token returns 200, with no
+  `Sudo` header and no password.
+- Deleting another user's token, `DELETE /users/agent-user/tokens/{id}`, with `forge-admin`'s token returns 401
+  `auth method not allowed`, also with `Sudo: agent-user`. With `forge-admin`'s password as basic auth plus
+  `Sudo: agent-user` it returns 204, and the token then answers 401. A one-run token cannot delete itself.
+- The record tests account deletion only: `forgejo admin user delete` removes the account and its token. It
+  records no password-free way to delete an account's token while the account stays.
+- Expiry: v17 has none. `CreateAccessTokenOption` has only `name`, `scopes` and `repositories`, and the CLI has
+  no expiry flag.
+
+**Branch protection on `main`.** The record's body is:
+
+```json
+{"rule_name":"main","enable_push":true,"enable_push_whitelist":true,"push_whitelist_teams":["release"],"enable_merge_whitelist":true,"merge_whitelist_teams":["release"],"apply_to_admins":true}
+```
+
+For auto-merge it adds `"enable_status_check":true,"status_check_contexts":["spike / check (pull_request)"]`.
+
+| Account | Push to `main` | Merge a PR (API) |
+|---|---|---|
+| `pmoore` (`release`) | allowed | 200, `merged: true` |
+| `owner-test` (organization owner) | refused (`Not allowed to push to protected branch main`) | 405 (`User not allowed to merge PR`) |
+| `forge-admin` (site admin) | refused | 405, also with `force_merge: true` |
+| `agent-user` | refused | 405 |
+
+With `apply_to_admins: false`, `owner-test` was still refused, for both push and merge. The site admin was not
+retested with that setting, so `apply_to_admins: true` is kept. Neither organization owners nor site admins bypass
+the protection.
+
+**Auto-merge through the API.** On PR #3, from `agent-user`, with the check required: `agent-user` posting
+`merge` with `"merge_when_checks_succeed":true` got 405. `pmoore`'s immediate merge got 405 (`Not all required
+status checks successful`). `pmoore`'s `{"Do":"merge","merge_when_checks_succeed":true}` got 201, and the forge
+merged the PR itself about 20 seconds later, when `spike / check (pull_request)` turned `success`, with
+`merged_by: pmoore`.
+
+**Tag protection.** The record's body is `{"name_pattern":"*","whitelist_teams":["release"]}`:
+
+| Account | Push a tag | API create | Move (force push) | Delete (push) | API delete |
+|---|---|---|---|---|---|
+| `pmoore` | allowed | n/a | n/a | n/a | n/a |
+| `owner-test` | refused (`Tag ... is protected`) | 422 | refused | refused | 422 |
+| `forge-admin` | refused | 422 | refused | refused | 422 |
+| `agent-user` | refused | n/a | refused | refused | n/a |
+| job token | refused | 422 | n/a | n/a | n/a |
+
+None of organization owners, site admins and the job token bypasses it.
+
+**Sign-in and visibility.** The organization `home` was created private through the API. With
+`REQUIRE_SIGNIN_VIEW=true`, `FORCE_PRIVATE=true` and a private organization, unauthenticated requests from the
+agent VM (an identity with no forge account), through both `forge.home.arpa:3300` and `host.lima.internal:3300`,
+and from a job, got: 403 for `/api/v1/users/pmoore`, `/api/v1/orgs/home`, `/api/v1/repos/home/playground` and
+`/api/v1/repos/search`; 303 to the login page for `/home`, `/home/playground`, `/pmoore` and
+`/explore/{repos,users,organizations}`; and 401 for `git-upload-pack`. No body contained `playground`, `pmoore`
+or `"home"`.
+
+**The Actions job token.**
+
+- v17 has no setting for the job token's permissions, at instance, organization or repository level. Workflows
+  have no `permissions:` key the forge reads, and the API schema has no such field.
+- The v17 documentation says the token reads its repository and, on `push` runs, can write to it. A
+  `pull_request` run does not have write permissions. The token is limited to its own repository and destroyed
+  when the run ends.
+- From a job on a push to `main`: a push to `main` was refused; a push to an unprotected branch was allowed; a
+  tag push was refused (`Tag t-job is protected`); an API tag was 422; an API merge of PR #2 was 405; an API
+  `merge_when_checks_succeed` was 405.
+
+**Where v17 expresses a right more finely than GitHub's rulesets.**
+
+- Push and merge allowlists by team or by user.
+- A separate approvals allowlist (`approvals_whitelist_teams`).
+- `protected_file_patterns` and `unprotected_file_patterns`.
+- `push_whitelist_deploy_keys`.
+- `block_on_official_review_requests`, `block_on_outdated_branch` and `require_signed_commits`.
+- Tag protection by name pattern and team.
+- Access tokens limited to named repositories (the `repositories` field).
+- "Authorized integrations": `forgejo admin user create-authorized-integration`, with JWT claim rules, `--scope`
+  and per-repository `--repo`, including Actions OIDC tokens.
+
+**The record's decisions.** Setup tokens: each setup run creates a throwaway site administrator, mints its token
+and deletes the account on the way out, which also removes the token; no long-lived admin token exists. Token
+expiry: v17 has none, accepted as a v17 constraint, with rotation (`rotate-agent-token`) as the control. The Actions
+job token: its permissions cannot be lowered, accepted as a v17 constraint (see above). V2 and every upgrade
+re-run the check that a job cannot push to `main`, merge into it or create a tag, and stop if any of them
+succeeds.
+
+### What the CLI does with them
+
+**Setup (`setup-accounts`).** Each run first deletes any throwaway administrator an earlier run left, then:
+
+- creates `FORGE_HUMAN_USER` (`pmoore`), `FORGE_ADMIN_USER` (`forge-admin`, a site administrator for the web UI
+  only; no call uses its token) and `FORGE_AGENT_USER` (`agent-user`). The human and admin accounts get a
+  generated password, printed once; the agent's is dropped, since it authenticates by token alone;
+- creates the organization `FORGE_ORG` owned by the human account, private, and refuses an existing one that is
+  not private;
+- creates the team `FORGE_RELEASE_TEAM` (member: the human account) and the team `FORGE_AGENTS_TEAM` (member:
+  the agent), each with write on every repository of the organization. The agents team cannot create repositories;
+- sets the agent's own repository limit to 0 and turns off its organization creation. The instance-wide limit is
+  not set. Setup sets nothing for the Actions job token, which v17 does not configure;
+- checks the agent's limits with its own token: a repository under its own account must fail with the limit (the
+  500 above), and a repository in the organization or an organization of its own must fail with 403. Any 201
+  fails the setup;
+- mints the agent's token, or checks the token file, as below.
+
+Every call goes through the one throwaway administrator of the run, which is deleted on every exit.
+
+**Protection (`protect-repo`).** Each repository gets three rules, each read back, and any field that differs
+fails the command:
+
+- `main`: pushed and merged only by the team `FORGE_RELEASE_TEAM` names, with the required checks and no approval
+  count:
+
+  ```json
+  {"rule_name":"main","enable_push":true,"enable_push_whitelist":true,"push_whitelist_usernames":[],"push_whitelist_teams":["release"],"enable_merge_whitelist":true,"merge_whitelist_usernames":[],"merge_whitelist_teams":["release"],"apply_to_admins":true,"enable_status_check":true,"status_check_contexts":["..."],"required_approvals":0}
+  ```
+
+- `develop`: changes only by pull request, with no user or team named, with the same required checks:
+
+  ```json
+  {"rule_name":"develop","enable_push":false,"enable_push_whitelist":false,"push_whitelist_usernames":[],"push_whitelist_teams":[],"enable_merge_whitelist":false,"merge_whitelist_usernames":[],"merge_whitelist_teams":[],"apply_to_admins":true,"enable_status_check":true,"status_check_contexts":["..."],"required_approvals":0}
+  ```
+
+- Every tag (`name_pattern` `*`), so that only the team `FORGE_RELEASE_TEAM` can create, move or delete one:
+
+  ```json
+  {"name_pattern":"*","whitelist_usernames":[],"whitelist_teams":["release"]}
+  ```
+
+The required check contexts are the `--require-check` values, exactly, and at least one is needed.
+
+**The agent's token.** The token has these properties.
+
+- Scopes: `write:repository,write:issue,read:user`, the narrowest of v17's scopes that the CLI judges to cover
+  clone, push, pull requests, issues, merge, commit status and Actions runs. Whether they are enough for `fj`
+  and the agent's work is not yet confirmed.
+- Reach: the agent's reach is set by its team memberships and by having no repositories of its own. The agents
+  team holds write on every repository of the organization, so the token reaches those repositories at write
+  level. v17 cannot narrow a token per organization or per operation. That is an accepted constraint and is not
+  worked around. The record also names a `repositories` field that limits a token to named repositories. The CLI
+  mints the token without it, and the record does not test that field.
+- Lifetime: none, since v17 gives no expiry. Nothing in `up` or `status` warns about the token's age.
+- Renewal: `rotate-agent-token` is the control. `revoke-agent-token` is the response to a suspected exposure.
+- File: `~/.config/vergil/forge/agent-user.token`, mode `0600`, in a directory `~/.config/vergil/forge` with
+  mode `0700`. Setup mints the token only when there is no file and the forge holds no `agent-user` token.
+  Otherwise it checks the file: the forge must hold a token of that name whose last eight characters are the
+  file's last eight. A mismatch exits 1 and names `rotate-agent-token`; nothing is minted.
+
+**Deleting the agent's tokens (`rotate-agent-token`, `revoke-agent-token`).** The record shows that deleting
+another user's token needs a site administrator's password, so each command makes a throwaway administrator of its
+own, and nothing else is used:
+
+- the throwaway administrator is created with `forgejo admin user create --admin`, with a random password the CLI
+  generates (`--random-password`, 32 characters) and no forced change of password;
+- the password is held only in the run's memory. It is never printed, logged, written to a file, or passed on a
+  command line or in the environment of another process;
+- the token listing uses the throwaway administrator's token. Each token is then deleted with basic auth as the
+  throwaway administrator plus `Sudo: agent-user`, and never with the session's token. Each delete must answer
+  204. The listing is read again afterwards and must be empty. Any other status exits 1, naming the token and the
+  status;
+- the throwaway administrator is deleted on every exit with `forgejo admin user delete`, which also removes its
+  token. A failed deletion exits 1 and names the account.
+
+`rotate-agent-token` deletes the old tokens before it writes the new file, so a failure before the write leaves the
+file as it was. `revoke-agent-token` removes the file only after the forge's tokens are deleted, and mints nothing.
+Both print one line saying what they did. The revoke's line says the agent VMs now hold a token the forge refuses
+until `rotate-agent-token` runs.
+
+**Not yet confirmed live.** Each item is one that D1 must confirm on the live forge. Until then the commands carry
+these as the record's untested assumptions:
+
+- the flags `--random-password-length` and `--must-change-password=false`, and the exact
+  `generated random password is '...'` output line the CLI reads;
+- the `forgejo admin user list` table header (`ID` and `Username`), which the leftover sweep reads;
+- that `DELETE /users/agent-user/tokens/{id}` returns 204 with a throwaway administrator's generated password as
+  basic auth plus `Sudo: agent-user` (the record tested the password path with `forge-admin` only);
+- that the agent's `PATCH /admin/users/agent-user` body, with `admin: false` and no `login_name` or `source_id`,
+  is accepted;
+- that the scopes `write:repository,write:issue,read:user` are enough for `fj` and the agent's work;
+- that the protection bodies' extra empty `push_whitelist_usernames`, `merge_whitelist_usernames` and
+  `whitelist_usernames` fields, and `required_approvals: 0`, are accepted as sent; the record's bodies omit them;
+- that `develop`'s protection (no direct push, and agents merging through pull requests) behaves as intended; the
+  record tested `main` only.
 
 ## Data-disk ownership
 

@@ -19,7 +19,9 @@ checks=(
   check-forgejo-stack
   check-hosts
   check-lock
+  check-protect-repo
   check-runner
+  check-setup-accounts
   check-snapshot
   check-template
   check-upgrade

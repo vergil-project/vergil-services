@@ -39,6 +39,10 @@ source "${SERVICES_ROOT}/lib/runner.sh"
 source "${SERVICES_ROOT}/lib/snapshot.sh"
 # shellcheck source=../lib/upgrade.sh
 source "${SERVICES_ROOT}/lib/upgrade.sh"
+# shellcheck source=../lib/forge_api.sh
+source "${SERVICES_ROOT}/lib/forge_api.sh"
+# shellcheck source=../services/forgejo/setup-accounts.sh
+source "${SERVICES_ROOT}/services/forgejo/setup-accounts.sh"
 
 # Every command that starts, stops or changes the VM, the data disk or the forge's
 # accounts, rights and tokens takes the one host-wide lock, here and nowhere else. A
@@ -58,7 +62,140 @@ is_locked_command() {
 }
 
 usage() {
-  echo "usage: bin/services <bootstrap|up|down|status|rebuild|exclude-disk [<disk>]|backup [--pre-upgrade]|verify <snapshot>|restore <snapshot> <new disk>|upgrade>" >&2
+  echo "usage: bin/services <bootstrap|up|down|status|rebuild|exclude-disk [<disk>]|backup [--pre-upgrade]|verify <snapshot>|restore <snapshot> <new disk>|upgrade|setup-accounts|protect-repo <repo> --require-check <context>...|rotate-agent-token|revoke-agent-token>" >&2
+}
+
+# --- the forge's accounts and protection (plan task 4) ---------------------------------
+
+# cmd_setup_accounts: create the forge's accounts, organization, teams and the agent's limits,
+# and the agent's token; idempotent. Takes no arguments.
+cmd_setup_accounts() {
+  [ "$#" -eq 0 ] || { err "setup-accounts takes no arguments"; return 2; }
+  setup_accounts_run
+}
+
+_protect_usage() {
+  echo "usage: bin/services protect-repo <repo> --require-check <context> [--require-check <context>...]" >&2
+}
+
+# _protect_readback <label> <sent body>: the read-back reply in FORGE_API_BODY must hold every
+# field the sent body names. A field that differs is named, and the call fails.
+_protect_readback() {
+  local label="$1" body="$2" fields
+  if ! fields="$(printf '%s' "${FORGE_API_BODY}" | _forge_json_compare "${body}")"; then
+    err "the read-back of ${label} differs from what was sent, in: ${fields//$'\n'/, }"
+    return 1
+  fi
+}
+
+# _protect_branch <repo> <branch> <sent body>: create or update the branch's rule, then read it back.
+_protect_branch() {
+  local repo="$1" branch="$2" body="$3" base
+  base="/repos/${FORGE_ORG}/${repo}/branch_protections"
+  forge_api --ok 200,404 GET "${base}/${branch}" >/dev/null || return 1
+  if [ "${FORGE_API_STATUS}" = 200 ]; then
+    forge_api --ok 200 PATCH "${base}/${branch}" "${body}" >/dev/null || return 1
+  else
+    forge_api --ok 201 POST "${base}" "${body}" >/dev/null || return 1
+  fi
+  forge_api --ok 200 GET "${base}/${branch}" >/dev/null || return 1
+  _protect_readback "branch ${branch}" "${body}"
+}
+
+# _protect_tags <repo> <sent body>: the one rule for every tag ("*"), created or updated, then read back.
+_protect_tags() {
+  local repo="$1" body="$2" base id
+  base="/repos/${FORGE_ORG}/${repo}/tag_protections"
+  forge_api --ok 200 GET "${base}" >/dev/null || return 1
+  id="$(printf '%s' "${FORGE_API_BODY}" | _forge_json_find name_pattern '*')" || return 1
+  if [ -n "${id}" ]; then
+    forge_api --ok 200 PATCH "${base}/${id}" "${body}" >/dev/null || return 1
+  else
+    forge_api --ok 201 POST "${base}" "${body}" >/dev/null || return 1
+    id="$(printf '%s' "${FORGE_API_BODY}" | _forge_json_value id)" || return 1
+  fi
+  forge_api --ok 200 GET "${base}/${id}" >/dev/null || return 1
+  _protect_readback "the tag protection" "${body}"
+}
+
+# _protect_repo_run <repo> <contexts>...: the rules for develop and main, and the tag rule.
+# develop takes changes only by pull request, with no user or team named; main is pushed and
+# merged only by the team FORGE_RELEASE_TEAM names; both need the named checks and no approval.
+_protect_repo_run() {
+  local repo="$1" contexts team
+  shift
+  contexts="$(_json_list "$@")" || return 1
+  team="$(_json_list "${FORGE_RELEASE_TEAM}")" || return 1
+  _protect_branch "${repo}" main "$(printf '{"rule_name":"main","enable_push":true,"enable_push_whitelist":true,"push_whitelist_usernames":[],"push_whitelist_teams":%s,"enable_merge_whitelist":true,"merge_whitelist_usernames":[],"merge_whitelist_teams":%s,"apply_to_admins":true,"enable_status_check":true,"status_check_contexts":%s,"required_approvals":0}' \
+    "${team}" "${team}" "${contexts}")" || return 1
+  _protect_branch "${repo}" develop "$(printf '{"rule_name":"develop","enable_push":false,"enable_push_whitelist":false,"push_whitelist_usernames":[],"push_whitelist_teams":[],"enable_merge_whitelist":false,"merge_whitelist_usernames":[],"merge_whitelist_teams":[],"apply_to_admins":true,"enable_status_check":true,"status_check_contexts":%s,"required_approvals":0}' \
+    "${contexts}")" || return 1
+  _protect_tags "${repo}" "$(printf '{"name_pattern":"*","whitelist_usernames":[],"whitelist_teams":%s}' "${team}")" || return 1
+  echo "protected ${FORGE_ORG}/${repo}: develop, main and every tag"
+}
+
+# cmd_protect_repo <repo> --require-check <context> [--require-check <context>...]: protect
+# develop and main of FORGE_ORG/<repo>, and every tag, under a throwaway administrator's session
+# that is deleted on every exit. At least one --require-check is required; a bad argument is a
+# usage error (exit 2), and nothing is called.
+cmd_protect_repo() {
+  local repo re_repo re_ctx
+  local -a ctx=()
+  if [ "$#" -lt 1 ]; then _protect_usage; return 2; fi
+  repo="$1"
+  shift
+  re_repo='^[A-Za-z0-9][A-Za-z0-9._-]*$'
+  [[ "${repo}" =~ ${re_repo} ]] || { _protect_usage; err "'${repo}' is not a repository name"; return 2; }
+  re_ctx='^[A-Za-z0-9][A-Za-z0-9 ._:/()-]*$'
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --require-check)
+        [ "$#" -ge 2 ] || { _protect_usage; err "--require-check needs a context"; return 2; }
+        [[ "$2" =~ ${re_ctx} ]] \
+          || { _protect_usage; err "'$2' is not a check context (letters, digits, spaces and . _ : / ( ) -)"; return 2; }
+        ctx+=("$2")
+        shift 2
+        ;;
+      *) _protect_usage; err "unknown argument '$1'"; return 2 ;;
+    esac
+  done
+  [ "${#ctx[@]}" -ge 1 ] || { _protect_usage; err "protect-repo needs at least one --require-check"; return 2; }
+  forge_api_session || return 1
+  _protect_repo_run "${repo}" "${ctx[@]}" || return 1
+  forge_api_end
+}
+
+
+# --- the agent token (plan task 4; scope comment 7527151136) ---------------------------
+
+# cmd_rotate_agent_token: delete every agent-user token on the forge, then mint a new one and write
+# its file. The old tokens are deleted before the new file is written, so a failure before the write
+# leaves the old file as it was. Also the remedy after a data reset or a restore, and it works with
+# no file or with the forge holding none. Takes no arguments.
+cmd_rotate_agent_token() {
+  local file
+  [ "$#" -eq 0 ] || { err "rotate-agent-token takes no arguments"; return 2; }
+  file="$(agent_token_file)"
+  forge_api_session || return 1
+  forge_token_delete_all "${FORGE_AGENT_USER}" || return 1
+  agent_token_mint "${file}" || return 1
+  FORGE_AGENT_TOKEN=""
+  forge_api_end || return 1
+  echo "rotated the agent token: deleted ${FORGE_TOKENS_DELETED} token(s) of ${FORGE_AGENT_USER} and wrote ${file}"
+}
+
+# cmd_revoke_agent_token: delete every agent-user token on the forge and remove the token file. It
+# mints nothing: the agent VMs then hold a token the forge refuses until rotate-agent-token runs.
+# Takes no arguments.
+cmd_revoke_agent_token() {
+  local file
+  [ "$#" -eq 0 ] || { err "revoke-agent-token takes no arguments"; return 2; }
+  file="$(agent_token_file)"
+  forge_api_session || return 1
+  forge_token_delete_all "${FORGE_AGENT_USER}" || return 1
+  rm -f -- "${file}" || { err "cannot remove ${file}"; return 1; }
+  forge_api_end || return 1
+  echo "revoked the agent token: deleted ${FORGE_TOKENS_DELETED} token(s) of ${FORGE_AGENT_USER} and removed ${file}; the agent VMs now hold a token the forge refuses until bin/services rotate-agent-token runs"
 }
 
 main() {
@@ -76,6 +213,10 @@ main() {
     lifecycle_lock "${command}" || return 1
   fi
   "${fn}" "$@"; rc=$?
+  # The throwaway administrator is deleted here, on every path out of the command, before the
+  # lock's release removes the EXIT trap that would otherwise delete it. A no-op with no session
+  # open. A failed deletion makes the command exit 1; forge_api_end names the account.
+  forge_api_end || rc=1
   lifecycle_unlock
   return "${rc}"
 }

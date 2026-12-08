@@ -80,7 +80,7 @@ print(os.path.realpath(expanded))
 _config_set() {
   local key="$1" value="$2"
   case "${key}" in
-    SERVICES_DATA_DISK | SERVICES_VM | FORGE_ORG)
+    SERVICES_DATA_DISK | SERVICES_VM | FORGE_ORG | FORGE_HUMAN_USER | FORGE_ADMIN_USER | FORGE_AGENT_USER | FORGE_RELEASE_TEAM | FORGE_AGENTS_TEAM)
       [[ "${value}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { err "config.env: ${key}='${value}' is not a plain name (letters, digits, '.', '_', '-')"; return 1; }
       ;;
     SERVICES_DATA_DISK_SIZE)
@@ -116,7 +116,9 @@ _config_set() {
 # config_load: set the configuration from its defaults, ~/.config/vergil-services/config.env
 # (KEY=VALUE lines; never sourced, so a value is never executed) and identities.toml.
 # Sets SERVICES_DATA_DISK (read only by the first bootstrap), SERVICES_DATA_DISK_SIZE,
-# SERVICES_SNAPSHOT_DIR, SERVICES_VM, FORGE_ORG, FORGE_PORT, SERVICES_ADDRESS and
+# SERVICES_SNAPSHOT_DIR, SERVICES_VM, FORGE_ORG, FORGE_PORT, SERVICES_ADDRESS, and the
+# account and team names (FORGE_HUMAN_USER, FORGE_ADMIN_USER, FORGE_AGENT_USER,
+# FORGE_RELEASE_TEAM, FORGE_AGENTS_TEAM: the only place these names are written) and
 # PROJECTS_DIR (canonical). Exits non-zero, saying why, on anything it cannot accept.
 config_load() {
   SERVICES_DATA_DISK="services-data"
@@ -124,6 +126,11 @@ config_load() {
   SERVICES_SNAPSHOT_DIR="${HOME}/dev/services-snapshots"
   SERVICES_VM="services"
   FORGE_ORG="home"
+  FORGE_HUMAN_USER="pmoore"
+  FORGE_ADMIN_USER="forge-admin"
+  FORGE_AGENT_USER="agent-user"
+  FORGE_RELEASE_TEAM="release"
+  FORGE_AGENTS_TEAM="agents"
   FORGE_PORT="3300"
   SERVICES_ADDRESS="192.168.104.1"
   SERVICES_CONFIG_DIR="${HOME}/.config/${SERVICES_CONFIG_DIR_NAME}"
