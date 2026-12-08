@@ -274,8 +274,7 @@ rm -rf "${HOME}/.config/vergil-services/lifecycle.lock"
 reset_state
 t_run "'${SVC}' bootstrap"
 t_expect_rc 0 "bootstrap for the up and down checks succeeds"
-mkdir -p "${HOME}/.lima/services" && echo 5555 >"${HOME}/.lima/services/ha.pid"
-printf 'p5555\ncjlimactl\n' >"${T_STATE}/lsof.out"
+printf 'p%s\ncjlimactl\n' "${T_HA_PID}" >"${T_STATE}/lsof.out"
 : >"${T_LOG}"
 t_run "'${SVC}' up"
 t_expect_rc 0 "up after bootstrap succeeds"
@@ -300,7 +299,6 @@ t_disk services-data
 echo "${DISKDIR}" >>"${T_STATE}/excluded"
 t_run "${LIBS}; active_disk_set services-data"
 t_instances services Stopped services-data
-mkdir -p "${HOME}/.lima/services" && echo 5555 >"${HOME}/.lima/services/ha.pid"
 t_run "'${SVC}' up"
 t_expect_rc 0 "up on a disk with no app.ini succeeds"
 t_expect_out "bootstrap" "it says bootstrap comes next"

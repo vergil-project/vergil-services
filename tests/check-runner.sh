@@ -222,8 +222,7 @@ reset_up() {
   rm -rf "${HOME}/.config/vergil-services/lifecycle.lock" "${HOME}/.config/vergil/services-hosts" "${T_STATE}/appini"
   t_run "${T_LIBS}; active_disk_set services-data"
   t_instances services Stopped services-data
-  echo 5555 >"${HOME}/.lima/services/ha.pid"
-  printf 'p5555\ncjlimactl\n' >"${T_STATE}/lsof.out"
+  printf 'p%s\ncjlimactl\n' "${T_HA_PID}" >"${T_STATE}/lsof.out"
   echo 192.168.104.1 >"${T_STATE}/vm_address"
   printf '127.0.0.1 forge.home.arpa\n' >"${T_ETC_HOSTS}"
   t_write_config "FORGE_PORT=3300"
@@ -247,7 +246,7 @@ rm -f "${T_STATE}/appini"
 t_run "source '${SVC}'; ${HOOKS}; main up"
 t_expect_no_out "RUNNER-UP" "up starts no runner while the data disk holds no app.ini"
 reset_up
-printf 'p7777\ncnode\n' >"${T_STATE}/lsof.out"
+printf "p7777\ncnode\n" >"${T_STATE}/lsof.out"
 t_run "source '${SVC}'; ${HOOKS}; main up"
 t_expect_rc 1 "up exits 1 when a foreign process holds the forge's port"
 t_expect_no_out "RUNNER-UP" "up starts no runner when the forge's port is not the VM's"

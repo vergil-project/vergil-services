@@ -55,24 +55,55 @@ printf '127.0.0.1 forge.home.arpa\n' >"${ETC}"
 
 # --- forward_check (Review focus 19) ---
 t_instances services Running services-data
-echo 5555 >"${HOME}/.lima/services/ha.pid"
-printf 'p5555\ncjlimactl\n' >"${T_STATE}/lsof.out"
+printf 'p%s\ncjlimactl\n' "${T_HA_PID}" >"${T_STATE}/lsof.out"
 t_run "${LIBS}; forward_check"
 t_expect_rc 0 "forward_check passes when the one listener is the VM's host agent"
-printf 'p5555\ncjlimactl\np5555\ncjlimactl\n' >"${T_STATE}/lsof.out"
+printf 'p%s\ncjlimactl\np%s\ncjlimactl\n' "${T_HA_PID}" "${T_HA_PID}" >"${T_STATE}/lsof.out"
 t_run "${LIBS}; forward_check"
 t_expect_rc 0 "forward_check counts a process once, whatever its number of sockets"
-printf 'p7777\ncnode\n' >"${T_STATE}/lsof.out"
+printf "p7777\ncnode\n" >"${T_STATE}/lsof.out"
 t_run "${LIBS}; forward_check"
 t_expect_rc 1 "forward_check exits 1 when the listener is another process"
 t_expect_out "node" "forward_check names the process"
 t_expect_out "7777" "forward_check names its PID"
-printf 'p5555\ncjlimactl\np7777\ncnode\n' >"${T_STATE}/lsof.out"
+printf 'p%s\ncjlimactl\np7777\ncnode\n' "${T_HA_PID}" >"${T_STATE}/lsof.out"
 t_run "${LIBS}; forward_check"
 t_expect_rc 1 "forward_check exits 1 when there are two listeners"
 : >"${T_STATE}/lsof.out"
 t_run "${LIBS}; forward_check"
 t_expect_rc 1 "forward_check exits 1 when there is no listener"
+
+# --- _ha_pid: the host agent's PID from hostAgentPID; loud failures otherwise ---
+printf 'p%s\ncjlimactl\n' "${T_HA_PID}" >"${T_STATE}/lsof.out"
+t_instances services Running services-data
+t_run "${LIBS}; _ha_pid"
+t_expect_rc 0 "_ha_pid succeeds with a live hostAgentPID"
+t_expect_eq "${T_OUT}" "${T_HA_PID}" "_ha_pid prints the hostAgentPID"
+sleep 0 &
+DEAD_PID=$!
+wait "${DEAD_PID}"
+cases=(
+  "hostAgentPID missing|printf '{\"name\":\"services\",\"status\":\"Running\",\"dir\":\"%s/.lima/services\",\"config\":{\"additionalDisks\":[]}}\\n' \"\${HOME}\" >\"\${T_STATE}/instances.json\"|reports no hostAgentPID"
+  "hostAgentPID zero|t_instance_record services Running services-data '' 0 >\"\${T_STATE}/instances.json\"|not a positive integer"
+  "hostAgentPID not an integer|t_instance_record services Running services-data '' '\"abc\"' >\"\${T_STATE}/instances.json\"|not a positive integer"
+  "hostAgentPID a fraction|t_instance_record services Running services-data '' 1.5 >\"\${T_STATE}/instances.json\"|not a positive integer"
+  "hostAgentPID of a dead process|t_instance_record services Running services-data '' ${DEAD_PID} >\"\${T_STATE}/instances.json\"|not a live process"
+  "no such instance|t_instance_record other Running '' >\"\${T_STATE}/instances.json\"|lists no services instance"
+  "the old instanceDir shape only|printf '{\"name\":\"services\",\"status\":\"Running\",\"instanceDir\":\"%s/.lima/services\",\"config\":{\"additionalDisks\":[]}}\\n' \"\${HOME}\" >\"\${T_STATE}/instances.json\"; printf '%s\\n' \"\${T_HA_PID}\" >\"\${HOME}/.lima/services/ha.pid\" # lima-keys: old-shape fixture|reports no hostAgentPID"
+)
+for entry in "${cases[@]}"; do
+  IFS='|' read -r label setup want <<<"${entry}"
+  eval "${setup}"
+  t_run "${LIBS}; _ha_pid 2>/dev/null"
+  t_expect_rc 1 "_ha_pid exits 1 when ${label}"
+  t_expect_eq "${T_OUT}" "" "_ha_pid prints nothing on stdout when ${label}"
+  t_run "${LIBS}; _ha_pid"
+  t_expect_out "${want}" "_ha_pid names the problem when ${label}"
+  t_run "${LIBS}; forward_check"
+  t_expect_rc 1 "forward_check exits 1 when ${label}"
+done
+t_instances services Running services-data
+printf 'p%s\ncjlimactl\n' "${T_HA_PID}" >"${T_STATE}/lsof.out"
 
 # --- up (Review focus 1, 6 and 19) ---
 reset_up() {
@@ -83,8 +114,7 @@ reset_up() {
   rm -rf "${HOME}/.config/vergil-services/lifecycle.lock" "${OUT_HOSTS}" "${OUT_ORIGIN}" "${T_STATE}/appini"
   t_run "${LIBS}; active_disk_set services-data"
   t_instances services Stopped services-data
-  echo 5555 >"${HOME}/.lima/services/ha.pid"
-  printf 'p5555\ncjlimactl\n' >"${T_STATE}/lsof.out"
+  printf 'p%s\ncjlimactl\n' "${T_HA_PID}" >"${T_STATE}/lsof.out"
   echo 192.168.104.1 >"${T_STATE}/vm_address"
   printf '127.0.0.1 forge.home.arpa\n' >"${ETC}"
   t_write_config "FORGE_PORT=3300"
@@ -124,7 +154,7 @@ t_expect_no_out "STACK-DOWN" "up leaves the stack running when the forge's port 
 
 reset_up
 touch "${T_STATE}/appini"
-printf 'p7777\ncnode\n' >"${T_STATE}/lsof.out"
+printf "p7777\ncnode\n" >"${T_STATE}/lsof.out"
 t_run "source '${SVC}'; forgejo_stack_up() { echo STACK-UP; }; forgejo_stack_down() { echo STACK-DOWN; }; runner_up() { echo RUNNER-UP; }; runner_down() { :; }; main up"
 t_expect_rc 1 "up exits 1 when a foreign process holds the forge's port"
 t_expect_out "another process holds the forge's port" "up says another process holds the forge's port"
@@ -135,7 +165,6 @@ t_expect_out "STACK-DOWN" "up stops the stack it started"
 reset_up
 touch "${T_STATE}/appini"
 t_instances services Running services-data
-echo 5555 >"${HOME}/.lima/services/ha.pid"
 echo abc123 >"${T_STATE}/ps"
 echo '[{"Name":"forge-internal","IPAM":{"Config":[{"Subnet":"10.4.1.0/24"}]}}]' >"${T_STATE}/network-inspect.json"
 echo '[{"Name":"/forgejo","NetworkSettings":{"Networks":{"forge-internal":{"IPAddress":"10.4.1.3"}}}}]' >"${T_STATE}/inspect.json"
@@ -143,7 +172,7 @@ t_run "'${SVC}' status"
 t_expect_rc 0 "status of a running VM with its stack exits 0"
 t_expect_out "network forge-internal subnet 10.4.1.0/24" "status prints each container network's subnet"
 t_expect_out "container forgejo address 10.4.1.3 on forge-internal" "status prints each service container's address"
-printf 'p7777\ncnode\n' >"${T_STATE}/lsof.out"
+printf "p7777\ncnode\n" >"${T_STATE}/lsof.out"
 t_run "'${SVC}' status"
 t_expect_rc 1 "status exits 1 when a foreign process holds the forge's port"
 t_expect_out "another process holds the forge's port" "status names the foreign listener"

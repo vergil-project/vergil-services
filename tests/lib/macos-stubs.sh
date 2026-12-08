@@ -35,6 +35,9 @@ t_init() {
   export T_LOG="${T_TMP}/calls.log"
   export T_STATE="${T_TMP}/state"
   export T_VM="${T_TMP}/vm"
+  # The host agent PID every instance record reports: this check's own process, which is
+  # live for as long as the check runs (a live hostAgentPID is what _ha_pid requires).
+  export T_HA_PID=$$
   mkdir -p "${HOME}/.config" "${T_STUBS}" "${T_STATE}" "${T_VM}/srv/services" "${T_VM}/etc"
   : >"${T_LOG}"
   t_install_bsd_stubs
@@ -323,8 +326,7 @@ case "${1:-}" in
     for last in "$@"; do :; done
     cp "${last}" "${T_STATE}/created.yaml"
     disk="$(grep -m1 '^ *- name:' "${last}" | sed 's/.*"\(.*\)".*/\1/')"
-    printf '{"name":"services","status":"Stopped","instanceDir":"%s/.lima/services","config":{"additionalDisks":[{"name":"%s"}]}}\n' \
-      "${HOME}" "${disk}" >"${T_STATE}/instances.json"
+    t_instance_record services Stopped "${disk}" >"${T_STATE}/instances.json"
     ;;
   shell)
     shift 2   # shell <vm>
@@ -407,10 +409,24 @@ t_write_config() {
   printf '%s\n' "$@" >"${HOME}/.config/vergil-services/config.env"
 }
 
+# t_instance_record <name> <status> <disk> [portForwards JSON] [hostAgentPID]: print one
+# `limactl list --json` record, on one line, under the top-level keys Lima 2.3.1 reports:
+# name, status, arch, cpus, vmType, dir, hostAgentPID, sshLocalPort and config. config
+# holds additionalDisks (none when <disk> is empty) and, when given, portForwards.
+# hostAgentPID defaults to T_HA_PID. Exported, so a stub script can call it too.
+t_instance_record() {
+  local name="$1" status="$2" disk="$3" forwards="${4:-}" pid="${5:-${T_HA_PID}}"
+  local disks="[]" extra=""
+  [ -n "${disk}" ] && disks="[{\"name\":\"${disk}\"}]"
+  [ -n "${forwards}" ] && extra=",\"portForwards\":${forwards}"
+  printf '{"name":"%s","status":"%s","arch":"aarch64","cpus":4,"vmType":"vz","dir":"%s/.lima/%s","hostAgentPID":%s,"sshLocalPort":60022,"config":{"additionalDisks":%s%s}}\n' \
+    "${name}" "${status}" "${HOME}" "${name}" "${pid}" "${disks}" "${extra}"
+}
+export -f t_instance_record
+
 # t_instances <name> <status> <disk>: one running or stopped instance with a disk.
 t_instances() {
-  printf '{"name":"%s","status":"%s","instanceDir":"%s/.lima/%s","config":{"additionalDisks":[{"name":"%s"}]}}\n' \
-    "$1" "$2" "${HOME}" "$1" "$3" >"${T_STATE}/instances.json"
+  t_instance_record "$1" "$2" "$3" >"${T_STATE}/instances.json"
   mkdir -p "${HOME}/.lima/$1"
 }
 
