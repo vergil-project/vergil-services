@@ -580,7 +580,7 @@ runs with the PATH `/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin`, both fixed
 agent only the bare system PATH, where `bash` is macOS's 3.2, so neither is looked up. The plists run this
 checkout's `bin/services`; after moving the checkout, run `schedule install` again.
 
-`schedule install` refuses, naming what is missing and loading nothing, unless `/opt/homebrew/bin/bash` exists
+`schedule install` refuses to run as root, writing nothing. It refuses, naming what is missing and loading nothing, unless `/opt/homebrew/bin/bash` exists
 and every tool the CLI calls (`limactl`, `uv` and the rest) is on that PATH. It replaces agents already loaded.
 `schedule remove` unloads both agents and deletes their plists. `schedule status` prints whether each agent is
 loaded and when it next runs.

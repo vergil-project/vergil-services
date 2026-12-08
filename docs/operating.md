@@ -134,7 +134,7 @@ Lima's own command.
 
 ## The schedule
 
-`bin/services schedule install` loads two per-user launchd agents, which run without root:
+`bin/services schedule install` loads two per-user launchd agents, which run without root, and it refuses to run as root:
 
 - `backup --scheduled` every day at `SERVICES_BACKUP_TIME` (03:30 by default);
 - `restore-test --scheduled` every week, on `SERVICES_RESTORE_TEST_DAY` (Sunday) at `SERVICES_RESTORE_TEST_TIME`

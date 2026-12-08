@@ -179,7 +179,8 @@ print(when.strftime("%Y-%m-%d %H:%M") + " (" + cadence + ")")
 }
 
 # cmd_schedule install|remove|status: the per-user backup and restore-test agents.
-#   install  checks the interpreter and tools (refusing, loading nothing, when one is missing),
+#   install  refuses as root (id -u is 0), writing nothing; then checks the interpreter and tools
+#            (refusing, loading nothing, when one is missing),
 #            makes the snapshot directory, writes both plists and loads them
 #   remove   unloads both agents and deletes their plists
 #   status   prints whether each agent is loaded and when it next runs; exit 1 when launchctl
@@ -189,6 +190,7 @@ cmd_schedule() {
   case "${sub}" in
     install)
       [ "$#" -eq 1 ] || { err "usage: bin/services schedule install"; return 2; }
+      [ "$(id -u)" != 0 ] || { err "schedule install must run as your own user, not root: the agents are per-user launchd agents"; return 1; }
       _schedule_check || return 1
       _snapshot_dir_prepare || return 1
       (umask 077 && : >>"${SERVICES_SNAPSHOT_DIR}/backup.log") || { err "cannot create ${SERVICES_SNAPSHOT_DIR}/backup.log"; return 1; }

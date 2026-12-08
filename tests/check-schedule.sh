@@ -11,7 +11,22 @@ t_setup_services
 t_stub_defaults
 
 PY="$(command -v python3)"
-UID_NOW="$(id -u)"
+# The checks run as a normal user: `id -u` is stubbed to a non-root uid, so no case depends on
+# the uid the container runs as. The root case prepends its own `id` (below) that prints 0.
+REAL_ID="$(command -v id)"
+UID_NOW="$("${REAL_ID}" -u)"
+[ "${UID_NOW}" != 0 ] || UID_NOW=501
+t_stub id <<EOF
+if [ "\${1:-}" = "-u" ] && [ "\$#" -eq 1 ]; then echo ${UID_NOW}; exit 0; fi
+exec ${REAL_ID} "\$@"
+EOF
+ROOT_BIN="${T_TMP}/root-bin"
+mkdir -p "${ROOT_BIN}"
+{ echo '#!/usr/bin/env bash'
+  echo 'if [ "${1:-}" = "-u" ] && [ "$#" -eq 1 ]; then echo 0; exit 0; fi'
+  echo "exec ${REAL_ID} \"\$@\""
+} >"${ROOT_BIN}/id"
+chmod +x "${ROOT_BIN}/id"
 LA="${HOME}/Library/LaunchAgents"
 BACKUP="${LA}/com.vergil.services-backup.plist"
 RESTORE="${LA}/com.vergil.services-restore-test.plist"
@@ -120,6 +135,17 @@ t_run "'${DRIVER}' schedule install"
 t_expect_rc 1 "a SERVICES_BACKUP_TIME that is not a time of day is refused"
 rm -f "${HOME}/.config/vergil-services/config.env"
 
+# ===== install refuses as root: the agents are per-user, so nothing is written or loaded =====
+fresh
+t_run "PATH='${ROOT_BIN}':\$PATH '${DRIVER}' schedule install"
+t_expect_rc 1 "schedule install exits 1 when run as root (id -u is 0)"
+t_expect_out "schedule install must run as your own user, not root" "...and names the reason"
+t_expect_no_log "launchctl" "...and loads nothing"
+t_expect_test "...and writes no backup agent" ! -e "${BACKUP}"
+t_expect_test "...and writes no restore-test agent" ! -e "${RESTORE}"
+t_expect_test "...and creates no LaunchAgents directory" ! -e "${LA}"
+t_expect_test "...and writes no backup.log before it checks the uid" ! -e "${SNAPDIR}/backup.log"
+
 # ===== install refuses, loading nothing, when the interpreter or a tool is missing =====
 fresh
 t_run "NO_BASH=1 '${DRIVER}' schedule install"
@@ -185,5 +211,7 @@ t_expect_test "docs/operating.md documents bin/services restore-test" -n "$(grep
 t_expect_test "docs/operating.md documents bin/services schedule install" -n "$(grep -F 'bin/services schedule install' "${T_ROOT}/docs/operating.md")"
 t_expect_test "docs/operating.md says the scheduled backup stops the VM for about 280 seconds at 256 GiB" -n "$(grep -F 'about 280 seconds at 256 GiB' "${T_ROOT}/docs/operating.md")"
 t_expect_test "docs/operating.md says the schedule is a per-user launchd agent" -n "$(grep -F 'per-user launchd agent' "${T_ROOT}/docs/operating.md")"
+t_expect_test "docs/operating.md says schedule install refuses to run as root" -n "$(grep -F 'refuses to run as root' "${T_ROOT}/docs/operating.md")"
+t_expect_test "the README says schedule install refuses to run as root" -n "$(grep -F 'refuses to run as root' "${T_ROOT}/README.md")"
 
 t_summary
