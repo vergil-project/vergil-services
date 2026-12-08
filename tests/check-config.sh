@@ -111,4 +111,21 @@ t_write_config "SERVICES_ADDRESS=not-an-address"
 t_run "source '${T_ROOT}/lib/config.sh'; config_load"
 t_expect_rc 1 "a SERVICES_ADDRESS that is not an IPv4 address is refused"
 
+# The account and team names: config_load's alone (plan task 4).
+rm -f "${HOME}/.config/vergil-services/config.env"
+t_run "source '${T_ROOT}/lib/config.sh'; config_load && echo \"\${FORGE_HUMAN_USER} \${FORGE_ADMIN_USER} \${FORGE_AGENT_USER} \${FORGE_RELEASE_TEAM} \${FORGE_AGENTS_TEAM}\""
+t_expect_out "pmoore forge-admin agent-user release agents" "the account and team names default to the plan's names"
+for key in FORGE_HUMAN_USER FORGE_ADMIN_USER FORGE_AGENT_USER FORGE_RELEASE_TEAM FORGE_AGENTS_TEAM; do
+  t_write_config "${key}=not a name"
+  t_run "source '${T_ROOT}/lib/config.sh'; config_load"
+  t_expect_rc 1 "config_load refuses a ${key} that is not a plain name"
+  t_write_config "${key}=\$(touch /tmp/pwned)"
+  t_run "source '${T_ROOT}/lib/config.sh'; config_load"
+  t_expect_rc 1 "config_load refuses a ${key} that carries a command"
+done
+t_write_config "FORGE_AGENT_USER=agent-reviewer" "FORGE_RELEASE_TEAM=maintainers"
+t_run "source '${T_ROOT}/lib/config.sh'; config_load && echo \"\${FORGE_AGENT_USER} \${FORGE_RELEASE_TEAM}\""
+t_expect_out "agent-reviewer maintainers" "configured account and team names are read"
+rm -f "${HOME}/.config/vergil-services/config.env"
+
 t_summary
