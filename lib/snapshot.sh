@@ -442,7 +442,8 @@ _last_skip() {
 }
 
 snapshot_status() {
-  local name dir verified newest="" newest_verified="" tested="" tested_at="" failed="" failed_at="" now age skip problems=0
+  local name dir verified newest="" newest_verified="" tested="" tested_at="" failed="" failed_at=""
+  local pass_at fail_at pass_epoch="" fail_epoch="" epoch now age skip problems=0
   while IFS= read -r name; do
     [ -n "${name}" ] || continue
     dir="${SERVICES_SNAPSHOT_DIR}/${name}"
@@ -453,9 +454,26 @@ snapshot_status() {
       tested="${name}"
       tested_at="$(_status_get "${dir}" "restore-test passed")"
     fi
-    if [ -z "${failed}" ] && [ -n "$(_status_get "${dir}" "restore-test failed")" ]; then
-      failed="${name}"
-      failed_at="$(_status_get "${dir}" "restore-test failed")"
+    # The newest pass and the newest failure across all snapshots, compared as epochs.
+    pass_at="$(_status_get "${dir}" "restore-test passed")"
+    if [ -n "${pass_at}" ]; then
+      if ! epoch="$(_iso_epoch "${pass_at}")"; then
+        err "cannot read the restore-test passed time ${pass_at} in ${dir}/status"
+        problems=1
+      elif [ -z "${pass_epoch}" ] || [ "${epoch}" -gt "${pass_epoch}" ]; then
+        pass_epoch="${epoch}"
+      fi
+    fi
+    fail_at="$(_status_get "${dir}" "restore-test failed")"
+    if [ -n "${fail_at}" ]; then
+      if ! epoch="$(_iso_epoch "${fail_at}")"; then
+        err "cannot read the restore-test failed time ${fail_at} in ${dir}/status"
+        problems=1
+      elif [ -z "${fail_epoch}" ] || [ "${epoch}" -gt "${fail_epoch}" ]; then
+        fail_epoch="${epoch}"
+        failed="${name}"
+        failed_at="${fail_at}"
+      fi
     fi
   done < <(_snapshots_newest_first)
 
@@ -479,7 +497,10 @@ snapshot_status() {
   else
     echo "  restore test: never passed"
   fi
-  if [ -n "${failed}" ]; then echo "  restore test: last failed ${failed_at} (${failed})"; fi
+  # A failure is the last test only when no pass is recorded at or after it.
+  if [ -n "${failed}" ] && { [ -z "${pass_epoch}" ] || [ "${fail_epoch}" -gt "${pass_epoch}" ]; }; then
+    echo "  restore test: last failed ${failed_at} (${failed})"
+  fi
   skip="$(_last_skip)" || problems=1
   if [ -n "${skip}" ]; then echo "  last skipped run: ${skip}"; fi
   _snapshot_dir_tm_warn || problems=1
