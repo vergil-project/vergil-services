@@ -19,6 +19,7 @@ checks=(
   check-forgejo-stack
   check-guest-paths
   check-hosts
+  check-lima-keys
   check-lock
   check-protect-repo
   check-restore-test
