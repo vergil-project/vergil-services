@@ -102,7 +102,7 @@ chain() { awk -v c="$1" '$0 ~ "^[[:space:]]*chain " c " \\{" {on=1; next} on && 
 rules() { chain "$1" | grep -v '^[[:space:]]*#' | grep -v '^[[:space:]]*$'; }
 EXC='ip daddr @svc_nets ct status dnat ct original ip daddr $SHARED_ADDR ct original proto-dst $FORGE_PORT meta l4proto tcp accept'
 
-t_expect_eq "$(grep -cF 'ct status dnat' "${N}")" "1" "the DNAT exception is written once in the ruleset"
+t_expect_eq "$(grep -F 'ct status dnat' "${N}" | grep -c 'accept')" "1" "the DNAT exception (the one accept on a DNATed connection) is written once in the ruleset"
 t_expect_eq "$(rules forge_dnat | wc -l | tr -d ' ')" "1" "the named fragment forge_dnat holds one rule"
 t_expect_eq "$(rules forge_dnat | sed 's/^[[:space:]]*//')" "${EXC}" "the fragment is the single DNAT exception: conntrack dnat, original destination TCP FORGE_PORT on the shared address"
 t_expect_eq "$(rules forward | grep -c '^[[:space:]]*jump forge_dnat$')" "1" "the forward chain includes the fragment"

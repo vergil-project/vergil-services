@@ -626,6 +626,14 @@ The VM's packet filter is the network boundary: one nftables ruleset, in the tem
 `FORGE_PORT` and Lima's own management path (keyed by its source address), and it forwards nothing from the
 shared interface into a container subnet except a connection DNATed to Forgejo's published port.
 
+The `forward` chain also keeps the stack's internal container network (`forgejo_forge-internal`, Forgejo and
+Postgres only, `10.4.1.0/24`, defined once as `FORGE_INTERNAL_NET`) to itself: a new connection from it to any
+address outside it is dropped, and no IPv6 is forwarded. The `input` chain likewise drops a new connection from
+it to any address of the VM itself, and IPv6 from a bridge; the forge port's DNAT exception does not apply to a
+new connection from it. `nerdctl compose` does not enforce `internal: true`,
+so the ruleset does. A template change reaches the running VM only when it is recreated; see
+[Changing the template or the packet filter](docs/operating.md#changing-the-template-or-the-packet-filter).
+
 ## Growing the data disk
 
 Growing is deliberate and run by hand, with the VM stopped (`bin/services down`):
