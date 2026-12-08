@@ -18,6 +18,7 @@ Vergil's portable services host: a Lima VM, its services (Forgejo first) and the
 - [Accepted constraint: the local socket](#accepted-constraint-the-local-socket)
 - [The active disk](#the-active-disk)
 - [The data disk and Time Machine](#the-data-disk-and-time-machine)
+- [Snapshots, restore and upgrade](#snapshots-restore-and-upgrade)
 - [The VM's sizes](#the-vms-sizes)
 - [The network](#the-network)
 - [Growing the data disk](#growing-the-data-disk)
@@ -27,8 +28,9 @@ Vergil's portable services host: a Lima VM, its services (Forgejo first) and the
 
 ## Status
 
-Early development. The VM, its lifecycle commands, the Forgejo and Postgres stack and the first
-`bootstrap` exist, and the runner with its isolated job runtime; accounts and snapshots come in later tasks of the epic
+Early development. The VM, its lifecycle commands, the Forgejo and Postgres stack, the first
+`bootstrap`, the runner with its isolated job runtime, and snapshots with their verify, retention,
+restore and upgrade exist; accounts come in a later task of the epic
 ([vergil-project/.github#1996](https://github.com/vergil-project/.github/issues/1996)).
 
 ## Overview
@@ -52,6 +54,10 @@ and the managed Python that `vrg-host` installs with `uv`.
 | `bin/services status` | Shows the VM, its address, the data disk (name, size, use, Time Machine exclusion), the lifecycle lock, the forward and, once the stack runs, each container network's subnet and each container's address. It takes no lock and exits 1 when anything is wrong. |
 | `bin/services rebuild` | `down`, recreate the VM from its template with the active disk attached, then `up`. It never changes a disk's contents. |
 | `bin/services exclude-disk [<disk>]` | Excludes the data disk's directory from Time Machine (the active disk when none is named), then checks it. |
+| `bin/services backup [--pre-upgrade]` | A verified snapshot of the stopped data disk, then retention. See [Snapshots, restore and upgrade](#snapshots-restore-and-upgrade). |
+| `bin/services verify <snapshot>` | Recomputes a snapshot's image checksum against its manifest. |
+| `bin/services restore <snapshot> <new disk>` | Writes a verified snapshot into a new data disk, makes it the active disk and recreates the VM with it attached, leaving the VM stopped. It never changes the earlier disk. |
+| `bin/services upgrade` | Backs up, starts whatever `versions.env` pins, and checks the running version and image digests against the pins. |
 
 An unknown command exits 2 with the usage line.
 
@@ -267,6 +273,32 @@ secrets, so two rules protect it:
   `status` reports it. A copy or an imported disk is not excluded until `exclude-disk` is run on it.
 
 No command erases the data disk or runs `limactl disk delete` on it. Erasing it is a deliberate manual step.
+
+## Snapshots, restore and upgrade
+
+A snapshot is a copy of the whole data disk, taken with the stack and the VM stopped, in a directory of
+`SERVICES_SNAPSHOT_DIR` (`~/dev/services-snapshots`, mode `0700`). `backup` hashes the stopped image, copies it
+with a plain `cp` (it stays sparse), confirms the VM stayed stopped, restarts what was running, checks the
+copy's hash against the source's and its size against the bound (1.10 times the source's `du -k` plus
+64 MiB), and discards the snapshot if any check fails. It then runs `verify` and, only when that passes,
+retention: the newest seven verified snapshots, the newest restore-tested one and the snapshot taken before an
+upgrade (until an upgrade succeeds) are kept, and nothing else the marker file does not name is touched.
+
+`restore` imports a verified snapshot with `limactl disk import` into a disk whose name does not exist yet,
+excludes that disk from Time Machine (`tmutil addexclusion`), records it as the active disk and recreates the
+instance with it attached. `upgrade` applies whatever `versions.env` pins after a pre-upgrade backup and
+exits 1, naming both values and the snapshot, when the running Forgejo version or an image digest differs.
+
+Every snapshot holds the instance secrets. Time Machine backs the snapshot directory up and keeps its own
+history, so retention bounds the copies on the Mac only. The Time Machine destination must be encrypted.
+`status` and `backup` read the destination's `LastKnownEncryptionState` from the Time Machine preferences,
+which macOS reports without root, and warn when it is not `Encrypted`. That is the last known state only, so
+the CLI can warn but cannot prove: **the human's attestation at D1 that the destination is encrypted is the
+control.** `status` also warns when the newest verified snapshot is older than two days and when the snapshot
+directory is excluded from Time Machine.
+
+[docs/operating.md](docs/operating.md) covers planned restarts, retention, restore, what a snapshot does not
+carry, `rotate-agent-token` after every restore, erasing and growing the disk, and the patch routine.
 
 ## The VM's sizes
 

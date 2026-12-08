@@ -1,0 +1,166 @@
+# Operating the services host
+
+How the owner runs the services host day to day: restarts, backups and their retention, restore,
+growing the disk, erasure and the patch routine. [README.md](../README.md) describes the commands; this
+page says when to use them. Every `bin/services` command runs on the Mac, by the owner or by the host
+session the owner runs within its limits.
+
+## Table of Contents
+
+- [One Mac](#one-mac)
+- [Planned restarts](#planned-restarts)
+- [Backups](#backups)
+- [Retention](#retention)
+- [Restore](#restore)
+- [What a snapshot does not carry](#what-a-snapshot-does-not-carry)
+- [After a restore or a manual data reset](#after-a-restore-or-a-manual-data-reset)
+- [Erasing the data disk](#erasing-the-data-disk)
+- [Growing the disk](#growing-the-disk)
+- [The patch routine](#the-patch-routine)
+
+## One Mac
+
+The services host runs only on the MacBook Pro in this epic. Moving it between the Macs, with a fence
+against running on two Macs at once and a way back from a failed move, is a follow-on item
+([vergil-project/.github#2060](https://github.com/vergil-project/.github/issues/2060)) that waits for
+HenoclesOne's arrival. No command here moves the data disk to another Mac. The list under
+[What a snapshot does not carry](#what-a-snapshot-does-not-carry) is recorded for that item.
+
+## Planned restarts
+
+macOS installs no updates unattended: security responses stay automatic, and every other update waits for
+the owner. Before any restart, the owner runs:
+
+```sh
+bin/services down
+```
+
+and after logging back in:
+
+```sh
+bin/services up
+```
+
+An unplanned restart (a crash, a power loss) is recovered by the next `bin/services` command: it finds the
+lifecycle lock left by the earlier boot, takes it over, logs that to `backup.log` and names any snapshot
+directory that holds an image but no marker (a backup the restart interrupted, to remove by hand). The
+owner then checks `bin/services status` and, if in doubt, runs the restore test on the newest snapshot.
+Postgres recovers from an unclean stop on its own, but a flush may not reach stable storage on the Mac, so a
+power loss can lose the latest committed transactions. That is the accepted risk of an unplanned restart.
+
+## Backups
+
+`bin/services backup` takes a snapshot of the data disk: it stops the stack cleanly and then the VM, hashes
+the disk's image, copies it with a plain `cp` (the copy stays sparse, so a snapshot occupies about what the
+data uses), checks that the VM stayed stopped throughout, starts what was running again, hashes the copy and
+compares it with the source's hash, and checks the copy's size. It then runs `verify` on the new snapshot
+and, only when that passes, retention. The VM is stopped for about 280 seconds at 256 GiB.
+
+A snapshot that fails any check is deleted by the backup that made it, and the command exits 1: a VM that
+did not stay stopped, a copy whose hash differs, or a copy over the size bound (1.10 times the source's
+`du -k` plus 64 MiB, which a copy that filled out to the full disk size exceeds). A snapshot whose `verify`
+fails is kept, so the owner can look at it, and nothing is pruned.
+
+Each snapshot is a directory of the snapshot directory (`~/dev/services-snapshots/` by default, mode `0700`,
+outside every agent VM mount):
+
+| File | Holds |
+|---|---|
+| `datadisk` | The disk's image. It holds every instance secret. |
+| `manifest.txt` | The disk's name and size, the Forgejo image's tag and digest, the time, `pre-upgrade` when so taken, and the source image's sha256. |
+| `.vrg-services-snapshot` | The marker: only a directory with it is a snapshot, and retention touches nothing else. |
+| `status` | `verified <time>`, `restore-test passed <time>` and `upgrade-succeeded <time>` lines. |
+
+`bin/services verify <snapshot>` recomputes the image's sha256 and compares it with the manifest. `restore`
+and the restore test refuse a snapshot that fails it. `backup.log` in the snapshot directory gets one line
+for every run: the time, the snapshot and the outcome.
+
+`bin/services status` shows the newest verified snapshot and its age, and when a restore test last passed.
+It warns when the newest verified snapshot is older than two days, when the snapshot directory is excluded
+from Time Machine (it must stay included: that is how the snapshots are backed up) and when a Time Machine
+destination's last known encryption state is not `Encrypted`. `backup` prints the last two warnings too.
+
+## Retention
+
+After a new snapshot verifies, `backup` keeps:
+
+- the newest seven verified snapshots;
+- the newest snapshot that passed a restore test;
+- the newest snapshot taken before an upgrade (`backup --pre-upgrade`), until an upgrade has succeeded.
+
+It deletes every other directory of the snapshot directory that carries the marker, and nothing else: a
+directory it did not make is never touched. No command deletes a snapshot in any other situation, so a
+snapshot the owner no longer wants is deleted by hand.
+
+Each snapshot holds the instance secrets, which is why the set is bounded. The bound covers the copies on
+the Mac only. Time Machine backs the snapshot directory up and keeps its own history of it, so a snapshot
+that retention deleted can still sit in Time Machine's history. Two controls cover that:
+
+- The Time Machine destination must be encrypted. The CLI can only warn, from the last known state macOS
+  reports; the owner's attestation at D1 is the control.
+- Rotating the instance secrets is the control for older copies. No command regenerates them (they are made
+  once, on the first `bootstrap`), so a rotation is a deliberate manual step on the data disk with the VM
+  stopped, followed by [rotate-agent-token](#after-a-restore-or-a-manual-data-reset). Read Forgejo's
+  documentation for what each secret protects before changing one.
+
+## Restore
+
+`bin/services restore <snapshot> <new disk name>` writes a verified snapshot into a new disk and never over an
+existing one. With the VM stopped (`bin/services down`) it:
+
+1. verifies the snapshot, and refuses a disk name that already exists;
+2. imports the image with `limactl disk import`;
+3. excludes the new disk's directory from Time Machine (an imported disk is not excluded until it is);
+4. records the new disk as the active disk, and recreates the `services` instance with it attached, leaving
+   the VM stopped.
+
+It prints the new and the earlier disk's names. The earlier disk is neither deleted nor changed. The switch
+needs no edit of `config.env`. Run `bin/services up` next, then `bin/services rotate-agent-token`.
+
+## What a snapshot does not carry
+
+A snapshot is the data disk, and nothing of the Mac. Moving the host, or rebuilding the Mac, needs these as
+well:
+
+- the Mac's `/etc/hosts` line, `127.0.0.1 forge.home.arpa`;
+- `~/.config/vergil-services/config.env`, with its `SERVICES_ADDRESS` and `FORGE_PORT`;
+- `~/.config/vergil-services/active-disk`, which names the live disk;
+- the backup schedule's launchd job;
+- the agent token, `~/.config/vergil/forge/agent-user.token`.
+
+## After a restore or a manual data reset
+
+Run `bin/services rotate-agent-token` after every restore and after every manual data reset. A restored or
+reset forge may not know the agent token the Mac holds, and the Mac's token file is not in a snapshot, so
+`setup-accounts` refuses on a mismatch and names this command. Rotation deletes every `agent-user` token
+first and then mints one.
+
+## Erasing the data disk
+
+Erasing the data disk is a manual step and never a command: the CLI has no reset, erase or disk-delete
+command, and the template never lets Lima format the disk. With the VM stopped, the owner runs Lima's own
+command by hand (see [Starting over](../README.md#starting-over)). It destroys the disk's data and its
+secrets, so take a verified snapshot first, and remember that Time Machine may hold older copies.
+
+## Growing the disk
+
+Growing is deliberate and run by hand, with the VM stopped. See
+[Growing the data disk](../README.md#growing-the-data-disk). Take a snapshot first, and expect it to
+verify at the new size: hashing reads the full logical size, so the VM stays stopped longer as the disk
+grows.
+
+## The patch routine
+
+Watching for new point releases is manual in this epic; the architecture roadmap decides how to automate it
+(spec section 5.7). To apply a patch release of the pinned major version:
+
+1. A pull request bumps `services/forgejo/versions.env` to the latest point release, each image by tag and
+   content digest.
+2. Once it merges, the owner pulls `develop` and runs `bin/services upgrade`.
+
+`upgrade` applies whatever `versions.env` pins, for a patch release and for a major upgrade alike. It takes a
+pre-upgrade backup first and stops if the backup or its verify fails, leaving the VM stopped so nothing
+starts on the new images before a good snapshot exists. It then starts the stack on the pinned images and
+reads the running Forgejo version and each running image's reference, tag and digest. It exits 1, naming both
+values and the snapshot it took, if either differs from the pins. On success it records the upgrade in the
+pre-upgrade snapshot's `status`, which releases that snapshot to retention. It changes no pin itself.

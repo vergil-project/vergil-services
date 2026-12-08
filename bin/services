@@ -10,6 +10,10 @@
 #   status       show the VM, the data disk, the lock and the forward
 #   rebuild      recreate the VM from its template, keeping the data disk
 #   exclude-disk [<disk>]   exclude the data disk from Time Machine
+#   backup [--pre-upgrade]  a verified snapshot of the stopped data disk, then retention
+#   verify <snapshot>       check a snapshot's image against its manifest
+#   restore <snapshot> <new disk>   write a snapshot into a new disk and make it active
+#   upgrade      back up, start whatever versions.env pins, check what runs
 
 if [ "${BASH_VERSINFO[0]:-0}" -lt 5 ]; then
   echo "services: Bash 5 or newer is required (this is ${BASH_VERSION:-unknown}); on the Mac use Homebrew's bash" >&2
@@ -31,6 +35,10 @@ source "${SERVICES_ROOT}/lib/vm.sh"
 source "${SERVICES_ROOT}/lib/forgejo.sh"
 # shellcheck source=../lib/runner.sh
 source "${SERVICES_ROOT}/lib/runner.sh"
+# shellcheck source=../lib/snapshot.sh
+source "${SERVICES_ROOT}/lib/snapshot.sh"
+# shellcheck source=../lib/upgrade.sh
+source "${SERVICES_ROOT}/lib/upgrade.sh"
 
 # Every command that starts, stops or changes the VM, the data disk or the forge's
 # accounts, rights and tokens takes the one host-wide lock, here and nowhere else. A
@@ -50,7 +58,7 @@ is_locked_command() {
 }
 
 usage() {
-  echo "usage: bin/services <bootstrap|up|down|status|rebuild|exclude-disk [<disk>]>" >&2
+  echo "usage: bin/services <bootstrap|up|down|status|rebuild|exclude-disk [<disk>]|backup [--pre-upgrade]|verify <snapshot>|restore <snapshot> <new disk>|upgrade>" >&2
 }
 
 main() {
