@@ -76,14 +76,24 @@ _forward_listeners() {
   '
 }
 
-# _ha_pid: the PID in the services instance's ha.pid, Lima's host agent for the VM.
+# _ha_pid: the PID of the services VM's Lima host agent, read from `limactl list --json`
+# (the instance's hostAgentPID). The reads in lib/ and bin/ are against Lima 2.3.1's keys:
+# tests/check-lima-keys.sh holds that list and fails on a read of any other top-level key.
+# Prints the PID and returns 0 only when the key is a positive integer naming a live
+# process. Otherwise prints nothing on stdout, names the problem on stderr and returns 1.
 _ha_pid() {
-  local out dir rc=0
+  local out pid rc=0
   out="$(limactl list --json)" || { err "limactl list failed"; return 1; }
-  dir="$(printf '%s\n' "${out}" | json_select "${SERVICES_VM}" instanceDir)" || rc=$?
-  [ "${rc}" -eq 0 ] && [ -n "${dir}" ] || { err "cannot find the ${SERVICES_VM} instance's directory"; return 1; }
-  [ -r "${dir}/ha.pid" ] || { err "${dir}/ha.pid does not exist; the ${SERVICES_VM} VM's host agent is not running"; return 1; }
-  tr -d '[:space:]' <"${dir}/ha.pid"
+  pid="$(printf '%s\n' "${out}" | json_select "${SERVICES_VM}" hostAgentPID)" || rc=$?
+  case "${rc}" in
+    0) ;;
+    3) err "limactl lists no ${SERVICES_VM} instance; the ${SERVICES_VM} VM does not exist"; return 1 ;;
+    *) err "cannot read the ${SERVICES_VM} instance's record from limactl list --json"; return 1 ;;
+  esac
+  [ -n "${pid}" ] || { err "limactl reports no hostAgentPID for the ${SERVICES_VM} instance"; return 1; }
+  [[ "${pid}" =~ ^[1-9][0-9]*$ ]] || { err "limactl reports hostAgentPID '${pid}' for the ${SERVICES_VM} instance, not a positive integer"; return 1; }
+  kill -0 "${pid}" 2>/dev/null || { err "hostAgentPID ${pid} of the ${SERVICES_VM} instance is not a live process; the ${SERVICES_VM} VM's host agent is not running"; return 1; }
+  printf '%s\n' "${pid}"
 }
 
 # forward_check: exit 1, naming the process it found, unless exactly one process listens

@@ -49,8 +49,7 @@ case "${1:-}" in
     else
       rules="$(yq -o=json -I=0 '.portForwards' "${file}")"
     fi
-    printf '{"name":"%s","status":"Stopped","instanceDir":"%s/.lima/%s","config":{"additionalDisks":[{"name":"%s"}],"portForwards":%s}}\n' \
-      "${name}" "${HOME}" "${name}" "${disk}" "${rules}" >>"${recs}"
+    t_instance_record "${name}" Stopped "${disk}" "${rules}" >>"${recs}"
     ;;
   start | stop)
     grep -q "\"name\":\"${last}\"" "${recs}" 2>/dev/null || { echo "limactl stub: no instance ${last}" >&2; exit 1; }
@@ -212,7 +211,7 @@ t_expect_rc 2 "restore-test takes at most one snapshot"
 # ===== a throwaway name in use is refused, and nothing is reused or deleted =====
 fresh
 mksnap "${SNAP}" "verified 2026-01-01T00:00:00Z"
-printf '{"name":"vrg-restore-test-old","status":"Stopped","instanceDir":"%s/.lima/old","config":{"additionalDisks":[],"portForwards":[]}}\n' "${HOME}" >>"${RECS}"
+t_instance_record vrg-restore-test-old Stopped "" "[]" >>"${RECS}"
 rt "${SNAP}"
 t_expect_rc 1 "restore-test exits 1 when a throwaway VM name is in use"
 t_expect_out "vrg-restore-test-old" "...and names it"

@@ -74,8 +74,7 @@ fresh() {
   rm -f "${ACTIVE}"
   t_run "${T_LIBS}; active_disk_set services-data"
   t_instances services "$1" services-data
-  echo 5555 >"${HOME}/.lima/services/ha.pid"
-  printf 'p5555\ncjlimactl\n' >"${T_STATE}/lsof.out"
+  printf "p${T_HA_PID}\ncjlimactl\n" >"${T_STATE}/lsof.out"
   mkdir -p "${T_VM}/etc/vergil-services/forgejo"
   : >"${T_VM}/etc/vergil-services/forgejo/compose.yaml"
   mkdir -p "${T_VM}/srv/services/forgejo/secrets"
