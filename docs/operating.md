@@ -51,6 +51,13 @@ owner then checks `bin/services status` and, if in doubt, runs the restore test 
 Postgres recovers from an unclean stop on its own, but a flush may not reach stable storage on the Mac, so a
 power loss can lose the latest committed transactions. That is the accepted risk of an unplanned restart.
 
+The services VM's address on `user-v2` is held by `~/.lima/_networks/user-v2/leases.json`, which the
+`user-v2` daemon saves when it stops cleanly, and by `up`, which exits 1 when the VM's address is not
+`SERVICES_ADDRESS`. After an unclean stop of the daemon (a crash, a forced kill, or a reboot without
+stopping it) the address is not guaranteed. If `up` then exits 1 on the address, start the services VM
+before any agent VM (the first VM to start with no saved lease gets `.1`), and see
+[The network](../README.md#the-network) in the README.
+
 ## Backups
 
 `bin/services backup` takes a snapshot of the data disk: it stops the stack cleanly and then the VM, hashes
