@@ -285,4 +285,24 @@ t_expect_rc 2 "rotate-agent-token takes no arguments"
 t_run "${LIBS}; cmd_revoke_agent_token extra"
 t_expect_rc 2 "revoke-agent-token takes no arguments"
 
+# --- the dispatcher path: a forced API failure after the session opens still deletes the
+# throwaway, and the command exits 1. bin/services runs the command, then releases the lock,
+# and the release removes the EXIT trap, so the deletion has to happen in main itself. Each
+# case runs main as bin/services does, on a fresh forge, with the forced failure in fail.
+dispatch() { t_run "${T_LIBS}; source '${T_ROOT}/bin/services'; source '${T_ROOT}/tests/lib/forge-fake.sh'; main $1"; }
+dispatch_case() { # <command> <forced failure line>
+  forge_fake_reset
+  printf '%s\n' "$2" >"${S}/fail"
+  dispatch "$1"
+  rm -f "${S}/fail"
+  t_expect_log "admin user create --username vrg-setup-" "$1: the throwaway is created before the failure"
+  t_expect_rc 1 "$1: a forced API failure after the session opens exits 1 through the dispatcher"
+  t_expect_eq "$(forge_fake_throwaways)" "0" "$1: no throwaway administrator remains in the forge after the failure"
+  t_expect_log "admin user delete --username vrg-setup-" "$1: the throwaway is deleted by forgejo admin user delete through the dispatcher"
+}
+dispatch_case "setup-accounts" "PUT /teams/"
+dispatch_case "protect-repo playground --require-check spike" "POST /repos/home/playground/branch_protections"
+dispatch_case "rotate-agent-token" "GET /users/agent-user/tokens"
+dispatch_case "revoke-agent-token" "GET /users/agent-user/tokens"
+
 t_summary

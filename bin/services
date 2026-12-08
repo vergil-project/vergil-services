@@ -213,6 +213,10 @@ main() {
     lifecycle_lock "${command}" || return 1
   fi
   "${fn}" "$@"; rc=$?
+  # The throwaway administrator is deleted here, on every path out of the command, before the
+  # lock's release removes the EXIT trap that would otherwise delete it. A no-op with no session
+  # open. A failed deletion makes the command exit 1; forge_api_end names the account.
+  forge_api_end || rc=1
   lifecycle_unlock
   return "${rc}"
 }
