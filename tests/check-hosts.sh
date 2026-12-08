@@ -73,6 +73,38 @@ t_expect_rc 1 "forward_check exits 1 when there are two listeners"
 t_run "${LIBS}; forward_check"
 t_expect_rc 1 "forward_check exits 1 when there is no listener"
 
+# --- _ha_pid: the host agent's PID from hostAgentPID; loud failures otherwise ---
+printf 'p%s\ncjlimactl\n' "${T_HA_PID}" >"${T_STATE}/lsof.out"
+t_instances services Running services-data
+t_run "${LIBS}; _ha_pid"
+t_expect_rc 0 "_ha_pid succeeds with a live hostAgentPID"
+t_expect_eq "${T_OUT}" "${T_HA_PID}" "_ha_pid prints the hostAgentPID"
+sleep 0 &
+DEAD_PID=$!
+wait "${DEAD_PID}"
+cases=(
+  "hostAgentPID missing|printf '{\"name\":\"services\",\"status\":\"Running\",\"dir\":\"%s/.lima/services\",\"config\":{\"additionalDisks\":[]}}\\n' \"\${HOME}\" >\"\${T_STATE}/instances.json\"|reports no hostAgentPID"
+  "hostAgentPID zero|t_instance_record services Running services-data '' 0 >\"\${T_STATE}/instances.json\"|not a positive integer"
+  "hostAgentPID not an integer|t_instance_record services Running services-data '' '\"abc\"' >\"\${T_STATE}/instances.json\"|not a positive integer"
+  "hostAgentPID a fraction|t_instance_record services Running services-data '' 1.5 >\"\${T_STATE}/instances.json\"|not a positive integer"
+  "hostAgentPID of a dead process|t_instance_record services Running services-data '' ${DEAD_PID} >\"\${T_STATE}/instances.json\"|not a live process"
+  "no such instance|t_instance_record other Running '' >\"\${T_STATE}/instances.json\"|lists no services instance"
+  "the old instanceDir shape only|printf '{\"name\":\"services\",\"status\":\"Running\",\"instanceDir\":\"%s/.lima/services\",\"config\":{\"additionalDisks\":[]}}\\n' \"\${HOME}\" >\"\${T_STATE}/instances.json\"; printf '%s\\n' \"\${T_HA_PID}\" >\"\${HOME}/.lima/services/ha.pid\" # lima-keys: old-shape fixture|reports no hostAgentPID"
+)
+for entry in "${cases[@]}"; do
+  IFS='|' read -r label setup want <<<"${entry}"
+  eval "${setup}"
+  t_run "${LIBS}; _ha_pid 2>/dev/null"
+  t_expect_rc 1 "_ha_pid exits 1 when ${label}"
+  t_expect_eq "${T_OUT}" "" "_ha_pid prints nothing on stdout when ${label}"
+  t_run "${LIBS}; _ha_pid"
+  t_expect_out "${want}" "_ha_pid names the problem when ${label}"
+  t_run "${LIBS}; forward_check"
+  t_expect_rc 1 "forward_check exits 1 when ${label}"
+done
+t_instances services Running services-data
+printf 'p%s\ncjlimactl\n' "${T_HA_PID}" >"${T_STATE}/lsof.out"
+
 # --- up (Review focus 1, 6 and 19) ---
 reset_up() {
   : >"${T_LOG}"
