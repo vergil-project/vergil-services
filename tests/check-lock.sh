@@ -3,9 +3,12 @@
 set -uo pipefail
 # shellcheck source=/dev/null
 source "$(dirname "$0")/lib/macos-stubs.sh"
+# shellcheck source=/dev/null
+source "$(dirname "$0")/lib/forge-fake.sh"
 
 t_init
 t_setup_services
+forge_fake_install
 
 SVC="${T_ROOT}/bin/services"
 LOCKDIR="${HOME}/.config/vergil-services/lifecycle.lock"
@@ -48,6 +51,22 @@ t_expect_no_log "limactl" "a refused command touches no VM"
 t_run "'${SVC}' status"
 t_expect_rc 0 "status takes no lock and runs while the lock is held"
 t_expect_out "lifecycle lock" "status shows the lock's holder"
+t_expect_no_out "expir" "status prints no agent-token expiry warning"
+rm -rf "${LOCKDIR}"
+
+# --- the forge's commands take the same lock and make no forge call while it is held ---
+healthy
+make_lock "${LIVE_PID}" "${T_BOOT_SEC}" backup
+for cmd in "setup-accounts" "protect-repo playground --require-check spike" "rotate-agent-token" "revoke-agent-token"; do
+  : >"${T_LOG}"
+  t_run "'${SVC}' ${cmd}"
+  t_expect_rc 1 "${cmd%% *} exits 1 while another command holds the lock"
+  t_expect_out "backup" "${cmd%% *} names the holder's command"
+  t_expect_out "${LIVE_PID}" "${cmd%% *} names the holder's PID"
+  t_expect_no_log "limactl" "${cmd%% *} touches no VM"
+  t_expect_no_log "curl " "${cmd%% *} makes no forge API call"
+  t_expect_no_log "forgejo " "${cmd%% *} runs no forgejo command"
+done
 rm -rf "${LOCKDIR}"
 
 # --- released on every exit path ---

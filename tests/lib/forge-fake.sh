@@ -6,12 +6,17 @@
 # the config on stdin, and answers from the state directory $T_STATE/forge. The fake
 # forgejo_exec, which the checks source after bin/services so it overrides the real one,
 # answers the `forgejo admin user ...` calls the same way. Each call is logged to $T_LOG with
-# its method, path, the user the token resolves to, the header NAMES and the body: never a
-# token, never an Authorization value, never a generated password (the fake prints a
-# password on `create --random-password`, and that output is for the caller only).
+# its method, path, the user it acts as, auth=token|basic, sudo=<name>, the header NAMES and
+# the body: never a token, never an Authorization value, never a password. The fake prints a
+# password on `create --random-password`, and that output is for the caller only; the fake
+# keeps only its SHA-256, so a basic-auth call is checked against it and no file holds it.
+# A basic-auth call (`user = "<name>:<password>"` in the config) is accepted only for a site
+# administrator whose password hashes to the stored value. A token with `Sudo:` is refused,
+# as the record shows (401). Any password that reaches a curl argument, the curl environment
+# or a forgejo argument is logged as LEAK and refused.
 #
 # State, under $T_STATE/forge:
-#   users/<name>          the account; "admin=0" or "admin=1"
+#   users/<name>          the account; "admin=0" or "admin=1", and "pwsha=<SHA-256>" when generated
 #   tokens/<token>        "<user>|<token name>|<id>", one per token
 #   orgs/<name>           the organization; "visibility=<v>"
 #   teams/<org>__<name>   the team's id
@@ -24,6 +29,7 @@
 #   tamper                a sed expression applied to every protection GET (a read-back that differs)
 #   fail-delete           every `admin user delete` fails
 #   repo-allowed          POST /user/repos answers 201 whatever the limit (the limit is not working)
+#   delete-401            every DELETE of a token answers 401 (the forge refuses the delete)
 
 # forge_fake_install: write the curl stub, and the directories the fake keeps.
 forge_fake_install() {
@@ -32,6 +38,8 @@ forge_fake_install() {
 S="${T_STATE}/forge"
 [ "${1:-}" = "-sS" ] && [ "${2:-}" = "-K" ] && [ "${3:-}" = "-" ] \
   || { echo "curl stub: the CLI must call curl -sS -K -; got: $*" >&2; exit 64; }
+case "$*" in *PW-*) echo "LEAK curl argv" >>"${T_LOG}"; echo "curl stub: a password is in argv" >&2; exit 64 ;; esac
+if env | grep -q 'PW-'; then echo "LEAK curl env" >>"${T_LOG}"; echo "curl stub: a password is in the environment" >&2; exit 64; fi
 shift 3
 body=""
 while [ "$#" -gt 0 ]; do
@@ -44,7 +52,7 @@ while [ "$#" -gt 0 ]; do
     *) echo "curl stub: unexpected argument $1" >&2; exit 64 ;;
   esac
 done
-method="" url="" token="" headers=""
+method="" url="" token="" headers="" basic="" sudo=""
 unq() { local v="$1"; v="${v//\\\"/\"}"; v="${v//\\\\/\\}"; printf '%s' "${v}"; }
 while IFS= read -r line; do
   key="${line%%=*}"; key="${key% }"
@@ -55,20 +63,32 @@ while IFS= read -r line; do
     header)
       h="$(unq "${val}")"
       headers="${headers} ${h%%:*}"
-      case "${h}" in "Authorization: token "*) token="${h#Authorization: token }" ;; esac
+      case "${h}" in
+        "Authorization: token "*) token="${h#Authorization: token }" ;;
+        "Sudo: "*) sudo="${h#Sudo: }" ;;
+      esac
       ;;
+    user) basic="$(unq "${val}")" ;;
     max-time) ;;
     *) echo "curl stub: unexpected config key ${key}" >&2; exit 64 ;;
   esac
 done
 path="${url#*/api/v1}"
-user=""
-if [ -n "${token}" ] && [ -e "${S}/tokens/${token}" ]; then
+user="" mode=token
+if [ -n "${basic}" ]; then
+  mode=basic
+  bname="${basic%%:*}"; bpw="${basic#*:}"
+  if [ -e "${S}/users/${bname}" ] && [ "$(sed -n 's/^admin=//p' "${S}/users/${bname}")" = 1 ] \
+    && [ "$(printf '%s' "${bpw}" | shasum -a 256 | cut -c1-64)" = "$(sed -n 's/^pwsha=//p' "${S}/users/${bname}")" ]; then
+    user="${bname}"
+  fi
+elif [ -n "${token}" ] && [ -e "${S}/tokens/${token}" ]; then
   user="$(cut -d'|' -f1 "${S}/tokens/${token}")"
 fi
-echo "curl ${method} ${path} as=${user:-none} headers=${headers# } body=${body}" >>"${T_LOG}"
+echo "curl ${method} ${path} as=${user:-none} auth=${mode} sudo=${sudo:-none} headers=${headers# } body=${body}" >>"${T_LOG}"
 respond() { printf '%s\n%s' "$1" "$2"; exit 0; }
 [ -n "${user}" ] || respond '{"message":"invalid token"}' 401
+[ "${mode}" = token ] && [ -n "${sudo}" ] && respond '{"message":"auth method not allowed"}' 401
 if [ -e "${S}/fail" ]; then
   while IFS= read -r f; do
     [[ "${method} ${path}" == "${f}"* ]] && respond '{"message":"forced failure"}' 500
@@ -123,6 +143,19 @@ case "${method} ${path}" in
     o="${path#/orgs/}"
     if [ -e "${S}/orgs/${o}" ]; then respond "{\"username\":\"${o}\",$(cat "${S}/orgs/${o}" | sed 's/visibility=\(.*\)/"visibility":"\1"/')}" 200; fi
     respond '{"message":"org does not exist"}' 404
+    ;;
+  "DELETE /users/"*"/tokens/"*)
+    rest="${path#/users/}"; n="${rest%%/tokens/*}"; id="${rest##*/tokens/}"
+    [ -e "${S}/delete-401" ] && respond '{"message":"auth method not allowed"}' 401
+    [ "${mode}" = basic ] && [ "${sudo}" = "${n}" ] || respond '{"message":"auth method not allowed"}' 401
+    for f in "${S}"/tokens/*; do
+      [ -e "${f}" ] || continue
+      if [ "$(cut -d'|' -f1 "${f}")" = "${n}" ] && [ "$(cut -d'|' -f3 "${f}")" = "${id}" ]; then
+        rm -f "${f}"
+        respond "" 204
+      fi
+    done
+    respond '{"message":"token does not exist"}' 404
     ;;
   "PUT /teams/"*"/members/"*)
     rest="${path#/teams/}"; id="${rest%%/*}"; u="${rest##*/}"
@@ -230,6 +263,15 @@ forge_fake_throwaways() {
   echo "${n}"
 }
 
+# forge_fake_tokens <user>: the number of tokens the fake forge holds for that user.
+forge_fake_tokens() {
+  local f n=0
+  for f in "${T_STATE}/forge/tokens"/*; do
+    [ -e "${f}" ] && [ "$(cut -d'|' -f1 "${f}")" = "$1" ] && n=$((n + 1))
+  done
+  echo "${n}"
+}
+
 # forge_fake_reset: an empty forge, a clean log, and no token file from an earlier run.
 forge_fake_reset() {
   rm -rf "${T_STATE}/forge" "${HOME}/.config/vergil/forge"
@@ -239,7 +281,8 @@ forge_fake_reset() {
 
 # forgejo_exec: the fake of `forgejo <args>` in the Forgejo container.
 forgejo_exec() {
-  local S="${T_STATE}/forge" name="" user="" tname="" tok id n=0 f arg prev="" admin=0
+  local S="${T_STATE}/forge" name="" user="" tname="" tok id n=0 f arg prev="" admin=0 pw
+  case "$*" in *PW-*) echo "LEAK forgejo argv" >>"${T_LOG}"; echo "fake: a password is in argv" >&2; return 64 ;; esac
   echo "forgejo $*" >>"${T_LOG}"
   case " $* " in *" --admin "*) admin=1 ;; esac
   case "$1 $2 $3" in
@@ -251,9 +294,13 @@ forgejo_exec() {
       [ -n "${name}" ] || { echo "fake: create without --username" >&2; return 64; }
       if [ -e "${S}/users/${name}" ]; then echo "user already exists" >&2; return 1; fi
       mkdir -p "${S}/users"
-      echo "admin=${admin}" >"${S}/users/${name}"
       case " $* " in
-        *" --random-password "*) echo "generated random password is 'PW-${name}-${RANDOM}${RANDOM}'" ;;
+        *" --random-password "*)
+          pw="PW-${name}-${RANDOM}${RANDOM}"
+          printf 'admin=%s\npwsha=%s\n' "${admin}" "$(printf '%s' "${pw}" | shasum -a 256 | cut -c1-64)" >"${S}/users/${name}"
+          echo "generated random password is '${pw}'"
+          ;;
+        *) echo "admin=${admin}" >"${S}/users/${name}" ;;
       esac
       ;;
     "admin user generate-access-token")
