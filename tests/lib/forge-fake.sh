@@ -20,6 +20,8 @@
 #   tokens/<token>        "<user>|<token name>|<id>", one per token
 #   orgs/<name>           the organization; "visibility=<v>"
 #   teams/<org>__<name>   the team's id
+#   teams-body/<id>       the team object the forge holds: permission, includes_all_repositories,
+#                         can_create_org_repo and units_map (what GET /teams/<id> answers)
 #   members/<id>          one member per line
 #   limits/<user>         max_repo_creation, once PATCH has set it
 #   bp/<repo>/<branch>    a stored branch protection body; tp/<repo>/<id>, a tag protection
@@ -27,6 +29,7 @@
 # Knobs, files a check creates to force a case:
 #   fail                  lines "METHOD /path-prefix"; a matching call answers 500
 #   tamper                a sed expression applied to every protection GET (a read-back that differs)
+#   team-tamper           a sed expression applied to every GET /teams/<id> reply (a read-back that differs)
 #   fail-delete           every `admin user delete` fails
 #   repo-allowed          POST /user/repos answers 201 whatever the limit (the limit is not working)
 #   delete-401            every DELETE of a token answers 401 (the forge refuses the delete)
@@ -137,12 +140,36 @@ case "${method} ${path}" in
     respond "[${list}]" 200
     ;;
   "POST /orgs/"*"/teams")
+    # Forgejo 17.0.2 needs the team's units: without a non-empty units_map it answers 500. With
+    # units_map, it sets the team's permission to the lowest mode that is not none, and ignores
+    # the permission sent.
     o="${path#/orgs/}"; o="${o%/teams}"
     name="$(jstr name)"
+    units="$(printf '%s' "${body}" | sed -n 's/.*"units_map":\({[^}]*}\).*/\1/p')"
+    if [ -z "${units}" ] || [ "${units}" = "{}" ]; then
+      respond '{"message":"getTeamUnits: units permission should not be empty"}' 500
+    fi
     if [ -e "${S}/teams/${o}__${name}" ]; then respond '{"message":"exists"}' 422; fi
-    mkdir -p "${S}/teams"
+    can="$(printf '%s' "${body}" | sed -n 's/.*"can_create_org_repo":\([a-z]*\).*/\1/p')"
+    perm=""; rank=9
+    for m in $(printf '%s' "${units}" | grep -o ':"[a-z]*"' | tr -d ':"'); do
+      case "${m}" in read) r=1 ;; write) r=2 ;; admin) r=3 ;; *) continue ;; esac
+      if [ "${r}" -lt "${rank}" ]; then rank="${r}"; perm="${m}"; fi
+    done
+    mkdir -p "${S}/teams" "${S}/teams-body"
     id="$(next_id)"; echo "${id}" >"${S}/teams/${o}__${name}"
-    respond "{\"id\":${id},\"name\":\"${name}\"}" 201
+    printf '{"id":%s,"name":"%s","permission":"%s","includes_all_repositories":true,"can_create_org_repo":%s,"units_map":%s}' \
+      "${id}" "${name}" "${perm:-none}" "${can:-false}" "${units}" >"${S}/teams-body/${id}"
+    respond "$(cat "${S}/teams-body/${id}")" 201
+    ;;
+  "GET /teams/"*)
+    id="${path#/teams/}"
+    if [ -e "${S}/teams-body/${id}" ]; then
+      out="$(cat "${S}/teams-body/${id}")"
+      [ -e "${S}/team-tamper" ] && out="$(printf '%s' "${out}" | sed -e "$(cat "${S}/team-tamper")")"
+      respond "${out}" 200
+    fi
+    respond '{"message":"team does not exist"}' 404
     ;;
   "GET /orgs/"*)
     o="${path#/orgs/}"
@@ -263,6 +290,19 @@ EOF
 forge_fake_admin() {
   mkdir -p "${T_STATE}/forge/users"
   echo "admin=1" >"${T_STATE}/forge/users/$1"
+}
+
+# forge_fake_team <org> <name> <units_map JSON> <can_create_org_repo true|false>: a team the forge
+# already holds, as an earlier run left it: its id, and the stored object that GET /teams/<id>
+# answers. Its permission is write, as Forgejo derives it from units_map when every unit is write.
+forge_fake_team() {
+  local org="$1" name="$2" units="$3" can="$4" id
+  mkdir -p "${T_STATE}/forge/teams" "${T_STATE}/forge/teams-body"
+  id="$(cat "${T_STATE}/forge/counter" 2>/dev/null || echo 0)"; id=$((id + 1))
+  echo "${id}" >"${T_STATE}/forge/counter"
+  echo "${id}" >"${T_STATE}/forge/teams/${org}__${name}"
+  printf '{"id":%s,"name":"%s","permission":"write","includes_all_repositories":true,"can_create_org_repo":%s,"units_map":%s}' \
+    "${id}" "${name}" "${can}" "${units}" >"${T_STATE}/forge/teams-body/${id}"
 }
 
 # forge_fake_create_output <name> <password> <mode>: the output of `admin user create

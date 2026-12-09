@@ -66,12 +66,20 @@ t_expect_test "no throwaway password reaches the output, the log or any file" -z
 t_expect_log "curl POST /admin/users/pmoore/orgs as=vrg-setup-" "the organization is created through the throwaway administrator"
 t_expect_log '{"username":"home","visibility":"private"}' "the organization is created private"
 t_expect_eq "$(count 'curl POST /orgs/home/teams ')" "2" "exactly two teams are created"
-t_expect_log '"permission":"write","includes_all_repositories":true' "the teams have write on every repository"
-t_expect_log '"can_create_org_repo":false' "the agents team cannot create repositories"
+t_expect_log 'body={"name":"release","permission":"write","includes_all_repositories":true,"can_create_org_repo":false,"units_map":{"repo.code":"write","repo.pulls":"write","repo.releases":"write"}}' "the release team is created with write on code, pulls and releases, and no repository creation"
+t_expect_log 'body={"name":"agents","permission":"write","includes_all_repositories":true,"can_create_org_repo":false,"units_map":{"repo.code":"write","repo.issues":"write","repo.pulls":"write"}}' "the agents team is created with write on code, issues and pulls, and no repository creation"
 release_id="$(cat "${S}/teams/home__release" 2>/dev/null || true)"
 agents_id="$(cat "${S}/teams/home__agents" 2>/dev/null || true)"
 t_expect_test "the release team exists" -n "${release_id}"
 t_expect_test "the agents team exists" -n "${agents_id}"
+t_expect_holds "the first run says the release team was created" "created the team release" "${T_OUT}"
+t_expect_holds "the first run says the agents team was created" "created the team agents" "${T_OUT}"
+release_post="$(grep -n 'body={"name":"release"' "${T_LOG}" | head -n1 | cut -d: -f1)"
+agents_post="$(grep -n 'body={"name":"agents"' "${T_LOG}" | head -n1 | cut -d: -f1)"
+release_get="$(grep -n "curl GET /teams/${release_id} " "${T_LOG}" | head -n1 | cut -d: -f1)"
+agents_get="$(grep -n "curl GET /teams/${agents_id} " "${T_LOG}" | head -n1 | cut -d: -f1)"
+t_expect_test "the release team is read back after its create" "${release_get:-0}" -gt "${release_post:-x}"
+t_expect_test "the agents team is read back after its create" "${agents_get:-0}" -gt "${agents_post:-x}"
 t_expect_eq "$(cat "${S}/members/${release_id}" 2>/dev/null)" "pmoore" "the release team's only member is the human account"
 t_expect_eq "$(cat "${S}/members/${agents_id}" 2>/dev/null)" "agent-user" "the agents team's only member is the agent account"
 t_expect_eq "$(grep -c 'PUT /teams/' "${T_LOG}" || true)" "2" "two team memberships are set"
@@ -123,6 +131,10 @@ t_expect_rc 0 "a second run succeeds"
 t_expect_eq "$(count '^forgejo admin user create --username')" "1" "the second run creates only its throwaway administrator"
 t_expect_eq "$(count 'POST /admin/users/pmoore/orgs')" "0" "the second run does not create the organization again"
 t_expect_eq "$(count 'POST /orgs/home/teams')" "0" "the second run creates no team"
+t_expect_holds "the second run says the release team exists" "the team release exists" "${T_OUT}"
+t_expect_holds "the second run says the agents team exists" "the team agents exists" "${T_OUT}"
+t_expect_eq "$(count "curl GET /teams/${release_id} ")" "1" "the second run reads the release team back"
+t_expect_eq "$(count "curl GET /teams/${agents_id} ")" "1" "the second run reads the agents team back"
 t_expect_eq "$(count 'generate-access-token -u agent-user')" "0" "the second run mints no agent token"
 t_expect_eq "$(shasum -a 256 "${TOKFILE}")" "${before}" "the second run leaves the token file unchanged"
 t_expect_test "the second run prints no password" -z "$(grep 'PW-' <<<"${T_OUT}" || true)"
@@ -200,6 +212,81 @@ setup "cmd_setup_accounts"
 t_expect_rc 0 "a rerun removes the deferred leftover once forge-admin exists"
 t_expect_test "the rerun deletes the leftover" ! -e "${S}/users/vrg-setup-deferred-1"
 t_expect_eq "$(forge_fake_throwaways)" "0" "no vrg-setup-* account remains after the rerun"
+
+# --- the team units and the read-back. Each create is read back and compared; a team that differs
+# is an error naming the team and the field. An existing team is checked, never recreated. ---
+RELEASE_UNITS='{"repo.code":"write","repo.pulls":"write","repo.releases":"write"}'
+AGENTS_UNITS='{"repo.code":"write","repo.issues":"write","repo.pulls":"write"}'
+# live_forge: the live forge's state after the accounts and the organization: forge-admin, the
+# human and agent accounts, and the private organization home. No team, and no token file.
+live_forge() {
+  forge_fake_reset
+  rm -rf "${HOME}/.config/vergil/forge"
+  forge_fake_admin forge-admin
+  echo "admin=0" >"${S}/users/pmoore"
+  echo "admin=0" >"${S}/users/agent-user"
+  mkdir -p "${S}/orgs"
+  echo "visibility=private" >"${S}/orgs/home"
+}
+
+# the live forge's rerun: the accounts and the organization exist, so they are skipped; the teams,
+# the token and the checks are made, and no password is printed.
+live_forge
+setup "cmd_setup_accounts"
+t_expect_rc 0 "the live forge's rerun completes"
+t_expect_holds "the rerun finds forge-admin" "the account forge-admin exists" "${T_OUT}"
+t_expect_holds "the rerun finds the human account" "the account pmoore exists" "${T_OUT}"
+t_expect_holds "the rerun finds the agent account" "the account agent-user exists" "${T_OUT}"
+t_expect_holds "the rerun finds the organization" "the organization home exists" "${T_OUT}"
+t_expect_holds "the rerun creates the release team" "created the team release" "${T_OUT}"
+t_expect_holds "the rerun creates the agents team" "created the team agents" "${T_OUT}"
+t_expect_holds "the rerun mints the agent token" "minted the agent token and wrote" "${T_OUT}"
+t_expect_test "the rerun prints no password" -z "$(grep 'PW-' <<<"${T_OUT}" || true)"
+t_expect_eq "$(count 'POST /orgs/home/teams')" "2" "the rerun creates exactly the two teams"
+t_expect_eq "$(count 'POST /admin/users/pmoore/orgs')" "0" "the rerun does not create the organization again"
+t_expect_test "the rerun writes the token file" -f "${TOKFILE}"
+
+# an existing release team with other units is an error, and it is not recreated
+live_forge
+forge_fake_team home release '{"repo.code":"write"}' false
+setup "cmd_setup_accounts"
+t_expect_rc 1 "an existing release team with other units exits 1"
+t_expect_holds "the mismatch names the release team and the units field" "the team release differs from what setup asks, in: units_map" "${T_OUT}"
+t_expect_eq "$(count 'POST /orgs/home/teams')" "0" "an existing team with other units is not recreated"
+t_expect_eq "$(count 'generate-access-token -u agent-user')" "0" "no agent token is minted after a team differs"
+
+# an existing agents team that may create repositories is an error, naming the field
+live_forge
+forge_fake_team home release "${RELEASE_UNITS}" false
+forge_fake_team home agents "${AGENTS_UNITS}" true
+setup "cmd_setup_accounts"
+t_expect_rc 1 "an existing agents team that may create repositories exits 1"
+t_expect_holds "the mismatch names the agents team and the can_create_org_repo field" "the team agents differs from what setup asks, in: can_create_org_repo" "${T_OUT}"
+t_expect_eq "$(count 'POST /orgs/home/teams')" "0" "the existing teams are not recreated"
+
+# a read-back after a create that differs: the release team is created, then its read-back names it
+forge_fake_reset
+rm -rf "${HOME}/.config/vergil/forge"
+echo 's/"repo.pulls":"write"/"repo.pulls":"read"/' >"${S}/team-tamper"
+setup "cmd_setup_accounts"
+t_expect_rc 1 "a read-back after a create that differs exits 1"
+t_expect_holds "the read-back names the release team and the units field" "the team release differs from what setup asks, in: units_map" "${T_OUT}"
+t_expect_eq "$(count 'POST /orgs/home/teams')" "1" "the release team is created once before its read-back fails"
+t_expect_eq "$(count 'generate-access-token -u agent-user')" "0" "no agent token is minted after a read-back that differs"
+rm -f "${S}/team-tamper"
+
+# a read-back of an existing team whose permission differs is an error, and nothing is recreated
+forge_fake_reset
+rm -rf "${HOME}/.config/vergil/forge"
+setup "cmd_setup_accounts"
+t_expect_rc 0 "a fresh forge is set up before its team read-back is tampered with"
+echo 's/"permission":"write"/"permission":"read"/' >"${S}/team-tamper"
+: >"${T_LOG}"
+setup "cmd_setup_accounts"
+t_expect_rc 1 "a read-back whose permission differs exits 1"
+t_expect_holds "the read-back names the release team and the permission field" "the team release differs from what setup asks, in: permission" "${T_OUT}"
+t_expect_eq "$(count 'POST /orgs/home/teams')" "0" "a permission mismatch on an existing team creates no team"
+rm -f "${S}/team-tamper"
 
 # --- a user list the sweep cannot parse deletes nothing and creates nothing ---
 for mode in bad-header bad-row; do
@@ -447,6 +534,10 @@ dispatch_case() { # <command> <forced failure line>
   t_expect_log "admin user delete --username vrg-setup-" "$1: the throwaway is deleted by forgejo admin user delete through the dispatcher"
 }
 dispatch_case "setup-accounts" "PUT /teams/"
+dispatch_case "setup-accounts" "POST /orgs/home/teams"
+t_expect_out "POST /orgs/home/teams returned HTTP 500" "a failed team create names the call and its status"
+dispatch_case "setup-accounts" "GET /teams/"
+t_expect_out "GET /teams/ returned HTTP 500" "a failed team read-back names the call and its status"
 dispatch_case "protect-repo playground --require-check spike" "POST /repos/home/playground/branch_protections"
 dispatch_case "rotate-agent-token" "GET /users/agent-user/tokens"
 dispatch_case "revoke-agent-token" "GET /users/agent-user/tokens"
