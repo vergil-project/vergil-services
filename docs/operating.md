@@ -59,6 +59,15 @@ stopping it) the address is not guaranteed. If `up` then exits 1 on the address,
 before any agent VM (the first VM to start with no saved lease gets `.1`), and see
 [The network](../README.md#the-network) in the README.
 
+The VM's MAC on `user-v2` is the guest's `eth0` MAC. `limactl list --json`'s `config.networks[].macAddress` is not the guest's MAC under `user-v2`, and the
+template's pin does not apply there, so `bin/services` does not use that value. `bin/services status` prints the guest's `eth0` MAC, read in the VM
+(`guest mac: ...`): it is the MAC that `leases.json` maps to the VM's address.
+
+When the VM runs and its data disk holds the stack, `bin/services status` also prints one state line per service: `service forgejo: running, database
+pass` (the container runs, and the health endpoint's database check passes), `service postgres: running`, `service runner: active
+(forgejo-runner.service)` and `hosts: forge.home.arpa resolves to 127.0.0.1`. A service that is down, or a hosts check that fails, makes `status` exit 1
+and names it on stderr (for example `services: forgejo is not running`); a service that is down gets no `running` line.
+
 ## Backups
 
 `bin/services backup` takes a snapshot of the data disk: it stops the stack cleanly and then the VM, hashes
@@ -304,9 +313,25 @@ cd="$(vm systemctl show containerd.service -p ActiveEnterTimestampMonotonic --va
 if [ "${fw}" -gt 0 ] && [ "${fw}" -lt "${cd}" ]; then ok "the services table was loaded before containerd started"; else bad "load order: firewall ${fw}, containerd ${cd}"; fi
 
 echo "== the other tables survived: CNI's NAT and isolation chains, Lima's LIMADNS"
-rs="$(vm sudo nft list ruleset)"
-for c in CNI-HOSTPORT-DNAT CNI-HOSTPORT-MASQ CNI-FORWARD CNI-ISOLATION-STAGE-1 LIMADNS; do has "chain ${c} present" "chain ${c} " "${rs}"; done
-has "the forge port's DNAT rule is present" "dport ${PORT}.*dnat" "${rs}"
+# nft_table FAMILY TABLE: the table's ruleset on stdout. nft prints iptables-nft's warning on stderr
+# when it lists ip nat or ip filter, the tables iptables-nft manages: exactly those two lines are
+# removed here. Any other stderr line, or a failed listing, is a FAIL (on stderr, not in the output).
+nft_table() {
+  local errf out rc=0 other grc=0
+  errf="$(mktemp)" || { bad "cannot make a temporary file for nft's stderr" >&2; return 1; }
+  out="$(vm sudo nft list table "$1" "$2" 2>"${errf}")" || rc=$?
+  other="$(grep -Fxv -e '# Warning: table ip nat is managed by iptables-nft, do not touch!' -e '# Warning: table ip filter is managed by iptables-nft, do not touch!' "${errf}")" || grc=$?
+  rm -f "${errf}"
+  if [ "${grc}" -gt 1 ]; then bad "cannot read nft's stderr for table $1 $2" >&2; return 1; fi
+  if [ "${rc}" -ne 0 ]; then bad "nft list table $1 $2 failed (exit ${rc}): ${other:-nothing else on stderr}" >&2; return 1; fi
+  if [ -n "${other}" ]; then bad "nft list table $1 $2 printed on stderr: ${other}" >&2; return 1; fi
+  printf '%s\n' "${out}"
+}
+nat="$(nft_table ip nat)"
+filt="$(nft_table ip filter)"
+for c in CNI-HOSTPORT-DNAT CNI-HOSTPORT-MASQ LIMADNS; do has "chain ${c} present" "chain ${c} " "${nat}"; done
+for c in CNI-FORWARD CNI-ISOLATION-STAGE-1; do has "chain ${c} present" "chain ${c} " "${filt}"; done
+has "the forge port's DNAT rule is present" "dport ${PORT}.*dnat" "${nat}"
 
 echo "== the services ruleset, with the internal network's rules"
 fwd="$(vm sudo nft list chain inet services_fw forward)"
@@ -440,6 +465,11 @@ the internet, both from `forge-front`) and four probes of the VM itself (its SSH
 shared address, from `forge-front` and from the default bridge), each of which must time out. The listeners part prints
 `ok: every TCP listener is an expected one`, and otherwise names each unexpected listener's `ss` line: a `FAIL` there is a
 service listening that the VM is not meant to run. No other output is expected.
+
+The tables part lists only the two tables it checks, `ip nat` (CNI's port mapping and Lima's `LIMADNS`) and `ip filter` (CNI's forward
+and isolation chains), not the whole ruleset. No `# Warning:` line is expected in the output: iptables-nft manages those two tables, so `nft`
+prints a warning for each one it lists, and the script removes exactly those two lines. Any other stderr line from `nft` is a `FAIL:` line that
+quotes it, and a listing that fails is a `FAIL:` line too.
 
 Reaching another VM is not tested here: no VM is behind `192.168.104.3` on `user-v2`, since `services` is the only
 VM there. V1 (vergil-project/vergil-services#8) tests that once an agent VM has joined `user-v2`.
