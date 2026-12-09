@@ -89,7 +89,7 @@ fi
 NETS="${T_TMP}/networks-section.md"
 awk '/^### Checking the container networks live$/ { on = 1; next } /^##+ / { on = 0 } on' "${DOC}" >"${NETS}"
 t_expect_grep match "the rootless job runtime runs through limactl shell --workdir /" "${NETS}" \
-  -F 'limactl shell --workdir / "${VM}" -- sudo -u runner env XDG_RUNTIME_DIR=/run/user/2000 podman run --rm docker.io/library/alpine true; echo "job runtime: exit $?"'
+  -F "limactl shell --workdir / \"\${VM}\" -- sudo -u runner env XDG_RUNTIME_DIR=/run/user/2000 podman run --rm docker.io/library/alpine true; echo \"job runtime: exit \$?\""
 t_expect_grep none "no sh block runs sudo -u through the plain vm function" "${ALL}" \
   -E '(^|[;&|] *)vm .*sudo -u'
 # (h) the after-restart check and the live network list both name the five expected networks
