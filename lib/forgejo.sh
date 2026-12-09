@@ -186,8 +186,10 @@ main() {
   db_password="$(openssl rand -hex 24)" || { echo "services: generating the database password failed" >&2; return 1; }
   set -o noclobber
   mkdir -p "${root}/forgejo/data" "${root}/forgejo/conf" "${secrets}" "${root}/postgres"
+  # Written with no trailing newline. Every reader of a secret file strips one trailing
+  # newline if present, so a file written with one (disks bootstrapped before this) still reads.
   for name in secret_key internal_token jwt_secret runner_secret db_password; do
-    printf '%s\n' "${!name}" >"${secrets}/${name}"
+    printf '%s' "${!name}" >"${secrets}/${name}"
   done
   template="$(cat <<'APP_INI_TEMPLATE'
 VM_SCRIPT

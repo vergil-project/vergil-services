@@ -112,8 +112,11 @@ done
 for f in secret_key internal_token jwt_secret runner_secret db_password; do
   t_expect_test "bootstrap creates the secret ${f}" -s "${SECRETS}/${f}"
 done
-t_expect_eq "$(secret runner_secret | tr -d '\n' | wc -c | tr -d ' ')" "40" "the runner secret is 40 hex characters"
-t_expect_eq "$(secret db_password | tr -d '\n' | wc -c | tr -d ' ')" "48" "the database password is 48 hex characters"
+t_expect_eq "$(wc -c <"${SECRETS}/runner_secret" | tr -d ' ')" "40" "the runner secret file is 40 bytes: 40 hex characters, no newline"
+t_expect_eq "$(wc -c <"${SECRETS}/db_password" | tr -d ' ')" "48" "the database password file is 48 bytes: 48 hex characters, no newline"
+for f in secret_key internal_token jwt_secret runner_secret db_password; do
+  t_expect_eq "$(tail -c 1 "${SECRETS}/${f}" | wc -l | tr -d ' ')" "0" "bootstrap writes ${f} with no trailing newline"
+done
 t_expect_log "openssl rand -hex 20" "the runner secret comes from openssl rand -hex 20"
 t_expect_log "openssl rand -hex 24" "the database password comes from openssl rand -hex 24"
 for name in SECRET_KEY INTERNAL_TOKEN JWT_SECRET; do
@@ -128,7 +131,7 @@ for f in secret_key internal_token jwt_secret runner_secret db_password; do
   if [[ "${T_OUT}" == *"${v}"* ]] || grep -qF -- "${v}" "${T_LOG}"; then leak=1; fi
 done
 t_expect_eq "${leak}" "0" "no secret reaches bootstrap's output or any command's arguments"
-t_expect_eq "$(for f in secret_key internal_token jwt_secret runner_secret db_password; do secret "${f}"; done | sort -u | wc -l | tr -d ' ')" "5" "the five secrets are different"
+t_expect_eq "$(for f in secret_key internal_token jwt_secret runner_secret db_password; do secret "${f}"; echo; done | sort -u | wc -l | tr -d ' ')" "5" "the five secrets are different"
 
 # app.ini: the pinned keys, the port, the password from db_password (Review focus 17)
 INI="${ROOT}/forgejo/conf/app.ini"
