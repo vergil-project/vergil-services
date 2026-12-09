@@ -370,7 +370,19 @@ the last administrator, and is deleted once `forge-admin` exists. Then:
 - creates the organization `FORGE_ORG` owned by the human account, private, and refuses an existing one that is
   not private;
 - creates the team `FORGE_RELEASE_TEAM` (member: the human account) and the team `FORGE_AGENTS_TEAM` (member:
-  the agent), each with write on every repository of the organization. The agents team cannot create repositories;
+  the agent), each with write on every repository of the organization. Forgejo 17.0.2 refuses a team that names no
+  units, and it sets a team's permission to the lowest mode of its units, so each team names its units, all at
+  write (the constants `FORGE_RELEASE_UNITS` and `FORGE_AGENTS_UNITS`):
+  - `release` holds code, pulls and releases. It is the team that updates `main` (the `main` rule names it for push
+    and merge), pushes tags and cuts releases, so it needs those three units and no others;
+  - `agents` holds code, issues and pulls. It writes code and workflows, opens and merges its own pull requests into
+    `develop`, creates and comments on issues, and reads commit status through the code unit, so it needs those three
+    units and no others.
+
+  Neither team holds the wiki, projects, packages, actions, external wiki or external issue tracker units. Both
+  teams are created without repository creation (`can_create_org_repo` is false). Each team is read back after its
+  create, and then compared with what setup asks: a difference is an error naming the team and the field, and an
+  existing team is checked, never recreated;
 - sets the agent's own repository limit to 0 and turns off its organization creation. The instance-wide limit is
   not set. Setup sets nothing for the Actions job token, which v17 does not configure;
 - checks the agent's limits with its own token: a repository under its own account must fail with the limit (the
@@ -410,8 +422,8 @@ The required check contexts are the `--require-check` values, exactly, and at le
   clone, push, pull requests, issues, merge, commit status and Actions runs. Whether they are enough for `fj`
   and the agent's work is not yet confirmed.
 - Reach: the agent's reach is set by its team memberships and by having no repositories of its own. The agents
-  team holds write on every repository of the organization, so the token reaches those repositories at write
-  level. v17 cannot narrow a token per organization or per operation. That is an accepted constraint and is not
+  team holds write on the code, issues and pulls units of every repository of the organization, so the token
+  reaches those units at write level and no others. v17 cannot narrow a token per organization or per operation. That is an accepted constraint and is not
   worked around. The record also names a `repositories` field that limits a token to named repositories. The CLI
   mints the token without it, and the record does not test that field.
 - Lifetime: none, since v17 gives no expiry. Nothing in `up` or `status` warns about the token's age.
