@@ -122,6 +122,21 @@ I="${T_TMP}/input.txt"
 chain input | sed 's/^[[:space:]]*//; s/[[:space:]]*#.*$//' | grep -v '^$' >"${I}"
 t_expect_eq "$(grep -c '^ip saddr $FORGE_INTERNAL_NET fib daddr type local ct state new,invalid counter drop$' "${I}")" "1" "input drops a new connection from the internal network to any local address"
 t_expect_eq "$(grep -c 'FORGE_INTERNAL_NET' "${I}")" "1" "input names the internal subnet in that one rule only"
+# Every container bridge range (@svc_nets, the whole nerdctl pool) is held the same way, so a listener
+# added to the VM later is covered by default. The rule sits after the internal network's rule and
+# before the IPv6 drop; the internal rule stays, and so do the shared interface's jump and its order.
+t_expect_eq "$(grep -c '^ip saddr @svc_nets fib daddr type local ct state new,invalid counter drop$' "${I}")" "1" "input drops a new connection from any container bridge range to any local address"
+t_expect_eq "$(grep -c '@svc_nets' "${I}")" "1" "input names the container bridge set in that one rule only"
+input_line() { grep -n -- "$1" "${I}" | head -1 | cut -d: -f1; }
+j="$(input_line 'iifname $SHARED_IF jump shared_in')"
+r1="$(input_line '^ip saddr $FORGE_INTERNAL_NET fib daddr')"
+r2="$(input_line '^ip saddr @svc_nets fib daddr')"
+r3="$(input_line 'meta nfproto ipv6 counter drop')"
+if [ -n "${j}" ] && [ -n "${r1}" ] && [ -n "${r2}" ] && [ -n "${r3}" ] && [ "${j}" -lt "${r1}" ] && [ "${r1}" -lt "${r2}" ] && [ "${r2}" -lt "${r3}" ]; then
+  t_pass "input order: the shared interface's jump, the internal drop, the bridge drop, then the IPv6 drop"
+else
+  t_fail "input order: the shared interface's jump, the internal drop, the bridge drop, then the IPv6 drop" "lines ${j} ${r1} ${r2} ${r3}"
+fi
 t_expect_eq "$(grep -c '^iifname != { $SHARED_IF, "lo" } meta nfproto ipv6 counter drop$' "${I}")" "1" "input drops IPv6 from any bridge, the loopback and the shared interface excepted"
 t_expect_eq "$(grep -c 'accept' "${I}")" "0" "the input chain accepts nothing of its own"
 

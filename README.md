@@ -675,7 +675,10 @@ name is covered by default. `bin/services status` fails if `nerdctl` lists a net
 The `forward` chain also keeps the stack's internal container network (`forgejo_forge-internal`, Forgejo and
 Postgres only, `10.4.1.0/24`, defined once as `FORGE_INTERNAL_NET`) to itself: a new connection from it to any
 address outside it is dropped, and no IPv6 is forwarded. The `input` chain likewise drops a new connection from
-it to any address of the VM itself, and IPv6 from a bridge. A new connection into it from any source outside it is
+it, and from every other container bridge range (`10.4.0.0/16`), to any address of the VM itself, and IPv6 from a
+bridge, so a listener added to the VM later is covered by default. The runner's cache is disabled, so the VM's
+only TCP listeners are SSH, the forge port, the local resolver and containerd's loopback port; the after-restart
+check in `docs/operating.md` fails on any other. A new connection into it from any source outside it is
 dropped too, so the ruleset alone isolates it whatever CNI installs; the forge port's DNAT exception does not apply to a
 new connection from it. `nerdctl compose` does not enforce `internal: true`,
 so the ruleset does. A template change reaches the running VM only when it is recreated; see
