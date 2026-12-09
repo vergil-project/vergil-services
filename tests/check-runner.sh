@@ -157,11 +157,47 @@ t_expect_no_log "--secret-file" "no --secret-file argument is used"
 t_expect_no_out "${SECRET}" "the secret is not printed"
 t_run "${RUNNER_LIBS}; runner_register"
 t_expect_eq "${T_OUT}" "${FIRST}" "a second registration gives the same UUID"
+# the secret file's trailing newline: one is stripped, nothing else is trimmed. The forge's stub
+# takes exactly 40 bytes, so a registration that gets 40 has stripped exactly the right bytes.
+: >"${T_LOG}"
+t_run "${RUNNER_LIBS}; runner_register"
+t_expect_rc 0 "a 41-byte secret file with a trailing newline registers"
+t_expect_log "nerdctl register stdin-bytes=40" "the one trailing newline is stripped: the forge gets 40 bytes"
+printf '%s' "${SECRET}" >"${SECRET_FILE}"
+: >"${T_LOG}"
+t_run "${RUNNER_LIBS}; runner_register"
+t_expect_rc 0 "a 40-byte secret file without a trailing newline registers"
+t_expect_log "nerdctl register stdin-bytes=40" "the forge gets the 40 bytes of a file with no newline"
+t_expect_eq "${T_OUT}" "${FIRST}" "the file's newline does not change the UUID"
+printf '%s\n\n' "${SECRET}" >"${SECRET_FILE}"
+: >"${T_LOG}"
+t_run "${RUNNER_LIBS}; RUNNER_REGISTER_WAIT_SECONDS=30 runner_register"
+t_expect_rc 1 "a file with two trailing newlines is refused: only one is stripped"
+t_expect_out "exactly 40 characters long, not 41" "the refusal names the forge's complaint"
+t_expect_out "registration" "the refusal names the registration"
+t_expect_eq "$(grep -c 'nerdctl register stdin-bytes=' "${T_LOG}")" "1" "a refused secret is not retried"
+printf '%s\n' "${SECRET}" >"${SECRET_FILE}"
+
+# a registration error that cannot clear by itself fails at once, naming the error, and is not retried
 touch "${T_STATE}/register_fail"
-t_run "${RUNNER_LIBS}; RUNNER_REGISTER_WAIT_SECONDS=0 runner_register"
-t_expect_rc 1 "a registration the forge refuses is an error"
+: >"${T_LOG}"
+t_run "${RUNNER_LIBS}; RUNNER_REGISTER_WAIT_SECONDS=30 runner_register"
+t_expect_rc 1 "a non-transient registration error is an error"
 t_expect_out "registration" "the error names the registration"
+t_expect_out "the forge refused the runner's registration: unknown label" "the error names the forge's error"
+t_expect_eq "$(grep -c 'nerdctl register stdin-bytes=' "${T_LOG}")" "1" "a non-transient error is not retried: one call, no wait"
 rm -f "${T_STATE}/register_fail"
+
+# a transient registration error is retried until the wait runs out, then fails naming the error
+touch "${T_STATE}/register_transient"
+: >"${T_LOG}"
+t_run "${RUNNER_LIBS}; RUNNER_REGISTER_WAIT_SECONDS=2 runner_register"
+t_expect_rc 1 "a transient registration error that does not clear is an error"
+t_expect_out "registration" "the transient error names the registration"
+t_expect_out "connection refused" "the transient error names the forge's error"
+t_expect_test "a transient registration error is retried" "$(grep -c 'nerdctl register stdin-bytes=' "${T_LOG}")" -gt 1
+rm -f "${T_STATE}/register_transient"
+
 rm -f "${SECRET_FILE}"
 t_run "${RUNNER_LIBS}; RUNNER_REGISTER_WAIT_SECONDS=0 runner_register"
 t_expect_rc 1 "a missing runner secret is an error"
@@ -263,6 +299,13 @@ for fn in runner_register runner_render_config runner_install runner_up runner_d
 done
 t_expect_eq "$(grep -c '^source .*/lib/runner.sh"$' "${T_ROOT}/bin/services")" "1" "bin/services sources lib/runner.sh"
 t_expect_eq "$(grep -cE 'create-runner-file|runner register|forgejo-runner register' "${LIB}")" "0" "lib/runner.sh uses neither create-runner-file nor register"
+
+# --- every secret reader and writer: no writer ends a secret file in a newline; the one reader
+# of a secret file in this repo strips one trailing newline before the forge gets it ---
+FORGEJO_LIB="${T_ROOT}/lib/forgejo.sh"
+t_expect_eq "$(cat "${LIB}" "${FORGEJO_LIB}" | grep -cE 'printf .%s\\n.*>.*secrets')" "0" "no writer in lib/ ends a secret file with a newline"
+t_expect_eq "$(grep -cF "%\$'\\n'}" "${LIB}")" "1" "runner_register's script strips one trailing newline from the secret"
+t_expect_eq "$(grep -cF 'printf '"'"'%s'"'"' "${value}" | nerdctl' "${LIB}")" "1" "the secret goes to the register command with printf, no newline added"
 README="${T_ROOT}/README.md"
 for needle in "forgejo-runner.service" "services-runner" "--secret-stdin" "RUNNER_IMAGE" "job_out" "rootless Podman" "host.lima.internal"; do
   if grep -qF -- "${needle}" "${README}"; then t_pass "the README documents '${needle}'"; else t_fail "the README documents '${needle}'"; fi
