@@ -30,10 +30,22 @@ FORGEJO_PIN="$(sed -n 's/^FORGEJO_IMAGE=//p' "${VERSIONS}")"
 POSTGRES_PIN="$(sed -n 's/^POSTGRES_IMAGE=//p' "${VERSIONS}")"
 FORGEJO_VERSION="$(printf '%s\n' "${FORGEJO_PIN}" | sed -n 's/^[^:]*:\([0-9][0-9.]*\)-.*/\1/p')"
 
-# running <forgejo image> <postgres image>: what nerdctl reports for the two containers.
+# The top-level Image of nerdctl inspect is only the content digest (sha256:...); the reference
+# each container was created from, with its digest, is Config.Image.
+DIGEST_FORGEJO="sha256:$(printf '%064x' 1)"
+DIGEST_POSTGRES="sha256:$(printf '%064x' 2)"
+
+# running <forgejo reference> <postgres reference>: what nerdctl reports for the two containers.
 running() {
   printf 'c1\nc2\n' >"${T_STATE}/ps"
-  printf '[{"Name":"forgejo","Image":"%s"},{"Name":"postgres","Image":"%s"}]\n' "$1" "$2" >"${T_STATE}/inspect.json"
+  printf '[{"Name":"forgejo","Image":"%s","Config":{"Image":"%s"}},{"Name":"postgres","Image":"%s","Config":{"Image":"%s"}}]\n' \
+    "${DIGEST_FORGEJO}" "$1" "${DIGEST_POSTGRES}" "$2" >"${T_STATE}/inspect.json"
+}
+
+# version_line <version>: the line the pinned binary prints for `forgejo --version`: the
+# urfave/cli `<Name> version <Version>` form, with formatReleaseVersion and formatBuiltWith.
+version_line() {
+  printf 'forgejo version %s+gitea-1.22.0 (release name %s) built with go1.24.2 : bindata, sqlite, sqlite_unlock_notify\n' "$1" "$1"
 }
 
 # fresh: a healthy, running host with a stack whose containers run the pins.
@@ -56,7 +68,7 @@ fresh() {
   touch "${T_STATE}/appini"
   t_tm_plist Encrypted
   running "${FORGEJO_PIN}" "${POSTGRES_PIN}"
-  echo "Forgejo version ${FORGEJO_VERSION}+gitea-1.22.0 built with go1.24 : bindata, sqlite" >"${T_STATE}/forgejo_version"
+  version_line "${FORGEJO_VERSION}" >"${T_STATE}/forgejo_version"
 }
 
 ln_of() { grep -nE -- "$1" "${T_LOG}" | head -n 1 | cut -d: -f1 | grep . || echo 0; }
@@ -73,7 +85,7 @@ PINS="$(pins_hash)"
 # ===== the happy path =====
 fresh
 t_run "'${SVC}' upgrade"
-t_expect_rc 0 "upgrade of a healthy host succeeds"
+t_expect_rc 0 "upgrade of a healthy host succeeds, with a digest-only top-level Image"
 SNAP="$(snapshots | head -n 1)"
 t_expect_eq "$(snapshots | wc -l | tr -d ' ')" "1" "upgrade took one snapshot first"
 t_expect_eq "$(grep -c '^pre-upgrade=yes$' "${SNAPDIR}/${SNAP}/manifest.txt")" "1" "...a pre-upgrade snapshot"
@@ -109,7 +121,7 @@ t_expect_eq "$(pins_hash)" "${PINS}" "...and writes no versions.env"
 
 # ===== the running version differs from the pin (Review focus 10) =====
 fresh
-echo "Forgejo version 17.0.1+gitea-1.22.0 built with go1.24" >"${T_STATE}/forgejo_version"
+version_line 17.0.1 >"${T_STATE}/forgejo_version"
 t_run "'${SVC}' upgrade"
 t_expect_rc 1 "a running version that differs from the pin exits 1"
 t_expect_out "17.0.1" "...naming the running version"
@@ -121,6 +133,42 @@ fresh
 echo "Forgejo version unreadable" >"${T_STATE}/forgejo_version"
 t_run "'${SVC}' upgrade"
 t_expect_rc 1 "a version output upgrade cannot read exits 1"
+
+# ===== the version line is the one the pinned binary prints (lowercase forgejo, release name) =====
+fresh
+printf 'Forgejo version %s+gitea-1.22.0 built with go1.24\n' "${FORGEJO_VERSION}" >"${T_STATE}/forgejo_version"
+t_run "'${SVC}' upgrade"
+t_expect_rc 1 "a capital-F version line is refused"
+fresh
+printf 'forgejo version %s+gitea-1.22.0 built with go1.24\n' "${FORGEJO_VERSION}" >"${T_STATE}/forgejo_version"
+t_run "'${SVC}' upgrade"
+t_expect_rc 1 "a lowercase version line with no release-name group is refused"
+fresh
+printf 'forgejo version %s+gitea-1.22.0 (release name %s-rc1) built with go1.24.2 : bindata\n' "${FORGEJO_VERSION}" "${FORGEJO_VERSION}" >"${T_STATE}/forgejo_version"
+t_run "'${SVC}' upgrade"
+t_expect_rc 1 "a release name that is not X.Y.Z is refused"
+fresh
+printf 'forgejo version %s+gitea-1.22.0 (release name 17.0.1) built with go1.24.2 : bindata\n' "${FORGEJO_VERSION}" >"${T_STATE}/forgejo_version"
+t_run "'${SVC}' upgrade"
+t_expect_rc 1 "a release name that differs from the pin is refused, even when the gitea build string matches it"
+t_expect_out "17.0.1" "...naming the release name as the running version"
+
+# ===== the image reference compared is Config.Image, matched in full =====
+fresh
+WRONG_PG="${POSTGRES_PIN%@sha256:*}@sha256:$(printf '%064x' 3)"
+printf 'c1\nc2\n' >"${T_STATE}/ps"
+printf '[{"Name":"forgejo","Image":"%s","Config":{"Image":"%s"}},{"Name":"postgres","Image":"%s","Config":{"Image":"%s"}}]\n' \
+  "${FORGEJO_PIN}" "${FORGEJO_PIN}" "${POSTGRES_PIN}" "${WRONG_PG}" >"${T_STATE}/inspect.json"
+t_run "'${SVC}' upgrade"
+t_expect_rc 1 "a top-level Image equal to the pin does not pass when Config.Image differs"
+t_expect_out "${WRONG_PG#*@}" "...naming the Config.Image that runs"
+fresh
+printf 'c1\nc2\n' >"${T_STATE}/ps"
+printf '[{"Name":"forgejo","Image":"%s","Config":{"Image":"%s"}},{"Name":"postgres","Image":"%s"}]\n' \
+  "${DIGEST_FORGEJO}" "${FORGEJO_PIN}" "${POSTGRES_PIN}" >"${T_STATE}/inspect.json"
+t_run "'${SVC}' upgrade"
+t_expect_rc 1 "a container with no Config.Image exits 1"
+t_expect_out "Config.Image" "...naming the missing Config.Image"
 
 # ===== a running image's digest differs from the pin =====
 fresh
@@ -138,7 +186,7 @@ t_run "'${SVC}' upgrade"
 t_expect_rc 1 "a running image with no digest exits 1"
 fresh
 printf 'c1\n' >"${T_STATE}/ps"
-printf '[{"Name":"forgejo","Image":"%s"}]\n' "${FORGEJO_PIN}" >"${T_STATE}/inspect.json"
+printf '[{"Name":"forgejo","Image":"%s","Config":{"Image":"%s"}}]\n' "${DIGEST_FORGEJO}" "${FORGEJO_PIN}" >"${T_STATE}/inspect.json"
 t_run "'${SVC}' upgrade"
 t_expect_rc 1 "a pinned image with no running container exits 1"
 t_expect_out "postgres" "...naming the image that is not running"
