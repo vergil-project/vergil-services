@@ -17,8 +17,12 @@ S="${T_STATE}/forge"
 LIBS="${T_LIBS}; source '${T_ROOT}/bin/services'; source '${T_ROOT}/tests/lib/forge-fake.sh'"
 CTX="spike / check (pull_request)"
 
-# protect <args>: run cmd_protect_repo with the arguments, on a fresh forge.
-protect() { t_run "${LIBS}; cmd_protect_repo $1"; }
+# protect <args>: run cmd_protect_repo with the arguments, on a fresh forge. The forge holds its
+# forge-admin, as a setup run leaves it, so the throwaway administrator is never the last one.
+protect() {
+  forge_fake_admin forge-admin
+  t_run "${LIBS}; cmd_protect_repo $1"
+}
 logged() { grep -F -- "$1" "${T_LOG}" || true; }
 
 # --- usage: exit 2 and no forge call ---

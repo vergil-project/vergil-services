@@ -30,6 +30,11 @@
 #   fail-delete           every `admin user delete` fails
 #   repo-allowed          POST /user/repos answers 201 whatever the limit (the limit is not working)
 #   delete-401            every DELETE of a token answers 401 (the forge refuses the delete)
+#   create-output         the output of `admin user create --random-password`: real (the default),
+#                         extra, missing-second, wrong-name or reordered (see forge_fake_create_output)
+#   list-output           the output of `admin user list`: real (the default), bad-header or bad-row
+#
+# Like the real forge, `admin user delete` refuses to delete the last administrator (exit 1).
 
 # forge_fake_install: write the curl stub, and the directories the fake keeps.
 forge_fake_install() {
@@ -254,6 +259,30 @@ esac
 EOF
 }
 
+# forge_fake_admin <name>: an administrator the forge already holds, as a setup run leaves it.
+forge_fake_admin() {
+  mkdir -p "${T_STATE}/forge/users"
+  echo "admin=1" >"${T_STATE}/forge/users/$1"
+}
+
+# forge_fake_create_output <name> <password> <mode>: the output of `admin user create
+# --random-password`. The real output is two lines: the generated password line, then the
+# "New user" line. The other modes are the refusals: extra, missing-second (the old single
+# line), wrong-name (the second line names another account) and reordered.
+forge_fake_create_output() {
+  local name="$1" pw="$2" mode="$3" pwline created
+  pwline="generated random password is '${pw}'"
+  created="New user '${name}' has been successfully created!"
+  case "${mode}" in
+    real) printf '%s\n%s\n' "${pwline}" "${created}" ;;
+    extra) printf '%s\n%s\n%s\n' "${pwline}" "${created}" "SECRET-EXTRA-MARKER" ;;
+    missing-second) printf '%s\n' "${pwline}" ;;
+    wrong-name) printf '%s\n%s\n' "${pwline}" "New user 'someone-else' has been successfully created!" ;;
+    reordered) printf '%s\n%s\n' "${created}" "${pwline}" ;;
+    *) echo "fake: unknown create-output ${mode}" >&2; return 64 ;;
+  esac
+}
+
 # forge_fake_throwaways: the number of throwaway administrators the fake forge holds.
 forge_fake_throwaways() {
   local f n=0
@@ -282,6 +311,7 @@ forge_fake_reset() {
 # forgejo_exec: the fake of `forgejo <args>` in the Forgejo container.
 forgejo_exec() {
   local S="${T_STATE}/forge" name="" user="" tname="" tok id n=0 f arg prev="" admin=0 pw
+  local mode="" others=0 list_mode="" adm=""
   case "$*" in *PW-*) echo "LEAK forgejo argv" >>"${T_LOG}"; echo "fake: a password is in argv" >&2; return 64 ;; esac
   echo "forgejo $*" >>"${T_LOG}"
   case " $* " in *" --admin "*) admin=1 ;; esac
@@ -298,7 +328,9 @@ forgejo_exec() {
         *" --random-password "*)
           pw="PW-${name}-${RANDOM}${RANDOM}"
           printf 'admin=%s\npwsha=%s\n' "${admin}" "$(printf '%s' "${pw}" | shasum -a 256 | cut -c1-64)" >"${S}/users/${name}"
-          echo "generated random password is '${pw}'"
+          mode=real
+          [ -e "${S}/create-output" ] && mode="$(cat "${S}/create-output")"
+          forge_fake_create_output "${name}" "${pw}" "${mode}" || return $?
           ;;
         *) echo "admin=${admin}" >"${S}/users/${name}" ;;
       esac
@@ -325,6 +357,15 @@ forgejo_exec() {
       done
       if [ -e "${S}/fail-delete" ]; then echo "fake: delete refused" >&2; return 1; fi
       [ -e "${S}/users/${name}" ] || { echo "fake: no user ${name}" >&2; return 1; }
+      if [ "$(sed -n 's/^admin=//p' "${S}/users/${name}")" = 1 ]; then
+        others=0
+        for f in "${S}"/users/*; do
+          [ -e "${f}" ] || continue
+          [ "$(basename "${f}")" = "${name}" ] && continue
+          [ "$(sed -n 's/^admin=//p' "${f}")" = 1 ] && others=$((others + 1))
+        done
+        [ "${others}" -gt 0 ] || { echo "fake: ${name} is the last administrator and cannot be deleted" >&2; return 1; }
+      fi
       rm -f "${S}/users/${name}"
       for f in "${S}"/tokens/*; do
         [ -e "${f}" ] || continue
@@ -333,13 +374,23 @@ forgejo_exec() {
       return 0
       ;;
     "admin user list")
-      printf 'ID  Username  Email  IsAdmin\n'
+      # The real table: a header, then one row per account, columns padded with spaces.
+      list_mode=real
+      [ -e "${S}/list-output" ] && list_mode="$(cat "${S}/list-output")"
+      if [ "${list_mode}" = bad-header ]; then
+        printf '%-4s %-20s %s\n' ID Name Mail
+      else
+        printf '%-4s %-20s %-30s %-9s %-8s %s\n' ID Username Email IsActive IsAdmin 2FA
+      fi
       for f in "${S}"/users/*; do
         [ -e "${f}" ] || continue
         n=$((n + 1))
-        printf '%s  %s  %s@forge.home.arpa  %s\n' "${n}" "$(basename "${f}")" "$(basename "${f}")" \
-          "$(sed -n 's/^admin=//p' "${f}")"
+        adm=false
+        [ "$(sed -n 's/^admin=//p' "${f}")" = 1 ] && adm=true
+        printf '%-4s %-20s %-30s %-9s %-8s %s\n' "${n}" "$(basename "${f}")" \
+          "$(basename "${f}")@forge.home.arpa" true "${adm}" false
       done
+      if [ "${list_mode}" = bad-row ]; then printf 'x  only-two\n'; fi
       return 0
       ;;
     *) echo "fake: unexpected forgejo $*" >&2; return 64 ;;

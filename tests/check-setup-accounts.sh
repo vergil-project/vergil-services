@@ -25,6 +25,27 @@ setup() { t_run "${LIBS}; $1"; }
 count() { grep -c -- "$1" "${T_LOG}" || true; }
 creates_for() { grep -F -- "admin user create --username $1 " "${T_LOG}" || true; }
 
+# The checks below must never print a password or the forge's output, even on failure, so they
+# are boolean: a failure names only the check, never the value.
+# t_expect_lacks <description> <fixed string> <text>: the text does not hold the string.
+t_expect_lacks() {
+  if grep -qF -- "$2" <<<"$3"; then t_fail "$1" "the text holds a string that must not be there"; else t_pass "$1"; fi
+}
+# t_expect_holds <description> <fixed string> <text>: the text holds the string.
+t_expect_holds() {
+  if grep -qF -- "$2" <<<"$3"; then t_pass "$1"; else t_fail "$1" "the text lacks the expected message"; fi
+}
+# t_expect_none_in_files <description> <fixed string> <path>...: no file under the paths holds the string.
+t_expect_none_in_files() {
+  local desc="$1" s="$2"
+  shift 2
+  if grep -rqF -- "${s}" "$@"; then t_fail "${desc}" "a file holds a string that must not be there"; else t_pass "${desc}"; fi
+}
+# t_expect_rc_quiet <rc> <description>: the last run's rc, with no output printed on failure.
+t_expect_rc_quiet() {
+  if [ "${T_RC}" = "$1" ]; then t_pass "$2"; else t_fail "$2" "expected rc $1, got ${T_RC}"; fi
+}
+
 # --- a fresh forge (Review focus 4 and the account calls) ---
 forge_fake_reset
 setup "cmd_setup_accounts"
@@ -86,6 +107,13 @@ t_expect_test "the forge knows the token file's token" -e "${S}/tokens/${TOKEN}"
 t_expect_test "the agent token never reaches the log" -z "$(grep -F -- "${TOKEN}" "${T_LOG}" || true)"
 t_expect_eq "$(forge_fake_throwaways)" "0" "the throwaway administrator is deleted on the way out"
 t_expect_log "admin user delete --username vrg-setup-" "the throwaway is deleted by forgejo admin user delete"
+admin_line="$(grep -n 'admin user create --username forge-admin ' "${T_LOG}" | head -n1 | cut -d: -f1)"
+throw_line="$(grep -n 'admin user create --username vrg-setup-' "${T_LOG}" | head -n1 | cut -d: -f1)"
+throw_del_line="$(grep -n 'admin user delete --username vrg-setup-' "${T_LOG}" | head -n1 | cut -d: -f1)"
+t_expect_test "forge-admin is created before the throwaway" "${admin_line:-x}" -lt "${throw_line:-0}"
+t_expect_test "the throwaway is deleted after forge-admin is created" "${throw_del_line:-0}" -gt "${admin_line:-x}"
+t_expect_eq "$(grep '^curl' "${T_LOG}" | grep -c 'forge-admin' || true)" "0" "no API call names forge-admin, which is made by the server-side command"
+t_expect_eq "$(grep -c 'admin user create --username forge-admin .*--admin' "${T_LOG}" || true)" "1" "forge-admin is created by the server-side command with --admin"
 
 # --- a second run creates nothing and leaves the token file unchanged ---
 before="$(shasum -a 256 "${TOKFILE}")"
@@ -132,6 +160,112 @@ leftover_line="$(grep -n 'admin user delete --username vrg-setup-leftover-1' "${
 create_line="$(grep -n 'admin user create --username vrg-setup-' "${T_LOG}" | cut -d: -f1)"
 t_expect_test "the leftover's deletion comes before the new throwaway's creation" "${leftover_line:-x}" -lt "${create_line:-0}"
 
+# --- the live forge: its only account is a leftover throwaway administrator, so a rerun must get
+# past it with no manual step and end with no vrg-setup-* account ---
+forge_fake_reset
+rm -rf "${HOME}/.config/vergil/forge"
+mkdir -p "${S}/users"
+echo "admin=1" >"${S}/users/vrg-setup-61702-980918447"
+setup "cmd_setup_accounts"
+t_expect_rc 0 "a rerun over a lone leftover administrator completes"
+t_expect_holds "the run says the leftover is the last administrator and waits for forge-admin" "vrg-setup-61702-980918447 is the last administrator" "${T_OUT}"
+t_expect_test "the lone leftover is deleted" ! -e "${S}/users/vrg-setup-61702-980918447"
+t_expect_test "the human account exists" -e "${S}/users/pmoore"
+t_expect_test "forge-admin exists" -e "${S}/users/forge-admin"
+t_expect_eq "$(sed -n 's/^admin=//p' "${S}/users/forge-admin")" "1" "forge-admin is an administrator"
+t_expect_test "the agent account exists" -e "${S}/users/agent-user"
+t_expect_eq "$(forge_fake_throwaways)" "0" "no vrg-setup-* account remains"
+leftover_line="$(grep -n 'admin user delete --username vrg-setup-61702-980918447' "${T_LOG}" | cut -d: -f1)"
+admin_line="$(grep -n 'admin user create --username forge-admin ' "${T_LOG}" | cut -d: -f1)"
+create_line="$(grep -n 'admin user create --username vrg-setup-' "${T_LOG}" | cut -d: -f1)"
+t_expect_test "the leftover is deleted after forge-admin exists" "${leftover_line:-0}" -gt "${admin_line:-x}"
+t_expect_test "the leftover is deleted before the new throwaway is created" "${leftover_line:-x}" -lt "${create_line:-0}"
+t_expect_eq "$(count 'admin user create --username vrg-setup-')" "1" "the run creates only its own throwaway, once"
+
+# --- a leftover that is the last administrator and cannot be deleted yet is kept until forge-admin
+# exists; a deletion that then fails is an error, and a rerun removes it ---
+forge_fake_reset
+rm -rf "${HOME}/.config/vergil/forge"
+mkdir -p "${S}/users"
+echo "admin=1" >"${S}/users/vrg-setup-deferred-1"
+touch "${S}/fail-delete"
+setup "cmd_setup_accounts"
+t_expect_rc 1 "a failed deletion of a deferred leftover exits 1"
+t_expect_holds "the deletion failure names the leftover" "cannot delete the earlier throwaway administrator vrg-setup-deferred-1" "${T_OUT}"
+t_expect_holds "the deletion failure's hint says rerunning setup-accounts removes it" "rerun bin/services setup-accounts" "${T_OUT}"
+t_expect_test "the failed leftover is still there" -e "${S}/users/vrg-setup-deferred-1"
+rm -f "${S}/fail-delete"
+: >"${T_LOG}"
+setup "cmd_setup_accounts"
+t_expect_rc 0 "a rerun removes the deferred leftover once forge-admin exists"
+t_expect_test "the rerun deletes the leftover" ! -e "${S}/users/vrg-setup-deferred-1"
+t_expect_eq "$(forge_fake_throwaways)" "0" "no vrg-setup-* account remains after the rerun"
+
+# --- a user list the sweep cannot parse deletes nothing and creates nothing ---
+for mode in bad-header bad-row; do
+  forge_fake_reset
+  rm -rf "${HOME}/.config/vergil/forge"
+  mkdir -p "${S}/users"
+  echo "admin=1" >"${S}/users/not-a-throwaway"
+  echo "admin=1" >"${S}/users/vrg-setup-leftover-2"
+  echo "${mode}" >"${S}/list-output"
+  setup "cmd_setup_accounts"
+  t_expect_rc_quiet 1 "a user list with a ${mode} exits 1"
+  t_expect_holds "the refusal says the list printed an unparsed line (${mode})" "forgejo admin user list printed a" "${T_OUT}"
+  t_expect_test "a list with a ${mode} deletes no account" -e "${S}/users/vrg-setup-leftover-2"
+  t_expect_eq "$(count 'admin user delete')" "0" "a list with a ${mode} makes no delete call"
+  t_expect_eq "$(count 'admin user create')" "0" "a list with a ${mode} makes no create call"
+done
+
+# --- forge-admin already exists but is not an administrator: an error naming it ---
+forge_fake_reset
+rm -rf "${HOME}/.config/vergil/forge"
+mkdir -p "${S}/users"
+echo "admin=0" >"${S}/users/forge-admin"
+setup "cmd_setup_accounts"
+t_expect_rc_quiet 1 "a forge-admin that is not an administrator exits 1"
+t_expect_holds "the refusal names forge-admin" "forge-admin" "${T_OUT}"
+t_expect_eq "$(count 'admin user create')" "0" "no account is created when forge-admin is not an administrator"
+t_expect_eq "$(forge_fake_throwaways)" "0" "no throwaway administrator is made when forge-admin is not an administrator"
+
+# --- the create output: exactly the two lines the real command prints, in order. Any other output
+# is refused, naming only the line that is missing or unexpected, and nothing of the output is shown.
+for mode in extra missing-second wrong-name reordered; do
+  forge_fake_reset
+  rm -rf "${HOME}/.config/vergil/forge"
+  echo "${mode}" >"${S}/create-output"
+  setup "cmd_setup_accounts"
+  t_expect_rc_quiet 1 "create output of the ${mode} kind is refused"
+  t_expect_lacks "a refused ${mode} create prints no password" "PW-" "${T_OUT}"
+  t_expect_lacks "a refused ${mode} create prints none of the created line" "has been successfully created" "${T_OUT}"
+  t_expect_lacks "a refused ${mode} create prints none of the password line" "generated random password" "${T_OUT}"
+  t_expect_lacks "a refused ${mode} create prints none of the unexpected output" "SECRET-EXTRA-MARKER" "${T_OUT}"
+  t_expect_lacks "a refused ${mode} create prints none of the other name" "someone-else" "${T_OUT}"
+  t_expect_none_in_files "a refused ${mode} create leaves no password in the log" "PW-" "${T_LOG}"
+  t_expect_none_in_files "a refused ${mode} create leaves no password in any file" "PW-" "${T_TMP}"
+  t_expect_eq "$(forge_fake_throwaways)" "0" "a refused ${mode} create opens no session"
+done
+forge_fake_reset
+rm -rf "${HOME}/.config/vergil/forge"
+echo "extra" >"${S}/create-output"
+setup "cmd_setup_accounts"
+t_expect_holds "an extra line is named as an unexpected extra line" "printed an unexpected extra line" "${T_OUT}"
+forge_fake_reset
+rm -rf "${HOME}/.config/vergil/forge"
+echo "missing-second" >"${S}/create-output"
+setup "cmd_setup_accounts"
+t_expect_holds "the old single-line format is refused as a missing 'New user' line" "did not print the 'New user' line" "${T_OUT}"
+forge_fake_reset
+rm -rf "${HOME}/.config/vergil/forge"
+echo "wrong-name" >"${S}/create-output"
+setup "cmd_setup_accounts"
+t_expect_holds "a second line for another account is named as unexpected" "printed an unexpected second line" "${T_OUT}"
+forge_fake_reset
+rm -rf "${HOME}/.config/vergil/forge"
+echo "reordered" >"${S}/create-output"
+setup "cmd_setup_accounts"
+t_expect_holds "reordered lines are named" "before the generated password line" "${T_OUT}"
+
 # --- a forced API failure midway still deletes the throwaway (Review focus 4) ---
 forge_fake_reset
 rm -rf "${HOME}/.config/vergil/forge"
@@ -147,10 +281,21 @@ rm -f "${S}/fail"
 
 # --- a stubbed deletion failure makes forge_api_end exit 1, naming the account ---
 forge_fake_reset
+forge_fake_admin forge-admin
 setup "forge_api_session || exit 8; echo \"NAME=\${FORGE_SESSION_USER}\"; touch '${S}/fail-delete'; forge_api_end; rc=\$?; echo \"RC=\${rc}\"; exit \"\${rc}\""
 t_expect_rc 1 "a failed deletion exits 1"
 t_expect_out "cannot delete the throwaway administrator vrg-setup-" "the deletion failure names the account"
 t_expect_out "RC=1" "forge_api_end returns 1 on a failed deletion"
+t_expect_holds "the deletion failure's hint says rerunning setup-accounts removes the leftover" "rerun bin/services setup-accounts" "${T_OUT}"
+t_expect_holds "the deletion failure's hint says the hand delete is only while another administrator exists" "while another administrator exists" "${T_OUT}"
+rm -f "${S}/fail-delete"
+
+# --- the fake forge refuses to delete its last administrator, as the real one does ---
+forge_fake_reset
+forge_fake_admin only-admin
+setup "forgejo_exec admin user delete --username only-admin >/dev/null; echo \"RC=\$?\""
+t_expect_out "RC=1" "deleting the last administrator fails"
+t_expect_test "the last administrator is kept" -e "${S}/users/only-admin"
 
 # --- a rejected limit: a repository created by the agent (201) fails the setup ---
 forge_fake_reset
@@ -292,6 +437,7 @@ t_expect_rc 2 "revoke-agent-token takes no arguments"
 dispatch() { t_run "${T_LIBS}; source '${T_ROOT}/bin/services'; source '${T_ROOT}/tests/lib/forge-fake.sh'; main $1"; }
 dispatch_case() { # <command> <forced failure line>
   forge_fake_reset
+  forge_fake_admin forge-admin
   printf '%s\n' "$2" >"${S}/fail"
   dispatch "$1"
   rm -f "${S}/fail"
