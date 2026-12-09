@@ -13,8 +13,11 @@
 FORGE_AGENT_TOKEN_NAME="vergil-services-agent"
 FORGE_AGENT_SCOPES="write:repository,write:issue,read:user"
 FORGE_TOKEN_DIR_REL=".config/vergil/forge"
-# The name the agent's limit checks try to create (they must fail; none is left behind).
+# The name the agent's refusal checks try to create (they must be refused; none is left behind).
 FORGE_LIMIT_PROBE="vrg-limit-check"
+# The start of the message of a 403 that is the token's scope refusal (routers/api/v1/permissions/
+# token_requires_scopes.go:34, "token does not have at least one of required scope(s): ...").
+FORGE_SCOPE_REFUSAL="token does not have at least one of required scope(s)"
 # The units of each team, as Forgejo 17.0.2's units_map takes them (a team with no units is refused).
 # Forgejo sets the team's permission to the lowest mode of its units, so every unit is write.
 # The release team updates main (the main rule names it for push and merge), pushes tags and cuts
@@ -179,12 +182,50 @@ _setup_teams() {
   echo "the teams ${FORGE_RELEASE_TEAM} and ${FORGE_AGENTS_TEAM} hold their members"
 }
 
-# _setup_agent_limit: the agent's own repository limit is 0 and it may not create organizations.
-# The instance-wide limit is not set.
+# _setup_agent_row: the agent's limits as the forge's database holds them, one line
+# "<max_repo_creation>|<allow_create_organization t|f>|<is_admin t|f>". The API cannot show them: the
+# user replies carry neither field (services/convert/user.go toUser; modules/structs/user.go), so the
+# read-back is this query in the Postgres container, the table "user" by lower_name. The name goes
+# into the SQL only when it matches ^[a-z0-9._-]+$. A missing row, or output that is not one row of
+# that shape, is an error; nothing is guessed.
+_setup_agent_row() {
+  local name="${FORGE_AGENT_USER}" out
+  [[ "${name}" =~ ^[a-z0-9._-]+$ ]] \
+    || { err "the agent account name '${name}' is not a plain name; setup refuses it before any SQL"; return 1; }
+  out="$(printf '%s\n' "SELECT max_repo_creation, allow_create_organization, is_admin FROM \"user\" WHERE lower_name = '${name}';" \
+    | forgejo_db_query)" \
+    || { err "cannot read the limits of ${name} from the forge's database"; return 1; }
+  [ -n "${out}" ] || { err "the forge's database holds no account ${name}; its limits cannot be read"; return 1; }
+  [[ "${out}" =~ ^-?[0-9]+\|[tf]\|[tf]$ ]] \
+    || { err "the forge's database returned for ${name} other than one row of max_repo_creation|allow_create_organization|is_admin"; return 1; }
+  printf '%s\n' "${out}"
+}
+
+# _setup_agent_limit: the agent's own repository limit is 0, it may not create organizations, and it
+# is not a site administrator. The instance-wide limit is not set. The limits are read back from the
+# database first: a row that already reads 0|f|f gets no PATCH. Otherwise the PATCH is sent and the
+# row is read back. Any field that differs is an error naming it, with the expected and actual values.
 _setup_agent_limit() {
-  forge_api --ok 200 PATCH "/admin/users/${FORGE_AGENT_USER}" \
-    '{"admin":false,"max_repo_creation":0,"allow_create_organization":false}' >/dev/null || return 1
-  echo "the account ${FORGE_AGENT_USER} may create no repository and no organization"
+  local row max allow admin mismatch="" allow_word=false admin_word=false
+  row="$(_setup_agent_row)" || return 1
+  if [ "${row}" = "0|f|f" ]; then
+    echo "the account ${FORGE_AGENT_USER} already has its limits; setup sends no PATCH"
+  else
+    forge_api --ok 200 PATCH "/admin/users/${FORGE_AGENT_USER}" \
+      '{"admin":false,"max_repo_creation":0,"allow_create_organization":false}' >/dev/null || return 1
+    row="$(_setup_agent_row)" || return 1
+  fi
+  IFS='|' read -r max allow admin <<<"${row}"
+  [ "${max}" = 0 ] || mismatch="${mismatch:+${mismatch}; }max_repo_creation reads back as ${max}, expected 0"
+  [ "${allow}" = f ] || mismatch="${mismatch:+${mismatch}; }allow_create_organization reads back as ${allow}, expected f"
+  [ "${admin}" = f ] || mismatch="${mismatch:+${mismatch}; }is_admin reads back as ${admin}, expected f"
+  if [ -n "${mismatch}" ]; then
+    err "the account ${FORGE_AGENT_USER}'s limits differ from what setup sets: ${mismatch}"
+    return 1
+  fi
+  [ "${allow}" = t ] && allow_word=true
+  [ "${admin}" = t ] && admin_word=true
+  echo "the account ${FORGE_AGENT_USER}'s limits read back: max_repo_creation ${max}, allow_create_organization ${allow_word}, is_admin ${admin_word}"
 }
 
 # _setup_token_mismatch: the refusal for a token file the forge does not know, or no file while the
@@ -258,25 +299,70 @@ _setup_agent_token() {
   echo "minted the agent token and wrote ${file}"
 }
 
-# _setup_probe <expected status> <method> <path> <body>: the agent, with its own token, makes one
-# call that must be refused. A 201 means the agent was allowed; the forge_api error names it.
+# _setup_probe <check> <method> <path> <body> <prefix|exact> <message>: the agent, with its own token,
+# makes one call that must be refused with 403, and the 403's message must be the one named: a prefix
+# of it (prefix) or all of it (exact). The message names the cause, so a 403 for another reason fails.
+# A 201 means the agent was allowed, and may have left a FORGE_LIMIT_PROBE behind. Any other status
+# fails naming the check. The call's own error is printed by forge_api; this one names the check.
 _setup_probe() {
-  local expected="$1" method="$2" path="$3" body="$4"
-  forge_api --token "${FORGE_AGENT_TOKEN}" --ok "${expected}" "${method}" "${path}" "${body}" >/dev/null && return 0
-  if [ "${FORGE_API_STATUS}" = 201 ]; then
-    err "the agent was allowed ${method} ${path}; a ${FORGE_LIMIT_PROBE} may now exist and must be deleted"
+  local check="$1" method="$2" path="$3" body="$4" mode="$5" want="$6" msg
+  FORGE_API_STATUS=""
+  if ! forge_api --token "${FORGE_AGENT_TOKEN}" --ok 201,403 "${method}" "${path}" "${body}" >/dev/null; then
+    [ -z "${FORGE_API_STATUS}" ] \
+      || err "${check} failed: ${method} ${path} returned HTTP ${FORGE_API_STATUS}; expected a 403 refusal"
+    return 1
   fi
+  if [ "${FORGE_API_STATUS}" = 201 ]; then
+    err "${check} failed: the agent was allowed ${method} ${path} (HTTP 201); a ${FORGE_LIMIT_PROBE} may now exist and must be deleted"
+    return 1
+  fi
+  msg="$(printf '%s' "${FORGE_API_BODY}" | _forge_json_value message)" \
+    || { err "${check} failed: the 403 from ${method} ${path} has no message to name its cause"; return 1; }
+  case "${mode}" in
+    prefix)
+      case "${msg}" in "${want}"*) return 0 ;; esac
+      err "${check} failed: ${method} ${path} returned HTTP 403 with the message '${msg}'; expected a message that starts with '${want}'"
+      ;;
+    exact)
+      [ "${msg}" = "${want}" ] && return 0
+      err "${check} failed: ${method} ${path} returned HTTP 403 with the message '${msg}'; expected the message '${want}'"
+      ;;
+    *) err "_setup_probe: unknown mode ${mode}" ;;
+  esac
   return 1
 }
 
-# _setup_limit_checks: the agent's limits hold. A repository under its own account fails with
-# the limit (HTTP 500 in v17, which records the limit in the forge's log), and a repository in the
-# organization or an organization of its own fails with 403. Any 201 fails the setup.
+# _setup_limit_checks: the agent's refusals, each checked by its cause (Forgejo 17.0.2, the pinned tag).
+# The repository limit itself is not checked here: the scope refusal comes first, so only the read-back
+# of max_repo_creation (_setup_agent_row) proves it.
+#  - POST /user/repos: the route is inside the /user group (routers/api/v1/api.go:689), whose group
+#    check tokenRequiresScopes(user) runs before the route's own repository check (api.go:760-761,
+#    798). A POST needs write:user (api.go:293-300); the agent token has read:user. The refusal is
+#    permissions/token_requires_scopes.go:33-34. The limit is never reached: repo.Create
+#    (routers/api/v1/repo/repo.go:306-314) -> CreateUserRepo (repo.go:257) ->
+#    services/repository/create.go:201-205 (ErrReachLimitOfRepo, answered as 500 at repo.go:285-290)
+#    would run only after the scope check, and it does not run.
+#  - POST /orgs/home/repos: inside the /orgs/{org} group (api.go:1282-1347), whose group check is the
+#    organization scope (api.go:1347). The agent token has no organization scope, so the same scope
+#    refusal. The handler's team check (repo.go:553-559, "Given user is not allowed to create
+#    repository in organization.") is never reached; the team's can_create_org_repo=false is read back
+#    by _setup_team (GET /teams/{id}).
+#  - POST /orgs: api.go:1280 runs doerCanCreateOrganization() before the organization scope check.
+#    permissions/doer_can_create_organization.go:10-14 refuses with the doer's name as the message,
+#    when models/user/user.go:305-308 says the doer cannot create an organization (IsAdmin or
+#    AllowCreateOrganization). The cause is allow_create_organization, read back by _setup_agent_limit.
 _setup_limit_checks() {
-  local probe
+  local probe org_probe name
   probe="$(printf '{"name":%s}' "$(_json_str "${FORGE_LIMIT_PROBE}")")"
-  _setup_probe 500 POST /user/repos "${probe}" || return 1
-  _setup_probe 403 POST "/orgs/${FORGE_ORG}/repos" "${probe}" || return 1
-  _setup_probe 403 POST /orgs "$(printf '{"username":%s}' "$(_json_str "${FORGE_LIMIT_PROBE}")")" || return 1
-  echo "the agent's limits hold: it creates no repository and no organization"
+  org_probe="$(printf '{"username":%s}' "$(_json_str "${FORGE_LIMIT_PROBE}")")"
+  name="scope check: the agent token cannot create a personal repository (POST /user/repos, 403: the token lacks write:user; the repository limit is proved by the read-back)"
+  _setup_probe "${name}" POST /user/repos "${probe}" prefix "${FORGE_SCOPE_REFUSAL}" || return 1
+  echo "passed: ${name}"
+  name="scope check: the agent token cannot create a repository in the organization home (POST /orgs/${FORGE_ORG}/repos, 403: the token lacks the organization scope; the team's can_create_org_repo=false is proved by the team read-back)"
+  _setup_probe "${name}" POST "/orgs/${FORGE_ORG}/repos" "${probe}" prefix "${FORGE_SCOPE_REFUSAL}" || return 1
+  echo "passed: ${name}"
+  name="limit check: the agent cannot create an organization (POST /orgs, 403: allow_create_organization is false)"
+  _setup_probe "${name}" POST /orgs "${org_probe}" exact "${FORGE_AGENT_USER}" || return 1
+  echo "passed: ${name}"
+  echo "the agent's limits and refusals hold: it creates no repository and no organization"
 }

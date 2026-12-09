@@ -257,16 +257,34 @@ token with `forgejo admin user generate-access-token`, and deleted with `forgejo
 The record's decision 1 takes the throwaway administrator to be a site administrator of the same kind as
 `forge-admin`, so the setup run makes these calls with its token instead.
 
-**The agent's own limits.** With `agent-user`'s token:
+**The agent's own limits.** The record's trial answered `POST /user/repos` with a 500, and the forge's log said
+`user has reached maximum limit of repositories [limit: 0]`. With the agent's token that call cannot reach the limit.
+The token holds `read:user`, not `write:user`, so Forgejo refuses the call on its scope before any limit is read
+(`routers/api/v1/api.go:689`, `760-761` and `798`; `routers/api/v1/permissions/token_requires_scopes.go:34`). The
+setup therefore does not expect a 500 from that call, and it proves the limit by reading it back. Setup checks the
+limits as these four checks, each printed as one line:
 
-| Attempt | Result |
-|---|---|
-| `POST /user/repos` | 500; the log says `user has reached maximum limit of repositories [limit: 0]` |
-| `POST /orgs/home/repos` | 403, `not allowed to create repository in organization` |
-| `POST /orgs` | 403 |
+1. **The read-back.** `agent-user`'s `max_repo_creation` is 0, its `allow_create_organization` is false and its
+   `is_admin` is false. The admin API cannot show these: its user replies carry neither limit
+   (`services/convert/user.go`, `toUser`; `modules/structs/user.go`). Setup reads the `user` row by `lower_name` in
+   the Postgres container, with `psql` (`forgejo_db_query`), and compares the three values. A PATCH that the read-back
+   does not confirm fails, naming the field, its expected value and the value read.
+2. **The scope check, `POST /user/repos` 403.** The agent token cannot create a personal repository. It lacks
+   `write:user`, so the 403's message is the scope refusal. The `/user` group's scope check runs before the route's own
+   (`api.go:689`, `760-761`, `798`). The repository limit is not tested by this call; check 1 proves it.
+3. **The scope check, `POST /orgs/home/repos` 403.** The agent token cannot create a repository in the organization. It
+   lacks the organization scope, which the `/orgs/{org}` group checks (`api.go:1282-1347`), so the scope refusal comes
+   before the handler's team check (`routers/api/v1/repo/repo.go:553-559`). The team's `can_create_org_repo` is false,
+   which `_setup_team` reads back from `GET /teams/{id}`.
+4. **The limit check, `POST /orgs` 403.** The agent cannot create an organization. The route runs the creation
+   permission before the scope check (`api.go:1280`; `routers/api/v1/permissions/doer_can_create_organization.go:10-14`;
+   `models/user/user.go:305-308`), and it refuses with the doer's name as the message, so the 403's message must be
+   `agent-user`. That refusal is the effect of `allow_create_organization` being false.
 
-v17 reports a refused repository creation as a 500, not a 403. The setup check reads that 500, with the limit
-message in the forge's log, as the limit working.
+Each 403 is accepted only with its own message: a 403 for another reason fails the check that names it. A 201 for
+any of the three calls fails the setup, and names the `vrg-limit-check` that the call may have left. The former live
+check, `POST /user/repos` at its limit returns 500, cannot occur with this token's scopes, since the token lacks
+`write:user`. The limit is proved by check 1 instead.
 
 **Tokens.**
 
@@ -383,11 +401,13 @@ the last administrator, and is deleted once `forge-admin` exists. Then:
   teams are created without repository creation (`can_create_org_repo` is false). Each team is read back after its
   create, and then compared with what setup asks: a difference is an error naming the team and the field, and an
   existing team is checked, never recreated;
-- sets the agent's own repository limit to 0 and turns off its organization creation. The instance-wide limit is
-  not set. Setup sets nothing for the Actions job token, which v17 does not configure;
-- checks the agent's limits with its own token: a repository under its own account must fail with the limit (the
-  500 above), and a repository in the organization or an organization of its own must fail with 403. Any 201
-  fails the setup;
+- sets the agent's own repository limit to 0, turns off its organization creation and makes it no site
+  administrator, then reads the three back from the forge's database. A row that already reads 0, f and f is not
+  patched again. The instance-wide limit is not set. Setup sets nothing for the Actions job token, which v17 does not
+  configure;
+- checks the agent's refusals with its own token, as the four checks above describe: `POST /user/repos` and
+  `POST /orgs/home/repos` must each answer 403 with the scope refusal, and `POST /orgs` must answer 403 with the
+  agent's name. Any other status or message fails the setup, and so does a 201;
 - mints the agent's token, or checks the token file, as below.
 
 Every call goes through the one throwaway administrator of the run, which is deleted on every exit.
@@ -466,6 +486,9 @@ these as the record's untested assumptions:
   basic auth plus `Sudo: agent-user` (the record tested the password path with `forge-admin` only);
 - that the agent's `PATCH /admin/users/agent-user` body, with `admin: false` and no `login_name` or `source_id`,
   is accepted;
+- that the limit read-back reads the `user` columns `max_repo_creation`, `allow_create_organization` and `is_admin`
+  (the names are from Forgejo 17.0.2's source), and that the three refusals carry the messages above: the scope
+  refusal for `POST /user/repos` and `POST /orgs/home/repos`, and the agent's name for `POST /orgs`;
 - that the scopes `write:repository,write:issue,read:user` are enough for `fj` and the agent's work;
 - that the protection bodies' extra empty `push_whitelist_usernames`, `merge_whitelist_usernames` and
   `whitelist_usernames` fields, and `required_approvals: 0`, are accepted as sent; the record's bodies omit them;
