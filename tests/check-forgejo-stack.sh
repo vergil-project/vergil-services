@@ -58,6 +58,15 @@ t_expect_eq "$(q '.services.postgres.volumes | join(",")')" "/srv/services/postg
 t_expect_eq "$(q '.services.forgejo.environment.GITEA_APP_INI')" "/etc/forgejo/app.ini" "Forgejo reads /etc/forgejo/app.ini"
 t_expect_eq "$(q '.services[].privileged // false' | grep -c true)" "0" "no service is privileged"
 
+# --- the subnets: pinned, from the variables lib/forgejo.sh writes from lib/config.sh (#30) ---
+# nerdctl hands out subnets in creation order, so each network pins its own; the firewall's
+# FORGE_INTERNAL_NET and the pinned value come from the one definition, checked in check-template.sh.
+t_expect_eq "$(q '.networks | keys | sort | join(",")')" "forge-front,forge-internal" "the stack defines exactly forge-front and forge-internal"
+t_expect_eq "$(q '.networks.forge-internal.ipam.config[0].subnet')" '${FORGE_INTERNAL_NET:?FORGE_INTERNAL_NET is set by lib/forgejo.sh}' "forge-internal pins its subnet to FORGE_INTERNAL_NET"
+t_expect_eq "$(q '.networks.forge-front.ipam.config[0].subnet')" '${FORGE_FRONT_NET:?FORGE_FRONT_NET is set by lib/forgejo.sh}' "forge-front pins its subnet to FORGE_FRONT_NET"
+t_expect_eq "$(q '[.networks[] | .ipam.config | length] | join(",")')" "1,1" "each network pins exactly one subnet"
+t_expect_eq "$(grep -cE '10\.4\.[0-9]+\.[0-9]+' "${C}")" "0" "compose.yaml holds no literal subnet"
+
 # --- Postgres: the password only from db_password, no trust (GHSA-397w-phmh-m6xx, GHSA-jpc6-h44q-8wfc) ---
 t_expect_eq "$(q '.services.postgres.environment.POSTGRES_PASSWORD_FILE')" "/run/secrets/db_password" "Postgres reads its password through POSTGRES_PASSWORD_FILE from db_password"
 t_expect_eq "$(q '.services.postgres.environment | keys | map(select(test("PASSWORD$"))) | length')" "0" "Postgres has no POSTGRES_PASSWORD value"

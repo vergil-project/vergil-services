@@ -166,8 +166,8 @@ _rt_stack_up() {
     rc=1
   fi
   if [ "${rc}" -eq 0 ]; then
-    printf 'FORGEJO_IMAGE=%s\nPOSTGRES_IMAGE=%s\nFORGE_PORT=%s\nSERVICES_ADDRESS=127.0.0.1\n' \
-      "${FORGEJO_IMAGE}" "${POSTGRES_IMAGE}" "${FORGE_PORT}" >"${env_file}" || rc=1
+    printf 'FORGEJO_IMAGE=%s\nPOSTGRES_IMAGE=%s\nFORGE_PORT=%s\nSERVICES_ADDRESS=127.0.0.1\nFORGE_INTERNAL_NET=%s\nFORGE_FRONT_NET=%s\n' \
+      "${FORGEJO_IMAGE}" "${POSTGRES_IMAGE}" "${FORGE_PORT}" "${FORGE_INTERNAL_NET}" "${FORGE_FRONT_NET}" >"${env_file}" || rc=1
   fi
   if [ "${rc}" -eq 0 ]; then
     limactl shell "${name}" -- sudo mkdir -p "${dir}" || { err "cannot make ${dir} inside the throwaway VM ${name}"; rc=1; }

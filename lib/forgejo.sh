@@ -279,14 +279,77 @@ _vm_put() {
   limactl shell "${SERVICES_VM}" -- sudo tee "$1" <"$2" >/dev/null || { err "cannot write $1 inside the ${SERVICES_VM} VM"; return 1; }
 }
 
-# forgejo_stack_up: copy compose.yaml and compose.env (the pinned images, FORGE_PORT and
-# the services VM's address; no secret) into the VM and start the stack detached.
+# forgejo_subnets_check [--require]: exit 1 unless each forge network the VM holds is on the
+# subnet lib/config.sh defines for it (forgejo_forge-internal on FORGE_INTERNAL_NET, forgejo_forge-front
+# on FORGE_FRONT_NET), naming both values when one is not. compose.yaml pins the subnets, but
+# nerdctl creates a network only when it is absent, so a network made before the pin keeps its
+# old subnet. A network that does not exist is no mismatch, unless --require: after compose up
+# both must exist. A failed read is an error, never a pass.
+FORGE_NETWORKS=(forgejo_forge-internal forgejo_forge-front)
+forgejo_subnets_check() {
+  local require=0 py present net out
+  local -a live=()
+  case "${1:-}" in
+    "") ;;
+    --require) require=1 ;;
+    *) err "forgejo_subnets_check takes no argument or --require, not '$1'"; return 1 ;;
+  esac
+  py="$(services_python)" || return 1
+  present="$(limactl shell "${SERVICES_VM}" -- sudo nerdctl network ls --format '{{.Name}}')" \
+    || { err "nerdctl network ls failed in the ${SERVICES_VM} VM"; return 1; }
+  for net in "${FORGE_NETWORKS[@]}"; do
+    if grep -qxF -- "${net}" <<<"${present}"; then
+      live+=("${net}")
+    elif [ "${require}" = 1 ]; then
+      err "the forge network ${net} does not exist in the ${SERVICES_VM} VM after nerdctl compose up"
+      return 1
+    fi
+  done
+  [ "${#live[@]}" -gt 0 ] || return 0
+  out="$(limactl shell "${SERVICES_VM}" -- sudo nerdctl network inspect "${live[@]}")" \
+    || { err "nerdctl network inspect ${live[*]} failed in the ${SERVICES_VM} VM"; return 1; }
+  printf '%s\n' "${out}" | "${py}" -I -c '
+import json, sys
+
+defined = {
+    "forgejo_forge-internal": ("FORGE_INTERNAL_NET", sys.argv[1]),
+    "forgejo_forge-front": ("FORGE_FRONT_NET", sys.argv[2]),
+}
+try:
+    records = json.load(sys.stdin)
+except ValueError as exc:
+    print(f"services: cannot read nerdctl network inspect output: {exc!r}", file=sys.stderr)
+    sys.exit(1)
+by_name = {str(r.get("Name")): r for r in records}
+bad = 0
+for name in sys.argv[3:]:
+    label, want = defined[name]
+    net = by_name.get(name)
+    if net is None:
+        print(f"services: nerdctl network inspect returned no record for {name}", file=sys.stderr)
+        sys.exit(1)
+    configs = (net.get("IPAM") or {}).get("Config") or []
+    live = [c.get("Subnet", "") for c in configs]
+    if live != [want]:
+        shown = ", ".join(live) or "no subnet"
+        print(f"services: the forge network {name} is on {shown} in the VM, but {label} in lib/config.sh is {want}; nerdctl creates a network only when it is absent, so bin/services rebuild (docs/operating.md) must create it again on the defined subnet", file=sys.stderr)
+        bad = 1
+sys.exit(bad)
+' "${FORGE_INTERNAL_NET}" "${FORGE_FRONT_NET}" "${live[@]}"
+}
+
+# forgejo_stack_up: copy compose.yaml and compose.env (the pinned images, FORGE_PORT, the
+# services VM's address and the forge subnets; no secret) into the VM and start the stack
+# detached. Refuses, before it starts anything, a forge network whose live subnet is not the
+# defined one.
 forgejo_stack_up() {
   local env_file
   forgejo_versions_load || return 1
+  forgejo_subnets_check || return 1
   env_file="$(mktemp "${TMPDIR:-/tmp}/services-compose.XXXXXX")" || { err "cannot create a temporary file"; return 1; }
-  printf 'FORGEJO_IMAGE=%s\nPOSTGRES_IMAGE=%s\nFORGE_PORT=%s\nSERVICES_ADDRESS=%s\n' \
-    "${FORGEJO_IMAGE}" "${POSTGRES_IMAGE}" "${FORGE_PORT}" "${SERVICES_ADDRESS}" >"${env_file}"
+  printf 'FORGEJO_IMAGE=%s\nPOSTGRES_IMAGE=%s\nFORGE_PORT=%s\nSERVICES_ADDRESS=%s\nFORGE_INTERNAL_NET=%s\nFORGE_FRONT_NET=%s\n' \
+    "${FORGEJO_IMAGE}" "${POSTGRES_IMAGE}" "${FORGE_PORT}" "${SERVICES_ADDRESS}" \
+    "${FORGE_INTERNAL_NET}" "${FORGE_FRONT_NET}" >"${env_file}"
   limactl shell "${SERVICES_VM}" -- sudo mkdir -p "${FORGEJO_STACK_DIR}" || { rm -f "${env_file}"; err "cannot make ${FORGEJO_STACK_DIR} inside the ${SERVICES_VM} VM"; return 1; }
   if ! _vm_put "${FORGEJO_STACK_DIR}/compose.yaml" "${SERVICES_ROOT}/services/forgejo/compose.yaml" \
     || ! _vm_put "${FORGEJO_STACK_DIR}/compose.env" "${env_file}"; then
@@ -295,6 +358,7 @@ forgejo_stack_up() {
   fi
   rm -f "${env_file}"
   _compose up -d || { err "nerdctl compose up failed"; return 1; }
+  forgejo_subnets_check --require || { err "the stack is up, but its forge networks are not on the defined subnets"; return 1; }
 }
 
 # forgejo_stack_down: stop the stack cleanly (its containers stay, its data is untouched)

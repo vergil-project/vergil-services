@@ -144,7 +144,7 @@ fi
 if [ "$(lineof 'jump forge_dnat')" -lt "$(lineof 'ip daddr 127.0.0.53')" ]; then t_pass "the DNS accepts come after the fragment and before the drops"; else t_fail "the DNS accepts come after the fragment and before the drops"; fi
 t_expect_eq "$(grep -c '127.0.0.0/8' "${N}")" "1" "the private ranges include the loopback range"
 t_expect_eq "$(grep -c '192.168.0.0/16' "${N}")" "1" "the private ranges include the shared network and host.lima.internal"
-t_expect_eq "$(grep -c '10.4.0.0/16' "${N}")" "1" "the container subnets are named"
+t_expect_eq "$(grep -c '@@SERVICES_NETS@@' "${N}")" "1" "the container subnets are named once, by the placeholder config.sh's SERVICES_NETS fills (check-template.sh checks the rendered value)"
 t_expect_eq "$(grep -c '^meta nfproto ipv6 counter drop$' "${J}")" "1" "job_out drops IPv6"
 
 # --- runner_register: the forge-side registration, the secret on stdin and never in argv ---
