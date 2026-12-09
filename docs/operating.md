@@ -288,7 +288,7 @@ has "forward: DNAT hairpin from internal dropped" "ip saddr 10\.4\.1\.0/24 ct st
 has "forward: outside into internal dropped" "ip daddr 10\.4\.1\.0/24 ip saddr != 10\.4\.1\.0/24 ${NEW} counter packets [0-9]+ bytes [0-9]+ drop" "${fwd}"
 has "forward: IPv6 dropped" "meta nfproto ipv6 counter packets [0-9]+ bytes [0-9]+ drop" "${fwd}"
 has "input: internal to the VM itself dropped" "ip saddr 10\.4\.1\.0/24 fib daddr type local ${NEW} counter packets [0-9]+ bytes [0-9]+ drop" "${inp}"
-has "input: IPv6 from a bridge dropped" 'iifname != \{ "?eth0"?, "?lo"? \} meta nfproto ipv6 counter' "${inp}"
+has "input: IPv6 from a bridge dropped" 'iifname != \{ ("?lo"?, "?eth0"?|"?eth0"?, "?lo"?) \} meta nfproto ipv6 counter' "${inp}"
 a="$(grep -n 'ip saddr 10\.4\.1\.0/24 ct status dnat' <<<"${fwd}" | head -1 | cut -d: -f1)"
 b="$(grep -n 'jump forge_dnat' <<<"${fwd}" | head -1 | cut -d: -f1)"
 c="$(grep -n 'ip daddr 10\.4\.1\.0/24 ip saddr !=' <<<"${fwd}" | head -1 | cut -d: -f1)"
@@ -298,7 +298,7 @@ has "chain job_out is present" 'chain job_out' "$(vm sudo nft list table inet se
 last="$(grep -v '^[[:space:]]*}' <<<"${fwd}" | tail -n 1)"
 has "forward ends with the default drop of new connections from the shared interface" 'iifname "?eth0"? ct state new counter packets [0-9]+ bytes [0-9]+ drop' "${last}"
 nets="$(vm sudo nerdctl network ls --format '{{.Name}}' | sort | paste -sd' ' -)"
-[ "${nets}" = "bridge forgejo_forge-front forgejo_forge-internal" ] && ok "nerdctl lists only the expected networks" || bad "nerdctl networks: ${nets}"
+[ "${nets}" = "bridge forgejo_forge-front forgejo_forge-internal host none" ] && ok "nerdctl lists only the expected networks" || bad "nerdctl networks: ${nets}"
 if vm test -e /etc/cni/net.d/87-podman-bridge.conflist; then bad "the root podman bridge config is present"; else ok "the root podman bridge config is absent"; fi
 
 echo "== the internal network: the control, then every probe must time out (exit 124)"
@@ -379,8 +379,8 @@ internal bridge gateway (`10.4.1.1:22`). Each must time out.
 
 ### Checking the container networks live
 
-`bin/services status` exits 1 and names any network `nerdctl` lists besides `bridge`, `forgejo_forge-front` and
-`forgejo_forge-internal`. The template removes the podman package's default root network config, which the
+`bin/services status` exits 1 and names any network `nerdctl` lists besides `bridge`, `forgejo_forge-front`,
+`forgejo_forge-internal`, `host` and `none`. The template removes the podman package's default root network config, which the
 rootless job runtime does not use, and `forward` ends in a default drop of every new connection arriving on the
 shared interface, after the forge port's DNAT exception. After a rebuild, the services host session runs this
 on the Mac; it is also part of the after-restart check above.
@@ -388,7 +388,7 @@ on the Mac; it is also part of the after-restart check above.
 ```sh
 VM=services
 vm() { limactl shell "${VM}" -- "$@"; }
-vm sudo nerdctl network ls --format '{{.Name}}'                 # bridge, forgejo_forge-front, forgejo_forge-internal only
+vm sudo nerdctl network ls --format '{{.Name}}'                 # bridge, forgejo_forge-front, forgejo_forge-internal, host, none only
 vm test -e /etc/cni/net.d/87-podman-bridge.conflist; echo "root podman config present: exit $? (1 = absent)"
 vm sudo nft list chain inet services_fw forward | tail -n 3  # the last rule: iifname "eth0" ct state new counter ... drop
 curl -fsS http://127.0.0.1:3300/api/healthz; echo               # the forge, from the Mac
@@ -396,7 +396,7 @@ vm sudo -u runner env XDG_RUNTIME_DIR=/run/user/2000 podman run --rm docker.io/l
 bin/services status; echo "status exit $?"
 ```
 
-Expected: three network names; exit 1; the forward chain's last rule is the `eth0` default drop with its counter;
+Expected: five network names (`bridge`, `forgejo_forge-front`, `forgejo_forge-internal`, `host`, `none`); exit 1; the forward chain's last rule is the `eth0` default drop with its counter;
 the health check prints the JSON with the database `pass`; the rootless run exits 0 (it needs the internet, which
 `job_out` allows); `status` exits 0. From another VM on `user-v2`, `curl http://<services address>:3300/api/healthz`
 still answers, and any other port of the VM times out.

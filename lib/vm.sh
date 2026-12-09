@@ -343,10 +343,11 @@ cmd_rebuild() {
   cmd_up
 }
 
-# _networks_check: nerdctl lists only the container networks the stack uses (its own `bridge`
-# and the compose project's two). Any other, such as a default bridge a package installs, lies
-# outside the ranges the packet filter names. Exit 1, naming each such network.
-EXPECTED_NETWORKS="bridge forgejo_forge-front forgejo_forge-internal"
+# _networks_check: nerdctl lists the container networks the stack uses (its own `bridge` and the
+# compose project's two), and always its built-in `host` and `none`, which have no CNI config. Any
+# other, such as a default bridge a package installs, lies outside the ranges the packet filter
+# names. Exit 1, naming each such network.
+EXPECTED_NETWORKS="bridge forgejo_forge-front forgejo_forge-internal host none"
 _networks_check() {
   local networks name known bad=0
   networks="$(limactl shell "${SERVICES_VM}" -- sudo nerdctl network ls --format '{{.Name}}')" || { err "nerdctl network ls failed"; return 1; }
