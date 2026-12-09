@@ -61,9 +61,12 @@ portForwards:
     ignore: true
 
 provision:
-  # The packet filter is the network boundary (FIREWALL): one nftables ruleset loaded at
-  # boot by nftables.service, in place of Ubuntu's default file that starts with a
-  # flush of the whole ruleset, and before containerd starts.
+  # The packet filter is the network boundary (FIREWALL): one nftables ruleset, loaded at every
+  # boot by its own unit, services-firewall.service, before containerd starts. The unit
+  # replaces only `table inet services_fw` (nft -f /etc/services.nft) and never flushes the
+  # ruleset: containerd's CNI rules (NAT, isolation) and Lima's LIMADNS chain are installed
+  # after it and must survive. Ubuntu's nftables.service is masked, since its stop flushes the
+  # whole ruleset, and nothing here restarts or stops it.
   - mode: system
     script: |
       #!/usr/bin/env bash
@@ -121,6 +124,10 @@ provision:
           # this comes before the exception below, which would let it through.
           ip saddr $FORGE_INTERNAL_NET ct status dnat ct state new,invalid counter drop
           jump forge_dnat
+          # Nothing from outside the internal network opens a connection into it, whatever CNI
+          # installs (its isolation chains are lost whenever the ruleset is reloaded): the one
+          # exception, the DNATed forge port, is the fragment's, evaluated just above.
+          ip daddr $FORGE_INTERNAL_NET ip saddr != $FORGE_INTERNAL_NET ct state new,invalid counter drop
           iifname $SHARED_IF ip daddr @svc_nets counter drop
           iifname $SHARED_IF meta nfproto ipv6 counter drop
           # No IPv6 is forwarded from any bridge; the stack has none.
@@ -144,16 +151,39 @@ provision:
         }
       }
       NFT
+      # Ubuntu's stock /etc/nftables.conf begins by wiping the whole ruleset: this one only
+      # includes the services ruleset, so nothing that loads it can wipe another table.
       printf 'include "/etc/services.nft"\n' > /etc/nftables.conf
+      cat > /etc/systemd/system/services-firewall.service <<'UNIT'
+      [Unit]
+      Description=Services VM packet filter (table inet services_fw only)
+      DefaultDependencies=no
+      Wants=network-pre.target
+      Before=network-pre.target containerd.service
+      After=local-fs.target
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/sbin/nft -f /etc/services.nft
+      ExecReload=/usr/sbin/nft -f /etc/services.nft
+
+      [Install]
+      WantedBy=sysinit.target
+      UNIT
       mkdir -p /etc/systemd/system/containerd.service.d
       cat > /etc/systemd/system/containerd.service.d/10-services-firewall.conf <<'UNIT'
       [Unit]
-      After=nftables.service
-      Wants=nftables.service
+      After=services-firewall.service
+      Wants=services-firewall.service
+
+      [Service]
+      ExecStartPre=/usr/sbin/nft list table inet services_fw
       UNIT
       systemctl daemon-reload
-      systemctl enable nftables.service
-      systemctl restart nftables.service
+      systemctl mask nftables.service
+      systemctl enable services-firewall.service
+      systemctl start services-firewall.service
 
   # RUNNER_RUNTIME: the job runtime, rootless Podman under its own user, uid 2000 (JOB_UID in
   # the ruleset above), separate from the rootful containerd that runs Forgejo and Postgres:

@@ -84,6 +84,7 @@ CREATED=(
   "d ${V[3]} lib/runner.sh RUNNER_CONFIG_DIR"
   "f ${V[4]} lib/runner.sh RUNNER_UNIT_FILE"
   "f /etc/services.nft lima/services.yaml"
+  "f /etc/systemd/system/services-firewall.service lima/services.yaml"
   "d /etc/systemd/system/containerd.service.d lima/services.yaml"
   "f /etc/systemd/system/containerd.service.d/10-services-firewall.conf lima/services.yaml"
   "d /var/lib/runner lima/services.yaml"
