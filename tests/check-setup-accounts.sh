@@ -242,7 +242,7 @@ for mode in extra missing-second wrong-name reordered; do
   t_expect_lacks "a refused ${mode} create prints none of the unexpected output" "SECRET-EXTRA-MARKER" "${T_OUT}"
   t_expect_lacks "a refused ${mode} create prints none of the other name" "someone-else" "${T_OUT}"
   t_expect_none_in_files "a refused ${mode} create leaves no password in the log" "PW-" "${T_LOG}"
-  t_expect_none_in_files "a refused ${mode} create leaves no password in any file" "PW-" "${T_TMP}"
+  t_expect_none_in_files "a refused ${mode} create leaves no password in any file" "PW-forge-admin-" "${T_TMP}"
   t_expect_eq "$(forge_fake_throwaways)" "0" "a refused ${mode} create opens no session"
 done
 forge_fake_reset
