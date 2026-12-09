@@ -101,6 +101,11 @@ t_expect_eq "$(grep -c '^define FORGE_PORT = 3300$' "${N}")" "1" "the ruleset's 
 t_expect_eq "$(grep -c '^define SHARED_ADDR = 192.168.104.1 ' "${N}")" "1" "the ruleset's SHARED_ADDR is SERVICES_ADDRESS"
 t_expect_eq "$(grep -c '^define JOB_UID = 2000 ' "${N}")" "1" "the job runtime's uid is 2000"
 
+# the podman package's default root network config: the rootless job runtime does not use it (its
+# networks are its own, under uid 2000), so the template removes it after installing the package.
+t_expect_eq "$(grep -c '^rm -f /etc/cni/net.d/87-podman-bridge.conflist$' "${P}")" "1" "the template removes the root podman bridge's CNI config"
+if [ "$(grep -n '^apt-get install -y podman' "${P}" | head -1 | cut -d: -f1)" -lt "$(grep -n '^rm -f /etc/cni/net.d/87-podman-bridge.conflist$' "${P}" | head -1 | cut -d: -f1)" ]; then t_pass "the config is removed after the package that installs it"; else t_fail "the config is removed after the package that installs it"; fi
+
 # input: the shared interface ends in a drop; only the forge port and Lima's management path
 t_expect_eq "$(chain input | grep -c 'iifname $SHARED_IF jump shared_in')" "1" "the input chain sends the shared interface to shared_in"
 t_expect_eq "$(chain shared_in | grep -v '^[[:space:]]*#' | grep -v '^[[:space:]]*$' | tail -1 | grep -c 'drop')" "1" "the shared-interface input chain ends in a drop"
@@ -147,6 +152,13 @@ t_expect_eq "$(grep -c '^iifname $SHARED_IF meta nfproto ipv6 counter drop$' "${
 fline() { grep -nF -- "$1" "${F}" | head -n 1 | cut -d: -f1; }
 if [ "$(fline 'ip saddr $FORGE_INTERNAL_NET ct status dnat')" -lt "$(fline 'jump forge_dnat')" ] && [ "$(fline 'ip daddr != $FORGE_INTERNAL_NET')" -lt "$(fline 'jump forge_dnat')" ]; then t_pass "the internal network's drops are evaluated before the DNAT exception, which would accept its hairpin to the forge port"; else t_fail "the internal network's drops are evaluated before the DNAT exception" "$(cat "${F}")"; fi
 if [ "$(fline 'ip daddr $FORGE_INTERNAL_NET ip saddr !=')" -gt "$(fline 'jump forge_dnat')" ]; then t_pass "the drop into the internal network comes after the DNAT exception, which accepts the forge port first"; else t_fail "the drop into the internal network comes after the DNAT exception" "$(cat "${F}")"; fi
+# forward: nothing new arrives from the shared interface by default, so a bridge that no rule names
+# (a CNI network added later) is covered too. The forge port's DNAT is accepted earlier, by the fragment,
+# so this drop is the last rule of the chain, after every rule above and the IPv6 drops.
+t_expect_eq "$(grep -c '^iifname $SHARED_IF ct state new counter drop$' "${F}")" "1" "forward drops every new connection arriving on the shared interface, whatever the destination"
+t_expect_eq "$(tail -n 1 "${F}")" 'iifname $SHARED_IF ct state new counter drop' "the default drop is the last rule of forward, after the internal drops, the DNAT exception and the IPv6 drops"
+if [ "$(fline 'jump forge_dnat')" -lt "$(fline 'iifname $SHARED_IF ct state new counter drop')" ]; then t_pass "the DNAT exception is evaluated before the default drop"; else t_fail "the DNAT exception is evaluated before the default drop" "$(cat "${F}")"; fi
+t_expect_eq "$(grep -c 'iifname $SHARED_IF ct state new counter drop' "${N}")" "1" "the default drop is written once in the ruleset"
 t_expect_eq "$( (chain forge_dnat; chain shared_in; chain job_out; chain output) | grep -c 'FORGE_INTERNAL_NET')" "0" "no other chain names the internal subnet"
 t_expect_eq "$(chain output | grep -c 'meta skuid $JOB_UID jump job_out')" "1" "the output chain sends meta skuid 2000 to job_out"
 t_expect_eq "$(chain job_out | grep -c 'jump forge_dnat')" "1" "job_out has the same single exception, through the fragment"

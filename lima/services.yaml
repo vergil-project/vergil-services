@@ -132,6 +132,11 @@ provision:
           iifname $SHARED_IF meta nfproto ipv6 counter drop
           # No IPv6 is forwarded from any bridge; the stack has none.
           meta nfproto ipv6 counter drop
+          # Nothing new arrives from the shared interface by default, so a container network that no
+          # rule above names (a bridge added later) is covered too. The forge port's DNAT, the one
+          # connection that may arrive, is let through by forge_dnat above; replies are not new.
+          # Keep this the last rule of the chain.
+          iifname $SHARED_IF ct state new counter drop
         }
 
         chain output {
@@ -198,6 +203,11 @@ provision:
       export DEBIAN_FRONTEND=noninteractive
       apt-get update
       apt-get install -y podman slirp4netns uidmap
+      # The package installs a default root network config into the CNI directory nerdctl reads.
+      # The job runtime is rootless and keeps its own networks under uid 2000, so nothing uses it:
+      # remove it, so nerdctl lists only the stack's networks. dpkg does not restore a removed
+      # conffile on an upgrade.
+      rm -f /etc/cni/net.d/87-podman-bridge.conflist
       id runner >/dev/null 2>&1 || useradd --system --create-home --home-dir /var/lib/runner --shell /usr/sbin/nologin --uid 2000 --user-group runner
       { grep -q '^runner:' /etc/subuid && grep -q '^runner:' /etc/subgid; } 2>/dev/null || usermod --add-subuids 200000-265535 --add-subgids 200000-265535 runner
       loginctl enable-linger runner

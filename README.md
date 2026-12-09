@@ -625,7 +625,9 @@ The VM's packet filter is the network boundary: one nftables ruleset, in the tem
 containerd, by its own `services-firewall.service`, which replaces only its own table and flushes nothing (Ubuntu's
 `nftables.service` is masked, so a restart keeps CNI's and Lima's rules). On the shared interface it accepts only TCP
 `FORGE_PORT` and Lima's own management path (keyed by its source address), and it forwards nothing from the
-shared interface into a container subnet except a connection DNATed to Forgejo's published port.
+shared interface into a container subnet except a connection DNATed to Forgejo's published port. The last rule of
+`forward` drops every new connection arriving on the shared interface, so a container network the ruleset does not
+name is covered by default. `bin/services status` fails if `nerdctl` lists a network besides the stack's three.
 
 The `forward` chain also keeps the stack's internal container network (`forgejo_forge-internal`, Forgejo and
 Postgres only, `10.4.1.0/24`, defined once as `FORGE_INTERNAL_NET`) to itself: a new connection from it to any

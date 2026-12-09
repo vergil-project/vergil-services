@@ -345,7 +345,7 @@ case "${1:-}" in
         [ -e "${T_STATE}/appini" ] || [ -e "${T_VM}/srv/services/forgejo/conf/app.ini" ]
         ;;
       "sudo nerdctl ps -q") cat "${T_STATE}/ps" 2>/dev/null; exit 0 ;;
-      "sudo nerdctl network ls --format {{.Name}}") echo bridge ;;
+      "sudo nerdctl network ls --format {{.Name}}") if [ -e "${T_STATE}/networks" ]; then cat "${T_STATE}/networks"; else echo bridge; fi ;;
       "sudo nerdctl network inspect "*) cat "${T_STATE}/network-inspect.json" ;;
       "sudo nerdctl inspect "*) cat "${T_STATE}/inspect.json" ;;
       "sudo nerdctl exec forgejo forgejo --version") cat "${T_STATE}/forgejo_version" ;;

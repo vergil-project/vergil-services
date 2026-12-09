@@ -343,6 +343,21 @@ cmd_rebuild() {
   cmd_up
 }
 
+# _networks_check: nerdctl lists only the container networks the stack uses (its own `bridge`
+# and the compose project's two). Any other, such as a default bridge a package installs, lies
+# outside the ranges the packet filter names. Exit 1, naming each such network.
+EXPECTED_NETWORKS="bridge forgejo_forge-front forgejo_forge-internal"
+_networks_check() {
+  local networks name known bad=0
+  networks="$(limactl shell "${SERVICES_VM}" -- sudo nerdctl network ls --format '{{.Name}}')" || { err "nerdctl network ls failed"; return 1; }
+  while IFS= read -r name; do
+    [ -n "${name}" ] || continue
+    case " ${EXPECTED_NETWORKS} " in *" ${name} "*) known=1 ;; *) known=0 ;; esac
+    if [ "${known}" = 0 ]; then err "unexpected network: ${name} (expected: ${EXPECTED_NETWORKS})"; bad=1; fi
+  done <<<"${networks}"
+  return "${bad}"
+}
+
 # _stack_status: each container network's subnet and each service container's address,
 # read from nerdctl in the VM. D1 records them for V1 and V2.
 _stack_status() {
@@ -409,6 +424,7 @@ cmd_status() {
     case "${rc}" in
       0)
         forward_check || problems=1
+        _networks_check || problems=1
         _stack_status || problems=1
         ;;
       1) echo "stack: no ${APP_INI} yet; run bin/services bootstrap" ;;

@@ -93,7 +93,14 @@ CREATED=(
 # CHANGED: stock files the template edits in place. They must be in the stock image.
 CHANGED=(/etc/nftables.conf /etc/fstab /etc/hosts /etc/subuid /etc/subgid)
 
+# REMOVED: files the template deletes after a package installs them. Nothing is created there.
+REMOVED=(/etc/cni/net.d/87-podman-bridge.conflist)
+
 covered=()
+for path in "${REMOVED[@]}"; do
+  if grep -qF -- "rm -f ${path}" "${TPL}"; then t_pass "${path} is removed by the template"; else t_fail "${path} is not removed by the template; the table here is stale"; fi
+  covered+=("${path}")
+done
 for entry in "${CREATED[@]}"; do
   read -r kind path src _ <<<"${entry}"
   problem="$(guest_path_problem "${kind}" "${path}")"
