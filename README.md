@@ -357,11 +357,16 @@ succeeds.
 
 ### What the CLI does with them
 
-**Setup (`setup-accounts`).** Each run first deletes any throwaway administrator an earlier run left, then:
+**Setup (`setup-accounts`).** Each run first deletes any throwaway administrator an earlier run left, when another
+administrator exists. An earlier throwaway that is the last administrator waits, since the forge refuses to delete
+the last administrator, and is deleted once `forge-admin` exists. Then:
 
-- creates `FORGE_HUMAN_USER` (`pmoore`), `FORGE_ADMIN_USER` (`forge-admin`, a site administrator for the web UI
-  only; no call uses its token) and `FORGE_AGENT_USER` (`agent-user`). The human and admin accounts get a
-  generated password, printed once; the agent's is dropped, since it authenticates by token alone;
+- creates `FORGE_ADMIN_USER` (`forge-admin`, a site administrator for the web UI only; no call uses its token)
+  first, with `forgejo admin user create --admin`, which needs no token, and deletes any deferred throwaway. An
+  existing `forge-admin` that is not an administrator is an error;
+- opens the run's own throwaway administrator, for the API calls only, and creates `FORGE_HUMAN_USER` (`pmoore`)
+  and `FORGE_AGENT_USER` (`agent-user`). The human and admin accounts get a generated password, printed once; the
+  agent's is dropped, since it authenticates by token alone;
 - creates the organization `FORGE_ORG` owned by the human account, private, and refuses an existing one that is
   not private;
 - creates the team `FORGE_RELEASE_TEAM` (member: the human account) and the team `FORGE_AGENTS_TEAM` (member:
@@ -439,9 +444,12 @@ until `rotate-agent-token` runs.
 **Not yet confirmed live.** Each item is one that D1 must confirm on the live forge. Until then the commands carry
 these as the record's untested assumptions:
 
-- the flags `--random-password-length` and `--must-change-password=false`, and the exact
-  `generated random password is '...'` output line the CLI reads;
-- the `forgejo admin user list` table header (`ID` and `Username`), which the leftover sweep reads;
+- the flags `--random-password-length` and `--must-change-password=false`, and the output the CLI reads from
+  `forgejo admin user create --random-password`: exactly two lines, the generated password line
+  (`generated random password is '...'`), then the `New user '<name>' has been successfully created!` line. This
+  is the output of Forgejo 17.0.2's source; the live forge printed something else, and a rerun is the check;
+- the `forgejo admin user list` table, with the header `ID Username Email IsActive IsAdmin 2FA`, which the leftover
+  sweep reads (also from Forgejo 17.0.2's source);
 - that `DELETE /users/agent-user/tokens/{id}` returns 204 with a throwaway administrator's generated password as
   basic auth plus `Sudo: agent-user` (the record tested the password path with `forge-admin` only);
 - that the agent's `PATCH /admin/users/agent-user` body, with `admin: false` and no `login_name` or `source_id`,
