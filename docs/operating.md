@@ -204,7 +204,7 @@ Watching for new point releases is manual in this epic; the architecture roadmap
 `upgrade` applies whatever `versions.env` pins, for a patch release and for a major upgrade alike. It takes a
 pre-upgrade backup first and stops if the backup or its verify fails, leaving the VM stopped so nothing
 starts on the new images before a good snapshot exists. It then starts the stack on the pinned images and
-reads the running Forgejo version and each running image's reference, tag and digest. It exits 1, naming both
+reads the running Forgejo version (the release name on its `forgejo --version` line) and each running container's image reference (`Config.Image`, with its tag and digest). It exits 1, naming both
 values and the snapshot it took, if either differs from the pins. On success it records the upgrade in the
 pre-upgrade snapshot's `status`, which releases that snapshot to retention. It changes no pin itself.
 

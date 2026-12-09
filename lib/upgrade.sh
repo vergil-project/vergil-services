@@ -12,17 +12,24 @@ _pinned_forgejo_version() {
   printf '%s\n' "${tag%%-*}"
 }
 
-# _running_forgejo_version: the version `forgejo --version` reports inside the container.
+# _running_forgejo_version: the version `forgejo --version` reports inside the container. The
+# pinned binary prints, on its first line, urfave/cli's `<Name> version <Version>` with Forgejo's
+# version and build details, for example:
+#   forgejo version 17.0.2+gitea-1.22.0 (release name 17.0.2) built with go1.24 : bindata, sqlite ...
+# The version is the release name (X.Y.Z, digits only), not the gitea build string. Any other
+# first line, including the capital-F `Forgejo version` of older builds, fails loudly.
 _running_forgejo_version() {
-  local out version
+  local out first version
   out="$(forgejo_exec --version)" || { err "forgejo --version failed inside the ${FORGEJO_CONTAINER} container"; return 1; }
-  version="$(printf '%s\n' "${out}" | sed -n 's/^Forgejo version \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n 1)"
+  first="$(printf '%s\n' "${out}" | head -n 1)"
+  version="$(printf '%s\n' "${first}" | sed -n 's/^forgejo version [^ ][^ ]* (release name \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)).*/\1/p')"
   [ -n "${version}" ] || { err "cannot read a version from forgejo --version: ${out}"; return 1; }
   printf '%s\n' "${version}"
 }
 
 # _running_images: the image reference each running container was created from, one per
-# line, from `nerdctl inspect` on every running container.
+# line, from `nerdctl inspect` on every running container. That is Config.Image, the full
+# reference with its digest; the top-level Image of nerdctl inspect is only the content digest.
 _running_images() {
   local ids py inspect
   py="$(services_python)" || return 1
@@ -40,17 +47,18 @@ except ValueError as exc:
     print(f"services: cannot read the nerdctl inspect output: {exc}", file=sys.stderr)
     sys.exit(1)
 for ctr in containers:
-    image = ctr.get("Image")
+    config = ctr.get("Config") if isinstance(ctr, dict) else None
+    image = config.get("Image") if isinstance(config, dict) else None
     if not isinstance(image, str) or not image:
-        print("services: a running container reports no image", file=sys.stderr)
+        print("services: a running container reports no Config.Image reference", file=sys.stderr)
         sys.exit(1)
     print(image)
 '
 }
 
 # _upgrade_check <snapshot name>: exit 1, naming both values and the snapshot taken first,
-# unless the running Forgejo version and each running image (the tag and its content digest)
-# are what versions.env pins. A pinned image with no running container is a mismatch too.
+# unless the running Forgejo version and each running image reference (Config.Image: its tag and
+# content digest, matched in full) are what versions.env pins. A pinned image with no running container is a mismatch too.
 _upgrade_check() {
   local snapshot="$1" want got images pin repo image found
   want="$(_pinned_forgejo_version)"
