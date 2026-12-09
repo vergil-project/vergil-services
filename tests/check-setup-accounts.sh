@@ -86,7 +86,12 @@ t_expect_eq "$(grep -c 'PUT /teams/' "${T_LOG}" || true)" "2" "two team membersh
 t_expect_test "the human account holds nothing but organization ownership and the release team" -z "$(grep -F 'pmoore' "${T_LOG}" | grep -v -e 'admin user create' -e 'GET /users/pmoore ' -e 'POST /admin/users/pmoore/orgs' -e "PUT /teams/${release_id}/members/pmoore" || true)"
 
 t_expect_eq "$(grep -ciE 'curl [A-Z]+ [^ ]*(actions|permissions)' "${T_LOG}" || true)" "0" "no call sets the Actions job token's permissions"
-t_expect_eq "$(count 'max_repo_creation')" "1" "one repository limit is set, and it is the agent's"
+t_expect_eq "$(count '"max_repo_creation":')" "1" "one repository limit is set, and it is the agent's"
+t_expect_eq "$(count 'forgejo_db_query stdin')" "2" "the agent's limits are read back from the database before and after the PATCH"
+t_expect_holds "the first run says the agent's limits read back" "the account agent-user's limits read back: max_repo_creation 0, allow_create_organization false, is_admin false" "${T_OUT}"
+t_expect_holds "the first run passes the personal-repository scope check" "passed: scope check: the agent token cannot create a personal repository" "${T_OUT}"
+t_expect_holds "the first run passes the organization-home scope check" "passed: scope check: the agent token cannot create a repository in the organization home" "${T_OUT}"
+t_expect_holds "the first run passes the organization limit check" "passed: limit check: the agent cannot create an organization" "${T_OUT}"
 t_expect_log 'curl PATCH /admin/users/agent-user as=vrg-setup-' "the agent's limit is set through the throwaway administrator"
 t_expect_log '"max_repo_creation":0' "the agent's own repository limit is 0"
 t_expect_log '"allow_create_organization":false' "the agent may not create organizations"
@@ -138,6 +143,97 @@ t_expect_eq "$(count "curl GET /teams/${agents_id} ")" "1" "the second run reads
 t_expect_eq "$(count 'generate-access-token -u agent-user')" "0" "the second run mints no agent token"
 t_expect_eq "$(shasum -a 256 "${TOKFILE}")" "${before}" "the second run leaves the token file unchanged"
 t_expect_test "the second run prints no password" -z "$(grep 'PW-' <<<"${T_OUT}" || true)"
+
+# --- a rerun from the live state (the forge holds everything, the token file matches): it reuses
+# the token file, mints nothing, sends no PATCH, reads the limits back and runs only the checks ---
+before="$(shasum -a 256 "${TOKFILE}")"
+: >"${T_LOG}"
+setup "cmd_setup_accounts"
+t_expect_rc 0 "a rerun from the live state completes"
+t_expect_eq "$(grep -F 'admin user create --username ' "${T_LOG}" | grep -cv 'vrg-setup-' || true)" "0" "the rerun creates no named account"
+t_expect_eq "$(count 'PATCH /admin/users/agent-user')" "0" "the rerun sends no PATCH for the agent's limits"
+t_expect_eq "$(count 'generate-access-token')" "1" "the rerun mints no agent token (only the throwaway's)"
+t_expect_eq "$(shasum -a 256 "${TOKFILE}")" "${before}" "the rerun leaves the token file unchanged"
+t_expect_eq "$(count 'forgejo_db_query stdin')" "1" "the rerun reads the agent's limits back once"
+t_expect_holds "the rerun says the limits already read back" "the account agent-user already has its limits; setup sends no PATCH" "${T_OUT}"
+t_expect_holds "the rerun prints the limits' read-back" "the account agent-user's limits read back: max_repo_creation 0, allow_create_organization false, is_admin false" "${T_OUT}"
+t_expect_holds "the rerun passes the personal-repository scope check" "passed: scope check: the agent token cannot create a personal repository" "${T_OUT}"
+t_expect_holds "the rerun passes the organization-home scope check" "passed: scope check: the agent token cannot create a repository in the organization home" "${T_OUT}"
+t_expect_holds "the rerun passes the organization limit check" "passed: limit check: the agent cannot create an organization" "${T_OUT}"
+t_expect_eq "$(count 'curl POST /user/repos as=agent-user')" "1" "the rerun probes the personal repository once"
+t_expect_eq "$(count 'curl POST /orgs/home/repos as=agent-user')" "1" "the rerun probes the organization repository once"
+t_expect_eq "$(count 'curl POST /orgs as=agent-user')" "1" "the rerun probes the organization creation once"
+t_expect_eq "$(forge_fake_throwaways)" "0" "the rerun deletes its throwaway administrator"
+t_expect_test "the rerun prints no password" -z "$(grep 'PW-' <<<"${T_OUT}" || true)"
+t_expect_test "the rerun prints no token" -z "$(grep -F -- "$(<"${TOKFILE}")" <<<"${T_OUT}" || true)"
+t_expect_test "the rerun's log holds no token" -z "$(grep -F -- "$(<"${TOKFILE}")" "${T_LOG}" || true)"
+
+# --- the limit read-back: a PATCH the forge ignores, a row that cannot be read, a row of another shape,
+# and an agent name that is not a plain name each fail, and name what they cannot read ---
+forge_fake_reset
+rm -rf "${HOME}/.config/vergil/forge"
+touch "${S}/limit-ignored"
+setup "cmd_setup_accounts"
+t_expect_rc 1 "a PATCH the forge ignores fails the limit read-back"
+t_expect_holds "the read-back failure names max_repo_creation with the expected and read values" "max_repo_creation reads back as -1, expected 0" "${T_OUT}"
+t_expect_holds "the read-back failure names allow_create_organization with the expected and read values" "allow_create_organization reads back as t, expected f" "${T_OUT}"
+t_expect_test "the read-back failure names no field that reads back as set" -z "$(grep -F 'is_admin reads back' <<<"${T_OUT}" || true)"
+t_expect_eq "$(count 'generate-access-token -u agent-user')" "0" "a failed read-back mints no agent token"
+t_expect_test "no token file is written after a failed read-back" ! -e "${TOKFILE}"
+t_expect_eq "$(forge_fake_throwaways)" "0" "the throwaway is deleted after a failed read-back"
+rm -f "${S}/limit-ignored"
+
+forge_fake_reset
+rm -rf "${HOME}/.config/vergil/forge"
+touch "${S}/db-fail"
+setup "cmd_setup_accounts"
+t_expect_rc 1 "an unreadable limit row fails the setup"
+t_expect_holds "the failure names the unreadable row" "cannot read the limits of agent-user from the forge's database" "${T_OUT}"
+t_expect_eq "$(forge_fake_throwaways)" "0" "the throwaway is deleted after an unreadable row"
+rm -f "${S}/db-fail"
+
+forge_fake_reset
+rm -rf "${HOME}/.config/vergil/forge"
+touch "${S}/db-malformed"
+setup "cmd_setup_accounts"
+t_expect_rc 1 "a limit row of another shape fails the setup"
+t_expect_holds "the failure names the malformed row" "other than one row of max_repo_creation|allow_create_organization|is_admin" "${T_OUT}"
+rm -f "${S}/db-malformed"
+
+forge_fake_reset
+forge_fake_admin forge-admin
+setup "_setup_agent_limit; echo \"RC=\$?\""
+t_expect_out "RC=1" "the limit read-back exits 1 when the forge holds no agent row"
+t_expect_holds "the failure names the missing account" "the forge's database holds no account agent-user" "${T_OUT}"
+t_expect_eq "$(count 'PATCH')" "0" "no PATCH is sent for a missing account"
+
+forge_fake_reset
+setup "FORGE_AGENT_USER='agent user'; _setup_agent_limit; echo \"RC=\$?\""
+t_expect_out "RC=1" "an agent name that is not a plain name exits 1"
+t_expect_holds "the failure names the refused name" "is not a plain name; setup refuses it before any SQL" "${T_OUT}"
+t_expect_eq "$(count 'forgejo_db_query')" "0" "no SQL is sent for an agent name that is not a plain name"
+
+# --- the refusal probes: a 403 for the wrong cause fails the check that names its cause, and a 500
+# (the limit's old expectation) fails the scope check; the probe never passes for the wrong reason ---
+forge_fake_reset
+rm -rf "${HOME}/.config/vergil/forge"
+touch "${S}/limit-as-403"
+setup "cmd_setup_accounts"
+t_expect_rc 1 "a 403 with a limit message, not the scope refusal, fails the scope check"
+t_expect_holds "the failure names the personal-repository scope check" "scope check: the agent token cannot create a personal repository" "${T_OUT}"
+t_expect_holds "the failure names the message it got" "user has reached maximum limit of repositories" "${T_OUT}"
+t_expect_holds "the failure names the message it expected" "expected a message that starts with 'token does not have at least one of required scope(s)'" "${T_OUT}"
+t_expect_eq "$(forge_fake_throwaways)" "0" "the throwaway is deleted after the wrong-cause refusal"
+rm -f "${S}/limit-as-403"
+
+forge_fake_reset
+rm -rf "${HOME}/.config/vergil/forge"
+printf 'POST /user/repos\n' >"${S}/fail"
+setup "cmd_setup_accounts"
+t_expect_rc 1 "a 500 from the personal-repository probe fails the scope check"
+t_expect_holds "the failure names the scope check, not a limit" "scope check: the agent token cannot create a personal repository" "${T_OUT}"
+t_expect_holds "the failure names the 500" "HTTP 500; expected a 403 refusal" "${T_OUT}"
+rm -f "${S}/fail"
 
 # --- a token file the forge does not know, or none while the forge holds one (Review focus 9) ---
 printf '%s' "0000000000000000000000000000000000000000" >"${TOKFILE}"

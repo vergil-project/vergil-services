@@ -23,7 +23,8 @@
 #   teams-body/<id>       the team object the forge holds: permission, includes_all_repositories,
 #                         can_create_org_repo and units_map (what GET /teams/<id> answers)
 #   members/<id>          one member per line
-#   limits/<user>         max_repo_creation, once PATCH has set it
+#   limits/<user>         max_repo_creation, once PATCH has set it (absent: the database default, -1)
+#   org-create/<user>     allow_create_organization, "true" or "false", once PATCH has set it (absent: true)
 #   bp/<repo>/<branch>    a stored branch protection body; tp/<repo>/<id>, a tag protection
 #   counter               the last id handed out
 # Knobs, files a check creates to force a case:
@@ -31,7 +32,11 @@
 #   tamper                a sed expression applied to every protection GET (a read-back that differs)
 #   team-tamper           a sed expression applied to every GET /teams/<id> reply (a read-back that differs)
 #   fail-delete           every `admin user delete` fails
-#   repo-allowed          POST /user/repos answers 201 whatever the limit (the limit is not working)
+#   repo-allowed          the three refusal probes answer 201 (the agent is allowed: a check must fail)
+#   limit-ignored         PATCH /admin/users/<user> answers 200 but stores no limit (a read-back differs)
+#   limit-as-403          POST /user/repos answers 403 with a limit message, not the scope refusal
+#   db-fail               forgejo_db_query fails (psql answers an error)
+#   db-malformed          forgejo_db_query prints a line that is not a limits row
 #   delete-401            every DELETE of a token answers 401 (the forge refuses the delete)
 #   create-output         the output of `admin user create --random-password`: real (the default),
 #                         extra, missing-second, wrong-name or reordered (see forge_fake_create_output)
@@ -198,26 +203,38 @@ case "${method} ${path}" in
   "PATCH /admin/users/"*)
     n="${path#/admin/users/}"
     [ -e "${S}/users/${n}" ] || respond '{"message":"no user"}' 404
-    mkdir -p "${S}/limits"
-    m="$(printf '%s' "${body}" | sed -n 's/.*"max_repo_creation":\([0-9]*\).*/\1/p')"
-    [ -z "${m}" ] || echo "${m}" >"${S}/limits/${n}"
+    if [ ! -e "${S}/limit-ignored" ]; then
+      mkdir -p "${S}/limits" "${S}/org-create"
+      m="$(printf '%s' "${body}" | sed -n 's/.*"max_repo_creation":\([0-9]*\).*/\1/p')"
+      [ -z "${m}" ] || echo "${m}" >"${S}/limits/${n}"
+      a="$(printf '%s' "${body}" | sed -n 's/.*"allow_create_organization":\([a-z]*\).*/\1/p')"
+      [ -z "${a}" ] || echo "${a}" >"${S}/org-create/${n}"
+    fi
     respond "{\"login\":\"${n}\"}" 200
     ;;
+  # The agent's token holds read:user, write:repository and write:issue, so the real forge refuses
+  # a POST to /user/repos and to /orgs/<org>/repos with the scope refusal, before any limit is read
+  # (routers/api/v1/permissions/token_requires_scopes.go:34). With the limit-as-403 switch, the
+  # repository route answers 403 with a limit message instead, which the scope check must refuse.
   "POST /user/repos")
-    if [ -e "${S}/limits/${user}" ] && [ "$(cat "${S}/limits/${user}")" = 0 ] && [ ! -e "${S}/repo-allowed" ]; then
-      respond '{"message":"user has reached maximum limit of repositories [limit: 0]"}' 500
+    if [ -e "${S}/repo-allowed" ]; then respond '{"name":"repo"}' 201; fi
+    if [ -e "${S}/limit-as-403" ]; then
+      respond '{"message":"user has reached maximum limit of repositories [limit: 0]"}' 403
     fi
-    respond '{"name":"repo"}' 201
+    respond '{"message":"token does not have at least one of required scope(s): [write:user]"}' 403
     ;;
   "POST /orgs/"*"/repos")
-    if [ -e "${S}/limits/${user}" ] && [ ! -e "${S}/repo-allowed" ]; then
-      respond '{"message":"not allowed to create repository in organization"}' 403
-    fi
-    respond '{"name":"repo"}' 201
+    if [ -e "${S}/repo-allowed" ]; then respond '{"name":"repo"}' 201; fi
+    respond '{"message":"token does not have at least one of required scope(s): [write:organization]"}' 403
     ;;
   "POST /orgs")
-    if [ -e "${S}/limits/${user}" ] && [ ! -e "${S}/repo-allowed" ]; then
-      respond '{"message":"not allowed to create organization"}' 403
+    if [ -e "${S}/repo-allowed" ]; then respond '{"username":"org"}' 201; fi
+    # Forgejo answers 403 with the doer's name as the message when the doer may not create an
+    # organization (permissions/doer_can_create_organization.go:12): not an administrator and
+    # allow_create_organization is false.
+    if [ "$(sed -n 's/^admin=//p' "${S}/users/${user}" 2>/dev/null)" != 1 ] \
+      && [ "$(cat "${S}/org-create/${user}" 2>/dev/null || echo true)" = false ]; then
+      respond "{\"message\":\"${user}\"}" 403
     fi
     respond '{"username":"org"}' 201
     ;;
@@ -436,4 +453,28 @@ forgejo_exec() {
     *) echo "fake: unexpected forgejo $*" >&2; return 64 ;;
   esac
   return 0
+}
+
+# forgejo_db_query: the fake of the psql in the Postgres container. It takes no arguments and reads
+# the SQL on stdin, which it logs (the statement holds no secret). It answers the one query setup
+# makes, the limits of the account named in lower_name, as psql -tA prints the row: the stored
+# max_repo_creation (-1 when PATCH has not set one), allow_create_organization (t unless PATCH set
+# false) and is_admin (t for an administrator), each as t or f. An account the forge does not hold
+# gives no row, as psql does. The db-fail and db-malformed switches make the two refusals.
+forgejo_db_query() {
+  local S="${T_STATE}/forge" sql name max allow adm
+  [ "$#" -eq 0 ] || { echo "fake: forgejo_db_query takes no arguments" >&2; return 64; }
+  sql="$(cat)"
+  echo "forgejo_db_query stdin: ${sql}" >>"${T_LOG}"
+  if [ -e "${S}/db-fail" ]; then echo "fake: psql: ERROR" >&2; return 1; fi
+  name="$(printf '%s' "${sql}" | sed -n "s/.*lower_name = '\([^']*\)'.*/\1/p")"
+  [ -n "${name}" ] || { echo "fake: no lower_name in the query" >&2; return 64; }
+  [ -e "${S}/users/${name}" ] || return 0
+  if [ -e "${S}/db-malformed" ]; then echo "not a limits row"; return 0; fi
+  max="$(cat "${S}/limits/${name}" 2>/dev/null || echo -1)"
+  allow=t
+  [ "$(cat "${S}/org-create/${name}" 2>/dev/null || echo true)" = false ] && allow=f
+  adm=f
+  [ "$(sed -n 's/^admin=//p' "${S}/users/${name}")" = 1 ] && adm=t
+  echo "${max}|${allow}|${adm}"
 }
