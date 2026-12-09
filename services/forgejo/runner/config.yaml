@@ -14,6 +14,16 @@ runner:
   fetch_interval: 5s
   labels: ["@@RUNNER_LABELS@@"]
 
+# No cache. With the default (enabled), the daemon starts two listeners on every interface, on
+# ephemeral ports: the cache server (cache.port) and the cache proxy (cache.proxy_port), both
+# bound as ":<port>". They exist only inside `if cfg.Cache.Enabled`, so disabling the cache
+# starts neither (runner v13.3.0, the pinned RUNNER_IMAGE: the daemon command's cache setup,
+# SetupCache, and the StartHandler of the artifactcache and cacheproxy packages).
+# Nothing here uses a cache. If one is wanted later, it is its own decision, with an explicit
+# exception in the packet filter's job_out chain and listeners bound to the loopback.
+cache:
+  enabled: false
+
 container:
   # Empty: a job uses the job runtime's own network, never a compose network.
   network: ""

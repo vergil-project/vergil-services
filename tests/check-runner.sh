@@ -50,6 +50,11 @@ t_expect_eq "$(q '.server.connections.services.url')" "http://forge.home.arpa:@@
 t_expect_eq "$(q '.server.connections.services.uuid')" "@@RUNNER_UUID@@" "the connection's uuid is filled from the registration"
 t_expect_eq "$(q '.runner.labels[0]')" "@@RUNNER_LABELS@@" "the labels are filled from the one place that names them"
 t_expect_eq "$(grep -ciE 'secret|password|token:' "${CFG}")" "0" "config.yaml carries no secret"
+# The runner's built-in cache server and its cache proxy both listen on every interface, on ephemeral
+# ports, and both start only when cache.enabled is true (its default). Nothing uses them, and a job
+# cannot reach them from job_out; disabling the cache removes both listeners.
+t_expect_eq "$(q '.cache.enabled')" "false" "the runner's cache is disabled, so neither of its listeners starts"
+t_expect_eq "$(q '.cache | keys | length')" "1" "the cache section holds only enabled: no port or host option to re-open a listener"
 
 # --- the rendered config: every value comes from the configuration ---
 UUID_IN="11111111-2222-3333-4444-555555555555"

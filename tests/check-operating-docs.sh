@@ -100,4 +100,42 @@ t_expect_grep match "the live network check says it expects five network names" 
 t_expect_grep none "the live network check no longer says three network names" "${DOC}" \
   -F 'three network names'
 
+# (i) the listener check: the after-restart script's unexpected_listeners function, taken from the doc,
+# is run on `ss -ltnpH` fixtures. The expected listeners pass; any other is named; a missing process
+# name does not pass; and a doc with no listener check fails here.
+FN="${T_TMP}/unexpected-listeners.sh"
+awk '/^unexpected_listeners\(\) \{$/ { on = 1 } on { print } on && /^\}$/ { exit }' "${ALL}" >"${FN}"
+if [ -s "${FN}" ]; then t_pass "the after-restart script defines unexpected_listeners"; else t_fail "the after-restart script defines unexpected_listeners" "no function found"; fi
+EXPECTED_SS='LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))
+LISTEN 0 128 [::]:22 [::]:* users:(("sshd",pid=1,fd=4))
+LISTEN 0 4096 192.168.104.1:3300 0.0.0.0:* users:(("nerdctl",pid=2,fd=5))
+LISTEN 0 4096 127.0.0.1:3300 0.0.0.0:* users:(("nerdctl",pid=2,fd=6))
+LISTEN 0 4096 127.0.0.53:53 0.0.0.0:* users:(("systemd-resolve",pid=3,fd=15))
+LISTEN 0 4096 127.0.0.54:53 0.0.0.0:* users:(("systemd-resolve",pid=3,fd=17))
+LISTEN 0 4096 127.0.0.1:41517 0.0.0.0:* users:(("containerd",pid=4,fd=9))'
+run_listeners() { printf '%s\n' "$1" | bash -c "source '${FN}'; unexpected_listeners 192.168.104.1 3300"; }
+t_expect_eq "$(run_listeners "${EXPECTED_SS}")" "" "the expected listeners are all accepted"
+RUNNER_SS='LISTEN 0 4096 *:45013 *:* users:(("forgejo-runner",pid=5,fd=7))'
+t_expect_eq "$(run_listeners "${EXPECTED_SS}
+${RUNNER_SS}")" "${RUNNER_SS}" "a runner listener on every interface is named"
+PROXY_SS='LISTEN 0 4096 0.0.0.0:45015 0.0.0.0:* users:(("forgejo-runner",pid=5,fd=8))'
+t_expect_eq "$(run_listeners "${PROXY_SS}")" "${PROXY_SS}" "the second runner port is named"
+LOOP_SS='LISTEN 0 4096 127.0.0.1:9000 0.0.0.0:* users:(("python3",pid=6,fd=3))'
+t_expect_eq "$(run_listeners "${LOOP_SS}")" "${LOOP_SS}" "a loopback listener that is not containerd is named"
+WIDE_SS='LISTEN 0 4096 0.0.0.0:3300 0.0.0.0:* users:(("nerdctl",pid=2,fd=5))'
+t_expect_eq "$(run_listeners "${WIDE_SS}")" "${WIDE_SS}" "the forge port on every address is named"
+NOPROC_SS='LISTEN 0 128 0.0.0.0:22 0.0.0.0:*'
+t_expect_eq "$(run_listeners "${NOPROC_SS}")" "${NOPROC_SS}" "a listener whose process is not shown is named"
+OTHER22_SS='LISTEN 0 128 192.168.104.1:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))'
+t_expect_eq "$(run_listeners "${OTHER22_SS}")" "${OTHER22_SS}" "SSH on one address only is named: it must be on every address"
+# (j) the live check probes the bridges' drop, with its control, and checks the rule's counter
+t_expect_grep match "the live check has the input rule for every container bridge" "${ALL}" \
+  -F 'input: any container bridge to the VM itself dropped'
+t_expect_grep match "the live check probes the VM itself from forge-front" "${ALL}" \
+  -F 'probe forgejo_forge-front'
+t_expect_grep match "the live check probes the VM itself from the default bridge" "${ALL}" \
+  -F 'probe bridge'
+t_expect_grep match "the live check lists the VM's TCP listeners with their processes" "${ALL}" \
+  -F 'ss -ltnpH'
+
 t_summary

@@ -240,14 +240,21 @@ in the template restarts or stops it, loads Ubuntu's `/etc/nftables.conf` (which
 `services_fw` alone keeps the internal network (`10.4.1.0/24`) isolated, whatever CNI installs: a new
 connection into it from any source outside it is dropped in `forward`, after the forge port's DNAT exception
 (which the internal network's own drops precede). The other bridge pair, `bridge` and `forge-front`, carries no
-boundary the spec requires and has no rule of its own; CNI's isolation between them is defense in depth only.
+boundary the spec requires and has no rule of its own in `forward`; CNI's isolation between them is defense in depth only.
+In `input`, every container bridge range (`@svc_nets`, `10.4.0.0/16`) is held like the internal network: a new
+connection from it to any address of the VM itself is dropped, so a listener the VM gains later is covered by default.
+No container needs a VM-local service, and the forge port's DNAT is rewritten before routing, so it is forwarded, not
+delivered locally. The runner's cache is disabled in `services/forgejo/runner/config.yaml` (it would start two
+listeners on every interface, on ephemeral ports), and the after-restart check below fails on any TCP listener that is
+not SSH, the forge port, the local resolver or containerd's own loopback port.
 
 ### Checking the services VM after a restart
 
 After `bin/services down` then `bin/services up` (or any VM restart: the backup, a Mac reboot), the services host
 session runs this on the Mac. It also runs it after a rebuild. Every line prints `ok:` or `FAIL:`, except the `==`
-lines, which are headings that name the part that follows them. The last part checks the internal network; its
-expected results are listed under the next heading.
+lines, which are headings that name the part that follows them. The parts after the ruleset check the internal
+network, the other container bridges and the VM's listeners; the internal network's expected results are listed under
+the next heading.
 
 ```sh
 VM=services
@@ -288,7 +295,12 @@ has "forward: DNAT hairpin from internal dropped" "ip saddr 10\.4\.1\.0/24 ct st
 has "forward: outside into internal dropped" "ip daddr 10\.4\.1\.0/24 ip saddr != 10\.4\.1\.0/24 ${NEW} counter packets [0-9]+ bytes [0-9]+ drop" "${fwd}"
 has "forward: IPv6 dropped" "meta nfproto ipv6 counter packets [0-9]+ bytes [0-9]+ drop" "${fwd}"
 has "input: internal to the VM itself dropped" "ip saddr 10\.4\.1\.0/24 fib daddr type local ${NEW} counter packets [0-9]+ bytes [0-9]+ drop" "${inp}"
+has "input: any container bridge to the VM itself dropped" "ip saddr @svc_nets fib daddr type local ${NEW} counter packets [0-9]+ bytes [0-9]+ drop" "${inp}"
 has "input: IPv6 from a bridge dropped" 'iifname != \{ ("?lo"?, "?eth0"?|"?eth0"?, "?lo"?) \} meta nfproto ipv6 counter' "${inp}"
+a="$(grep -n 'ip saddr 10\.4\.1\.0/24 fib daddr type local' <<<"${inp}" | head -1 | cut -d: -f1)"
+b="$(grep -n 'ip saddr @svc_nets fib daddr type local' <<<"${inp}" | head -1 | cut -d: -f1)"
+c="$(grep -n 'meta nfproto ipv6 counter' <<<"${inp}" | head -1 | cut -d: -f1)"
+if [ -n "${a}" ] && [ -n "${b}" ] && [ -n "${c}" ] && [ "${a}" -lt "${b}" ] && [ "${b}" -lt "${c}" ]; then ok "input order: the internal drop, then the drop for every bridge, then the IPv6 drop"; else bad "input order (${a} ${b} ${c})"; fi
 a="$(grep -n 'ip saddr 10\.4\.1\.0/24 ct status dnat' <<<"${fwd}" | head -1 | cut -d: -f1)"
 b="$(grep -n 'jump forge_dnat' <<<"${fwd}" | head -1 | cut -d: -f1)"
 c="$(grep -n 'ip daddr 10\.4\.1\.0/24 ip saddr !=' <<<"${fwd}" | head -1 | cut -d: -f1)"
@@ -341,6 +353,52 @@ done
 probe forgejo_forge-front "${PG_IP}" 5432
 blocked "forge-front to ${PG_IP}:5432"
 
+echo "== the other container bridges: the control, then the VM itself must time out (exit 124)"
+# SSH listens on every address of the VM, so without the input drop each of these would connect.
+probe forgejo_forge-front forgejo "${PORT}"
+if [ "${rc}" = 0 ]; then ok "control: a container on forge-front reaches forgejo:${PORT}"; else bad "CONTROL: forge-front does not reach forgejo:${PORT}, exit ${rc}"; fi
+probe forgejo_forge-front one.one.one.one 443
+if [ "${rc}" = 0 ]; then ok "control: a container on forge-front resolves a name and reaches the internet"; else bad "CONTROL: forge-front does not resolve or reach the internet, exit ${rc}"; fi
+for t in 10.4.2.1:22 "192.168.104.1:22"; do
+  probe forgejo_forge-front "${t%:*}" "${t##*:}"
+  blocked "forge-front to the VM itself, ${t}"
+done
+for t in 10.4.0.1:22 "192.168.104.1:22"; do
+  probe bridge "${t%:*}" "${t##*:}"
+  blocked "the default bridge to the VM itself, ${t}"
+done
+inp="$(vm sudo nft list chain inet services_fw input)"
+n="$(grep 'ip saddr @svc_nets fib daddr type local' <<<"${inp}" | head -1 | grep -Eo 'counter packets [0-9]+' | grep -Eo '[0-9]+$')"
+if [ "${n:-0}" -gt 0 ]; then ok "input: the drop for every bridge has ${n} packets counted"; else bad "input: the drop for every bridge has no packets counted"; fi
+
+echo "== the VM's TCP listeners are exactly the expected ones"
+# unexpected_listeners ADDR PORT: reads `ss -ltnpH` on stdin and prints every line that is not one of
+# SSH on every address (22); the forge port on ADDR and on 127.0.0.1; systemd-resolved's stubs
+# (127.0.0.53 and 127.0.0.54, port 53); or containerd's own port on 127.0.0.1.
+unexpected_listeners() {
+  awk -v addr="$1" -v port="$2" '
+    NF < 5 { print; next }
+    {
+      proc = ""
+      if (match($0, /users:\(\("[^"]+"/)) proc = substr($0, RSTART + 9, RLENGTH - 10)
+      i = match($4, /:[0-9]+$/)
+      host = substr($4, 1, i - 1); p = substr($4, i + 1)
+      ok = 0
+      if (p == 22 && (host == "0.0.0.0" || host == "[::]") && (proc == "sshd" || proc == "systemd")) ok = 1
+      if (p == port && (host == addr || host == "127.0.0.1")) ok = 1
+      if (p == 53 && (host == "127.0.0.53" || host == "127.0.0.54") && proc == "systemd-resolve") ok = 1
+      if (host == "127.0.0.1" && proc == "containerd") ok = 1
+      if (!ok) print
+    }'
+}
+if ss="$(vm sudo ss -ltnpH)" && [ -n "${ss}" ]; then
+  extra="$(unexpected_listeners 192.168.104.1 "${PORT}" <<<"${ss}")"
+  if [ -z "${extra}" ]; then ok "every TCP listener is an expected one"; else bad "unexpected listeners:"; echo "${extra}"; fi
+  has "SSH listens" ':22 ' "${ss}"
+else
+  bad "ss -ltnpH failed or printed nothing"
+fi
+
 echo "== the drop into the internal network counted the probes, and the database still passes"
 fwd="$(vm sudo nft list chain inet services_fw forward)"
 n="$(grep 'ip daddr 10.4.1.0/24 ip saddr !=' <<<"${fwd}" | head -1 | grep -Eo 'counter packets [0-9]+' | grep -Eo '[0-9]+$')"
@@ -355,7 +413,11 @@ bash prints for a refused `/dev/tcp` connection, so the filter let the packet ou
 `unexpected exit N (message)` for any other code, including an exit 1 without `Connection refused` (nerdctl's own
 error, such as a missing network), where the message is the container's stderr. `FAIL: CONTROL` means postgres cannot reach forgejo on the internal network. The rule checks name each
 missing chain or rule, including the `CNI-` chains and `LIMADNS` that a restart used to remove. The subnet line
-checks that the internal network is `10.4.1.0/24`. No other output is expected.
+checks that the internal network is `10.4.1.0/24`. The bridges part has two controls (`forgejo:3300` and a name and
+the internet, both from `forge-front`) and four probes of the VM itself (its SSH port on the bridge gateway and on the
+shared address, from `forge-front` and from the default bridge), each of which must time out. The listeners part prints
+`ok: every TCP listener is an expected one`, and otherwise names each unexpected listener's `ss` line: a `FAIL` there is a
+service listening that the VM is not meant to run. No other output is expected.
 
 Reaching another VM is not tested here: no VM is behind `192.168.104.3` on `user-v2`, since `services` is the only
 VM there. V1 (vergil-project/vergil-services#8) tests that once an agent VM has joined `user-v2`.

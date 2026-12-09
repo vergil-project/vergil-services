@@ -95,6 +95,12 @@ provision:
           # local address (the bridge gateway, the shared address) never reaches forward. Replies
           # to a connection that arrived from outside still pass.
           ip saddr $FORGE_INTERNAL_NET fib daddr type local ct state new,invalid counter drop
+          # Nor has any other container bridge (forge-front, the default bridge, one added later):
+          # a listener the VM gains later is covered by default. No container needs a VM-local
+          # service: names resolve through the container's own hosts file and resolv.conf, and
+          # the forge port's DNAT never reaches this chain (it is rewritten before routing, so it
+          # is forwarded, not local).
+          ip saddr @svc_nets fib daddr type local ct state new,invalid counter drop
           # No IPv6 reaches the VM from a bridge; the stack has none.
           iifname != { $SHARED_IF, "lo" } meta nfproto ipv6 counter drop
         }
