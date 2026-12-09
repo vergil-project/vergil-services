@@ -67,5 +67,28 @@ t_expect_grep match "the checking section probes from a nerdctl run --rm contain
 # (f) the blocked classifier reads the probe's stderr for "Connection refused": exit 1 is a refusal only with it
 t_expect_grep match "the blocked classifier tests its stderr for Connection refused" "${SECTION}" \
   -F "grep -Fq 'Connection refused' <<<\"\${err}\""
+# (g) the IPv6 input rule's pattern, taken from the doc, accepts the interface set in either order,
+# because nft prints the set in the order the rule was written, and rejects another interface
+ipv6="$(awk -F"'" '/input: IPv6 from a bridge dropped/ { print $2 }' "${ALL}")"
+if [ -n "${ipv6}" ]; then t_pass "the IPv6 input rule's pattern is read from the doc"; else t_fail "the IPv6 input rule's pattern is read from the doc" "no pattern found"; fi
+for set in '{ "lo", "eth0" }' '{ "eth0", "lo" }'; do
+  if grep -Eq "${ipv6}" <<<"iifname != ${set} meta nfproto ipv6 counter drop"; then
+    t_pass "the IPv6 input pattern matches iifname != ${set}"
+  else
+    t_fail "the IPv6 input pattern matches iifname != ${set}" "pattern: ${ipv6}"
+  fi
+done
+if grep -Eq "${ipv6}" <<<'iifname != { "lo", "eth1" } meta nfproto ipv6 counter drop'; then
+  t_fail "the IPv6 input pattern rejects an interface other than lo and eth0" "pattern: ${ipv6}"
+else
+  t_pass "the IPv6 input pattern rejects an interface other than lo and eth0"
+fi
+# (h) the after-restart check and the live network list both name the five expected networks
+t_expect_grep match "the after-restart check expects the five networks, host and none included" "${ALL}" \
+  -F "\"\${nets}\" = \"bridge forgejo_forge-front forgejo_forge-internal host none\""
+t_expect_grep match "the live network check says it expects five network names" "${DOC}" \
+  -F "Expected: five network names (\`bridge\`, \`forgejo_forge-front\`, \`forgejo_forge-internal\`, \`host\`, \`none\`)"
+t_expect_grep none "the live network check no longer says three network names" "${DOC}" \
+  -F 'three network names'
 
 t_summary
