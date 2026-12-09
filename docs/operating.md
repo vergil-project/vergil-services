@@ -390,7 +390,7 @@ VM=services
 vm() { limactl shell "${VM}" -- "$@"; }
 vm sudo nerdctl network ls --format '{{.Name}}'                 # bridge, forgejo_forge-front, forgejo_forge-internal only
 vm test -e /etc/cni/net.d/87-podman-bridge.conflist; echo "root podman config present: exit $? (1 = absent)"
-vm sudo nft -n list chain inet services_fw forward | tail -n 3  # the last rule: iifname "eth0" ct state new counter ... drop
+vm sudo nft list chain inet services_fw forward | tail -n 3  # the last rule: iifname "eth0" ct state new counter ... drop
 curl -fsS http://127.0.0.1:3300/api/healthz; echo               # the forge, from the Mac
 vm sudo -u runner env XDG_RUNTIME_DIR=/run/user/2000 podman run --rm docker.io/library/alpine true; echo "job runtime: exit $?"
 bin/services status; echo "status exit $?"
