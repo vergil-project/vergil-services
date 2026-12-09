@@ -15,6 +15,17 @@ FORGE_AGENT_SCOPES="write:repository,write:issue,read:user"
 FORGE_TOKEN_DIR_REL=".config/vergil/forge"
 # The name the agent's limit checks try to create (they must fail; none is left behind).
 FORGE_LIMIT_PROBE="vrg-limit-check"
+# The units of each team, as Forgejo 17.0.2's units_map takes them (a team with no units is refused).
+# Forgejo sets the team's permission to the lowest mode of its units, so every unit is write.
+# The release team updates main (the main rule names it for push and merge), pushes tags and cuts
+# releases: code, pulls and releases. Nothing else.
+FORGE_RELEASE_UNITS='{"repo.code":"write","repo.pulls":"write","repo.releases":"write"}'
+# The agents team writes code and workflows, opens and merges its own pull requests into develop,
+# creates and comments on issues, and reads commit status through the code unit: code, issues and
+# pulls. Nothing else.
+FORGE_AGENTS_UNITS='{"repo.code":"write","repo.issues":"write","repo.pulls":"write"}'
+# The id of the team _setup_team last set up. Set by _setup_team, read by _setup_teams.
+FORGE_TEAM_ID=""
 # The agent token as the run holds it, in memory: the file's, or the one minted. Empty otherwise.
 FORGE_AGENT_TOKEN=""
 
@@ -113,29 +124,56 @@ _setup_org() {
   echo "created the organization ${FORGE_ORG}"
 }
 
-# _setup_team <team> <extra members>: the team's id, created with write on every repository of the
-# organization when it does not exist. <extra members> is a JSON fragment, each member led by a comma.
+# _setup_units_list: on stdin, a team's reply; print the names of its units, sorted, comma separated.
+_setup_units_list() {
+  _forge_py '
+import json, sys
+data = json.load(sys.stdin)
+if not isinstance(data, dict) or not isinstance(data.get("units_map"), dict):
+    sys.exit("services: the forge replied with a team that has no units_map")
+print(", ".join(sorted(data["units_map"])))
+'
+}
+
+# _setup_team <team> <units JSON> <can_create_org_repo true|false>: the team's id, in FORGE_TEAM_ID.
+# The team is created, with write on every repository of the organization and the given units, when
+# it does not exist. Either way it is read back and compared with what setup asks. A difference is an
+# error naming the team and the fields, and the team is not changed.
 _setup_team() {
-  local team="$1" extra="$2" reply id
+  local team="$1" units="$2" can="$3" reply id expected fields list
+  FORGE_TEAM_ID=""
   reply="$(forge_api --ok 200 GET "/orgs/${FORGE_ORG}/teams")" || return 1
   id="$(printf '%s' "${reply}" | _forge_json_find name "${team}")" || return 1
   if [ -n "${id}" ]; then
-    printf '%s\n' "${id}"
-    return 0
+    echo "the team ${team} exists"
+  else
+    reply="$(forge_api --ok 201 POST "/orgs/${FORGE_ORG}/teams" \
+      "$(printf '{"name":%s,"permission":"write","includes_all_repositories":true,"can_create_org_repo":%s,"units_map":%s}' \
+        "$(_json_str "${team}")" "${can}" "${units}")")" || return 1
+    id="$(printf '%s' "${reply}" | _forge_json_value id)" || return 1
+    echo "created the team ${team}"
   fi
-  reply="$(forge_api --ok 201 POST "/orgs/${FORGE_ORG}/teams" \
-    "$(printf '{"name":%s,"permission":"write","includes_all_repositories":true%s}' "$(_json_str "${team}")" "${extra}")")" \
-    || return 1
-  id="$(printf '%s' "${reply}" | _forge_json_value id)" || return 1
-  printf '%s\n' "${id}"
+  FORGE_TEAM_ID="${id}"
+  expected="$(printf '{"permission":"write","includes_all_repositories":true,"can_create_org_repo":%s,"units_map":%s}' \
+    "${can}" "${units}")"
+  reply="$(forge_api --ok 200 GET "/teams/${id}")" || return 1
+  if ! fields="$(printf '%s' "${reply}" | _forge_json_compare "${expected}")"; then
+    err "the team ${team} differs from what setup asks, in: ${fields//$'\n'/, }"
+    return 1
+  fi
+  list="$(printf '%s' "${reply}" | _setup_units_list)" || return 1
+  echo "the team ${team} holds write on the units ${list}"
 }
 
 # _setup_teams: the team FORGE_RELEASE_TEAM names holds the human account; the team FORGE_AGENTS_TEAM
-# names holds the agent account and may not create repositories. Each membership is set, and no other account is added.
+# names holds the agent account and may not create repositories. Each team is set up and read back,
+# each with the units its role needs (the constants above). Each membership is set, and no other account is added.
 _setup_teams() {
   local release_id agents_id
-  release_id="$(_setup_team "${FORGE_RELEASE_TEAM}" "")" || return 1
-  agents_id="$(_setup_team "${FORGE_AGENTS_TEAM}" ',"can_create_org_repo":false')" || return 1
+  _setup_team "${FORGE_RELEASE_TEAM}" "${FORGE_RELEASE_UNITS}" false || return 1
+  release_id="${FORGE_TEAM_ID}"
+  _setup_team "${FORGE_AGENTS_TEAM}" "${FORGE_AGENTS_UNITS}" false || return 1
+  agents_id="${FORGE_TEAM_ID}"
   forge_api --ok 204 PUT "/teams/${release_id}/members/${FORGE_HUMAN_USER}" >/dev/null || return 1
   forge_api --ok 204 PUT "/teams/${agents_id}/members/${FORGE_AGENT_USER}" >/dev/null || return 1
   echo "the teams ${FORGE_RELEASE_TEAM} and ${FORGE_AGENTS_TEAM} hold their members"

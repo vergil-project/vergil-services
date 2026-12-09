@@ -392,9 +392,11 @@ vm sudo nerdctl network ls --format '{{.Name}}'                 # bridge, forgej
 vm test -e /etc/cni/net.d/87-podman-bridge.conflist; echo "root podman config present: exit $? (1 = absent)"
 vm sudo nft list chain inet services_fw forward | tail -n 3  # the last rule: iifname "eth0" ct state new counter ... drop
 curl -fsS http://127.0.0.1:3300/api/healthz; echo               # the forge, from the Mac
-vm sudo -u runner env XDG_RUNTIME_DIR=/run/user/2000 podman run --rm docker.io/library/alpine true; echo "job runtime: exit $?"
+limactl shell --workdir / "${VM}" -- sudo -u runner env XDG_RUNTIME_DIR=/run/user/2000 podman run --rm docker.io/library/alpine true; echo "job runtime: exit $?"
 bin/services status; echo "status exit $?"
 ```
+
+The rootless run takes `--workdir /`, because `limactl shell` starts in the human's guest home, which the runner user cannot enter, and `podman` fails there with `cannot chdir`.
 
 Expected: five network names (`bridge`, `forgejo_forge-front`, `forgejo_forge-internal`, `host`, `none`); exit 1; the forward chain's last rule is the `eth0` default drop with its counter;
 the health check prints the JSON with the database `pass`; the rootless run exits 0 (it needs the internet, which

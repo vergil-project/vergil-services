@@ -83,6 +83,15 @@ if grep -Eq "${ipv6}" <<<'iifname != { "lo", "eth1" } meta nfproto ipv6 counter 
 else
   t_pass "the IPv6 input pattern rejects an interface other than lo and eth0"
 fi
+# (g2) the rootless job runtime runs through limactl shell --workdir /: limactl shell starts in the
+# human's guest home, which the runner user cannot enter, so podman fails there with cannot chdir.
+# No other sh block runs sudo -u through the plain vm function, which starts in that home.
+NETS="${T_TMP}/networks-section.md"
+awk '/^### Checking the container networks live$/ { on = 1; next } /^##+ / { on = 0 } on' "${DOC}" >"${NETS}"
+t_expect_grep match "the rootless job runtime runs through limactl shell --workdir /" "${NETS}" \
+  -F "limactl shell --workdir / \"\${VM}\" -- sudo -u runner env XDG_RUNTIME_DIR=/run/user/2000 podman run --rm docker.io/library/alpine true; echo \"job runtime: exit \$?\""
+t_expect_grep none "no sh block runs sudo -u through the plain vm function" "${ALL}" \
+  -E '(^|[;&|] *)vm .*sudo -u'
 # (h) the after-restart check and the live network list both name the five expected networks
 t_expect_grep match "the after-restart check expects the five networks, host and none included" "${ALL}" \
   -F "\"\${nets}\" = \"bridge forgejo_forge-front forgejo_forge-internal host none\""
