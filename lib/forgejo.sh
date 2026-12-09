@@ -8,6 +8,7 @@
 FORGEJO_STACK_DIR="/etc/vergil-services/forgejo"      # the stack's files inside the VM
 FORGEJO_COMPOSE_PROJECT="forgejo"
 FORGEJO_CONTAINER="forgejo"                    # container_name in compose.yaml
+POSTGRES_CONTAINER="postgres"                  # container_name in compose.yaml
 # The data disk's device inside the VM: the guest has no serial or by-id name, so the by-path
 # name of the first additional disk (docs/decisions/0001-bootstrap-spike.md, DATA_DISK).
 DATA_DEV="/dev/disk/by-path/virtio-pci-0000:00:07.0"
@@ -313,4 +314,12 @@ forgejo_stack_down() {
 # image runs it as (git, uid 1000). Used by the accounts and the runner's registration.
 forgejo_exec() {
   limactl shell "${SERVICES_VM}" -- sudo nerdctl exec "${FORGEJO_CONTAINER}" forgejo "$@"
+}
+
+# forgejo_db_query: run the SQL on stdin in the Postgres container, as the Forgejo database's owner.
+# The output is unaligned, tuples only, fields separated by "|", one line per row. ON_ERROR_STOP makes
+# an SQL error a failure. The SQL is never an argument, so it never reaches a process list.
+forgejo_db_query() {
+  limactl shell "${SERVICES_VM}" -- sudo nerdctl exec -i "${POSTGRES_CONTAINER}" \
+    psql -U forgejo -d forgejo -v ON_ERROR_STOP=1 -tA -F '|'
 }
