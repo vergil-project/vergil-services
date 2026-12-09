@@ -21,6 +21,7 @@ checks=(
   check-hosts
   check-lima-keys
   check-lock
+  check-operating-docs
   check-protect-repo
   check-restore-test
   check-runner
