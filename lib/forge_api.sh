@@ -32,6 +32,9 @@ FORGE_CREATED_CREDENTIAL=""
 FORGE_API_PREV_EXIT=""
 # The number of tokens forge_token_delete_all deleted in the last call.
 FORGE_TOKENS_DELETED=0
+# The earlier throwaway administrators that were the last administrator when the leftover sweep
+# ran, so they wait until forge-admin exists (forge_api_leftovers_delete_deferred).
+FORGE_LEFTOVERS_DEFERRED=()
 
 # _curl_quote <value>: a value as a curl config string, in double quotes. A backslash or a
 # double quote is escaped; a newline is refused, since a config line cannot carry one.
@@ -220,22 +223,36 @@ forge_api() {
 }
 
 # forge_user_create <name> [<forgejo create flags>...]: create an account with a generated
-# password. The password is read from the CLI's one output line and left in
-# FORGE_CREATED_CREDENTIAL, for the caller to print or drop; it is never printed here. Any other
-# output is an error, and the output is not shown, since it may carry the password.
+# password. The output must be exactly the two lines forgejo admin user create prints with
+# --random-password (Forgejo v17.0.2, cmd/admin_user_create.go), in this order: the generated
+# password line, then the "New user" line that names the account. The password is read from the
+# first line into FORGE_CREATED_CREDENTIAL, for the caller to print or drop; it is never printed
+# here. Any other output is an error that names only the line that is missing or unexpected. The
+# output itself is never shown, since it carries the password.
 forge_user_create() {
-  local name="$1" out re="^generated random password is '([^']{16,})'$"
+  local name="$1" out line created pw_re="^generated random password is '([^']{16,})'$" n
+  local -a lines=()
   shift
   FORGE_CREATED_CREDENTIAL=""
   out="$(forgejo_exec admin user create --username "${name}" --email "${name}@${FORGE_API_EMAIL_DOMAIN}" \
     --random-password --random-password-length 32 "$@")" \
     || { err "forgejo admin user create ${name} failed"; return 1; }
-  if [[ "${out}" =~ ${re} ]]; then
-    FORGE_CREATED_CREDENTIAL="${BASH_REMATCH[1]}"
-  else
-    err "forgejo admin user create ${name} printed a line that is not its generated password; no password was read"
+  while IFS= read -r line; do
+    lines+=("${line}")
+  done <<<"${out}"
+  n="${#lines[@]}"
+  created="New user '${name}' has been successfully created!"
+  [ "${n}" -le 2 ] || { err "forgejo admin user create ${name} printed an unexpected extra line; no password was read"; return 1; }
+  if [ "${n}" -eq 2 ] && [ "${lines[0]}" = "${created}" ] && [[ "${lines[1]}" =~ ${pw_re} ]]; then
+    err "forgejo admin user create ${name} printed the 'New user' line before the generated password line; no password was read"
     return 1
   fi
+  { [ "${n}" -ge 1 ] && [[ "${lines[0]}" =~ ${pw_re} ]]; } \
+    || { err "forgejo admin user create ${name} did not print the generated password line; no password was read"; return 1; }
+  [ "${n}" -eq 2 ] || { err "forgejo admin user create ${name} did not print the 'New user' line; no password was read"; return 1; }
+  [ "${lines[1]}" = "${created}" ] \
+    || { err "forgejo admin user create ${name} printed an unexpected second line, not the 'New user' line for ${name}; no password was read"; return 1; }
+  FORGE_CREATED_CREDENTIAL="${BASH_REMATCH[1]}"
 }
 
 # _forge_api_arm_exit: make the session's cleanup run on every exit. The EXIT command already
@@ -303,39 +320,81 @@ forge_api_end() {
   FORGE_SESSION_TOKEN=""
   FORGE_SESSION_CREDENTIAL=""
   if ! forgejo_exec admin user delete --username "${name}" >/dev/null; then
-    err "cannot delete the throwaway administrator ${name}; delete it with: forgejo admin user delete --username ${name}"
+    err "cannot delete the throwaway administrator ${name}; rerun bin/services setup-accounts, which removes leftover vrg-setup-* accounts once another administrator exists, or delete ${name} by hand with forgejo admin user delete --username ${name} while another administrator exists"
     return 1
   fi
 }
 
-# forge_api_leftovers_remove: delete every throwaway administrator an earlier run left, found in
-# the admin user list's table. The header must start with ID and Username, and every row with an
-# ID and a Username; anything else is an error, and nothing is deleted.
-forge_api_leftovers_remove() {
-  local table line name first=1
-  local -a names=()
+# _forge_user_rows: the forge's accounts, read from the admin user list's table. One line per
+# account: its name, a tab, then true or false for IsAdmin. The header must be the table's own
+# (ID Username Email IsActive IsAdmin 2FA) and every row must carry all six columns. Anything else
+# is an error, and no account is printed. Nothing is changed here.
+_forge_user_rows() {
+  local table line first=1
   table="$(forgejo_exec admin user list)" \
-    || { err "forgejo admin user list failed; no earlier throwaway administrator was checked"; return 1; }
+    || { err "forgejo admin user list failed; no account was checked"; return 1; }
   while IFS= read -r line; do
     if [ "${first}" = 1 ]; then
-      [[ "${line}" =~ ^ID[[:space:]]+Username([[:space:]]|$) ]] \
-        || { err "forgejo admin user list printed a header that is not ID and Username; no earlier throwaway administrator was removed"; return 1; }
+      [[ "${line}" =~ ^ID[[:space:]]+Username[[:space:]]+Email[[:space:]]+IsActive[[:space:]]+IsAdmin[[:space:]]+2FA[[:space:]]*$ ]] \
+        || { err "forgejo admin user list printed a header that is not ID, Username, Email, IsActive, IsAdmin and 2FA; no account was checked"; return 1; }
       first=0
       continue
     fi
     [ -n "${line}" ] || continue
-    [[ "${line}" =~ ^[0-9]+[[:space:]]+([^[:space:]]+)([[:space:]]|$) ]] \
-      || { err "forgejo admin user list printed a row that is not an ID and a Username; no earlier throwaway administrator was removed"; return 1; }
-    case "${BASH_REMATCH[1]}" in
-      "${FORGE_SETUP_PREFIX}"*) names+=("${BASH_REMATCH[1]}") ;;
-    esac
+    [[ "${line}" =~ ^[0-9]+[[:space:]]+([^[:space:]]+)[[:space:]]+[^[:space:]]+[[:space:]]+(true|false)[[:space:]]+(true|false)[[:space:]]+(true|false)[[:space:]]*$ ]] \
+      || { err "forgejo admin user list printed a row that is not an ID, Username, Email, IsActive, IsAdmin and 2FA row; no account was checked"; return 1; }
+    printf '%s\t%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[3]}"
   done <<<"${table}"
-  [ "${first}" = 0 ] || { err "forgejo admin user list printed no header; no earlier throwaway administrator was checked"; return 1; }
-  for name in ${names[@]+"${names[@]}"}; do
+  [ "${first}" = 0 ] || { err "forgejo admin user list printed no header; no account was checked"; return 1; }
+}
+
+# forge_api_leftovers_delete <name>...: delete each named earlier throwaway administrator. A failed
+# deletion is an error that names the account and the hint to take.
+forge_api_leftovers_delete() {
+  local name
+  for name in "$@"; do
     forgejo_exec admin user delete --username "${name}" >/dev/null \
-      || { err "cannot delete the earlier throwaway administrator ${name}; delete it with: forgejo admin user delete --username ${name}"; return 1; }
+      || { err "cannot delete the earlier throwaway administrator ${name}; rerun bin/services setup-accounts, which removes leftover vrg-setup-* accounts once another administrator exists, or delete ${name} by hand with forgejo admin user delete --username ${name} while another administrator exists"; return 1; }
     echo "deleted the throwaway administrator ${name} that an earlier run left"
   done
+}
+
+# forge_api_leftovers_remove: find the throwaway administrators an earlier run left (the accounts
+# named with FORGE_SETUP_PREFIX). When another administrator exists, delete them now. When none
+# does, a leftover is the last administrator and the forge refuses to delete it, so it is deferred:
+# its name goes to FORGE_LEFTOVERS_DEFERRED, and forge_api_leftovers_delete_deferred deletes it once
+# forge-admin exists. An account list that does not parse is an error, and nothing is deleted.
+forge_api_leftovers_remove() {
+  local rows name admin other=0
+  local -a names=()
+  FORGE_LEFTOVERS_DEFERRED=()
+  rows="$(_forge_user_rows)" || return 1
+  while IFS=$'\t' read -r name admin; do
+    [ -n "${name}" ] || continue
+    case "${name}" in
+      "${FORGE_SETUP_PREFIX}"*) names+=("${name}") ;;
+      *)
+        if [ "${admin}" = true ]; then other=1; fi
+        ;;
+    esac
+  done <<<"${rows}"
+  [ "${#names[@]}" -gt 0 ] || return 0
+  if [ "${other}" = 1 ]; then
+    forge_api_leftovers_delete "${names[@]}"
+    return
+  fi
+  for name in "${names[@]}"; do
+    echo "the earlier throwaway administrator ${name} is the last administrator; it is removed once ${FORGE_ADMIN_USER} exists"
+  done
+  FORGE_LEFTOVERS_DEFERRED=("${names[@]}")
+}
+
+# forge_api_leftovers_delete_deferred: delete the leftovers forge_api_leftovers_remove deferred. It
+# runs once forge-admin, another administrator, exists. With none deferred it does nothing.
+forge_api_leftovers_delete_deferred() {
+  [ "${#FORGE_LEFTOVERS_DEFERRED[@]}" -gt 0 ] || return 0
+  forge_api_leftovers_delete "${FORGE_LEFTOVERS_DEFERRED[@]}" || return 1
+  FORGE_LEFTOVERS_DEFERRED=()
 }
 
 # forge_token_delete_all <user>: delete every token <user> holds. This is the one token-deletion
