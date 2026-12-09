@@ -245,7 +245,9 @@ boundary the spec requires and has no rule of its own; CNI's isolation between t
 ### Checking the services VM after a restart
 
 After `bin/services down` then `bin/services up` (or any VM restart: the backup, a Mac reboot), the services host
-session runs this on the Mac. Each line prints `ok:` or `FAIL:`; none may print `FAIL:`.
+session runs this on the Mac. It also runs it after a rebuild. Every line prints `ok:` or `FAIL:`, except the `==`
+lines, which are headings that name the part that follows them. The last part checks the internal network; its
+expected results are listed under the next heading.
 
 ```sh
 VM=services
@@ -256,8 +258,13 @@ bad() { echo "FAIL: $*"; }
 has() { if grep -Eq "$2" <<<"$3"; then ok "$1"; else bad "$1"; fi; }
 
 echo "== the forge answers on its published port"
-curl -fsS "http://127.0.0.1:${PORT}/api/healthz" && echo && ok "from the Mac, 127.0.0.1:${PORT}" || bad "from the Mac"
-vm curl -fsS "http://127.0.0.1:${PORT}/api/healthz" && echo && ok "inside the VM, 127.0.0.1:${PORT}" || bad "inside the VM"
+curl -fsS -o /dev/null "http://127.0.0.1:${PORT}/api/healthz" && ok "from the Mac, 127.0.0.1:${PORT}" || bad "from the Mac"
+if health="$(vm curl -fsS "http://127.0.0.1:${PORT}/api/healthz")"; then
+  ok "inside the VM, 127.0.0.1:${PORT}"
+  has "the database reports pass" '"status": *"pass"' "${health}"
+else
+  bad "inside the VM, 127.0.0.1:${PORT}"
+fi
 
 echo "== the boot order, and nothing that flushes the whole ruleset"
 [ "$(vm systemctl is-active services-firewall.service)" = active ] && ok "services-firewall.service is active" || bad "services-firewall.service is not active"
@@ -273,8 +280,8 @@ for c in CNI-HOSTPORT-DNAT CNI-HOSTPORT-MASQ CNI-FORWARD CNI-ISOLATION-STAGE-1 L
 has "the forge port's DNAT rule is present" "dport ${PORT}.*dnat" "${rs}"
 
 echo "== the services ruleset, with the internal network's rules"
-fwd="$(vm sudo nft -n list chain inet services_fw forward)"
-inp="$(vm sudo nft -n list chain inet services_fw input)"
+fwd="$(vm sudo nft list chain inet services_fw forward)"
+inp="$(vm sudo nft list chain inet services_fw input)"
 NEW='ct state (new,invalid|invalid,new)'
 has "forward: internal to outside dropped" "ip saddr 10\.4\.1\.0/24 ip daddr != 10\.4\.1\.0/24 ${NEW} counter packets [0-9]+ bytes [0-9]+ drop" "${fwd}"
 has "forward: DNAT hairpin from internal dropped" "ip saddr 10\.4\.1\.0/24 ct status dnat ${NEW} counter packets [0-9]+ bytes [0-9]+ drop" "${fwd}"
@@ -286,72 +293,74 @@ a="$(grep -n 'ip saddr 10\.4\.1\.0/24 ct status dnat' <<<"${fwd}" | head -1 | cu
 b="$(grep -n 'jump forge_dnat' <<<"${fwd}" | head -1 | cut -d: -f1)"
 c="$(grep -n 'ip daddr 10\.4\.1\.0/24 ip saddr !=' <<<"${fwd}" | head -1 | cut -d: -f1)"
 if [ -n "${a}" ] && [ -n "${b}" ] && [ -n "${c}" ] && [ "${a}" -lt "${b}" ] && [ "${b}" -lt "${c}" ]; then ok "forward order: the internal drops, then jump forge_dnat, then the drop into the internal network"; else bad "forward order (${a} ${b} ${c})"; fi
-has "output sends the job runtime's uid to job_out" 'meta skuid 2000 jump job_out' "$(vm sudo nft -n list chain inet services_fw output)"
+has "output sends the job runtime's uid to job_out" 'meta skuid (2000|[a-z_][a-z0-9_-]*) jump job_out' "$(vm sudo nft list chain inet services_fw output)"
 has "chain job_out is present" 'chain job_out' "$(vm sudo nft list table inet services_fw)"
 
 echo "== the internal network: the control, then every probe must time out (exit 124)"
-probe() { vm sudo nerdctl exec postgres timeout 4 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
+# probe NET HOST PORT: a throwaway container on NET makes the connection, so its exit status is the inner one:
+# 124 when the connection timed out, 1 when it was refused, 0 when it connected. Its stderr goes to err.
+probe() {
+  err="$(vm sudo nerdctl run --rm --network "$1" --entrypoint timeout "${PG_IMG}" 4 bash -c "exec 3<>/dev/tcp/$2/$3" 2>&1)"
+  rc=$?
+}
+# blocked LABEL: the last probe must have timed out; any other outcome is a failure
+blocked() {
+  case "${rc}" in
+    124) ok "blocked, timed out (exit 124): $1" ;;
+    0) bad "connected: $1" ;;
+    1) bad "refused (exit 1), the packet got through: $1" ;;
+    *) bad "unexpected exit ${rc} ($(tr '\n' ' ' <<<"${err}")): $1" ;;
+  esac
+}
 LIMA_GW="$(vm getent ahostsv4 host.lima.internal | awk 'NR==1 {print $1}')"
-echo "internal subnet: $(vm sudo nerdctl network inspect forgejo_forge-internal | grep -o '"Subnet": *"[^"]*"')"
-if probe forgejo "${PORT}"; then ok "control: postgres reaches forgejo:${PORT}"; else bad "CONTROL FAILED"; fi
-for t in 192.168.104.2:53 "${LIMA_GW}:22" 192.168.104.3:22 1.1.1.1:443 192.168.104.1:22 "192.168.104.1:${PORT}" 10.4.1.1:22; do
-  if probe "${t%:*}" "${t##*:}"; then bad "connected: ${t}"; else echo "ok:   no connection (exit $?): ${t}"; fi
-done
-# a new connection into the internal network from another bridge: a throwaway container on
-# forge-front (the postgres image, already pulled) to postgres's internal address
 PG_IMG="$(vm sudo nerdctl inspect postgres --format '{{.Config.Image}}')"
 PG_IP="$(vm sudo nerdctl inspect postgres --format '{{(index .NetworkSettings.Networks "forgejo_forge-internal").IPAddress}}')"
-vm sudo nerdctl run --rm --network forgejo_forge-front --entrypoint timeout "${PG_IMG}" 4 bash -c "exec 3<>/dev/tcp/${PG_IP}/5432" 2>/dev/null; rc=$?
-if [ "${rc}" = 124 ]; then ok "forge-front to ${PG_IP}:5432 timed out (exit 124)"; else bad "forge-front to ${PG_IP}:5432 exit ${rc}"; fi
-vm sudo nft -n list chain inet services_fw forward | grep 'ip daddr 10.4.1.0/24 ip saddr !='   # its counter is now above 0
-vm curl -fsS "http://127.0.0.1:${PORT}/api/healthz"; echo   # the database still reports pass
+has "the internal network is 10.4.1.0/24" '"Subnet": *"10\.4\.1\.0/24"' "$(vm sudo nerdctl network inspect forgejo_forge-internal)"
+probe forgejo_forge-internal forgejo "${PORT}"
+if [ "${rc}" = 0 ]; then ok "control: postgres reaches forgejo:${PORT}"; else bad "CONTROL: postgres does not reach forgejo:${PORT}, exit ${rc}"; fi
+for t in 192.168.104.2:53 "${LIMA_GW}:22" 1.1.1.1:443 192.168.104.1:22 "192.168.104.1:${PORT}" 10.4.1.1:22; do
+  probe forgejo_forge-internal "${t%:*}" "${t##*:}"
+  blocked "internal network to ${t}"
+done
+# a new connection into the internal network from another bridge (forge-front) to postgres's internal address;
+# the rule `ip daddr 10.4.1.0/24 ip saddr != 10.4.1.0/24` drops it with no help from CNI
+probe forgejo_forge-front "${PG_IP}" 5432
+blocked "forge-front to ${PG_IP}:5432"
+
+echo "== the drop into the internal network counted the probes, and the database still passes"
+fwd="$(vm sudo nft list chain inet services_fw forward)"
+n="$(grep 'ip daddr 10.4.1.0/24 ip saddr !=' <<<"${fwd}" | head -1 | grep -Eo 'counter packets [0-9]+' | grep -Eo '[0-9]+$')"
+if [ "${n:-0}" -gt 0 ]; then ok "forward: the drop into the internal network has ${n} packets counted"; else bad "forward: the drop into the internal network has no packets counted"; fi
+if health="$(vm curl -fsS "http://127.0.0.1:${PORT}/api/healthz")"; then has "after the probes, the database still reports pass" '"status": *"pass"' "${health}"; else bad "after the probes, the forge did not answer"; fi
 ```
 
-Expected: every line `ok:`; the two health checks print the JSON with the database `pass`; the time-out probes
-exit 124 (a refusal, exit 1, means the packet got through); and the last `nft` line shows the rule into the
-internal network with a packet count above 0. The `CNI-` chains and `LIMADNS` are the ones a restart used to
-remove, and the `FAIL:` lines name what is missing. `192.168.104.3` is the second VM on `user-v2`; use any other
-VM's address if it differs.
+Expected: every line that is not a `==` heading is `ok:`, and no line is `FAIL:`. A probe is `ok:` only when it prints
+`blocked, timed out (exit 124)`, which shows the inner exit code of its container. A `FAIL:` probe line is one of
+`refused (exit 1), the packet got through` (a refused connection, so the filter let the packet out or in),
+`connected` (exit 0), or `unexpected exit N (message)` for any other code, where the message is the container's
+stderr. `FAIL: CONTROL` means postgres cannot reach forgejo on the internal network. The rule checks name each
+missing chain or rule, including the `CNI-` chains and `LIMADNS` that a restart used to remove. The subnet line
+checks that the internal network is `10.4.1.0/24`. No other output is expected.
+
+Reaching another VM is not tested here: no VM is behind `192.168.104.3` on `user-v2`, since `services` is the only
+VM there. V1 (vergil-project/vergil-services#8) tests that once an agent VM has joined `user-v2`.
 
 ### Checking the internal network live
 
-The block above includes this check. After a rebuild, the services host session runs this on the Mac. Postgres must reach Forgejo (the control) and
-nothing else: each probe below it must time out, and Forgejo must still reach Postgres.
+The internal-network part of the script above is this check. After a rebuild, the services host session runs the
+whole script on the Mac, not only this part, and expects these results from the internal network:
 
-```sh
-VM=services
-vm() { limactl shell "${VM}" -- "$@"; }
-probe() { vm sudo nerdctl exec postgres timeout 4 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
-LIMA_GW="$(vm getent ahostsv4 host.lima.internal | awk 'NR==1 {print $1}')"
-echo "internal subnet: $(vm sudo nerdctl network inspect forgejo_forge-internal | grep -o '"Subnet": *"[^"]*"')"
-vm sudo nft list chain inet services_fw input
-vm sudo nft list chain inet services_fw forward
-if probe forgejo 3300; then echo "control ok: postgres reaches forgejo:3300"; else echo "CONTROL FAILED"; fi
-for t in 192.168.104.2:53 "${LIMA_GW}:22" 192.168.104.3:22 1.1.1.1:443 192.168.104.1:22 192.168.104.1:3300 10.4.1.1:22; do
-  if probe "${t%:*}" "${t##*:}"; then echo "FAIL, connected: ${t}"; else echo "ok, no connection (exit $?): ${t}"; fi
-done
-# and a new connection into the internal network from another bridge (forge-front), which the
-# rule `ip daddr 10.4.1.0/24 ip saddr != 10.4.1.0/24` drops with no help from CNI
-PG_IMG="$(vm sudo nerdctl inspect postgres --format '{{.Config.Image}}')"
-PG_IP="$(vm sudo nerdctl inspect postgres --format '{{(index .NetworkSettings.Networks "forgejo_forge-internal").IPAddress}}')"
-vm sudo nerdctl run --rm --network forgejo_forge-front --entrypoint timeout "${PG_IMG}" 4 bash -c "exec 3<>/dev/tcp/${PG_IP}/5432" 2>/dev/null; echo "forge-front to ${PG_IP}:5432: exit $?"
-vm curl -fsS http://127.0.0.1:3300/api/healthz
-vm sudo nft list chain inet services_fw input
-vm sudo nft list chain inet services_fw forward
-```
+- the subnet: `ok:` for `the internal network is 10.4.1.0/24`;
+- the rule shapes: the `ok:` lines for the `input` and `forward` rules under `== the services ruleset`, including
+  the `ip daddr 10.4.1.0/24` drop that comes after `jump forge_dnat`;
+- the control: `ok: control: postgres reaches forgejo:3300`;
+- each probe, the six from the internal network and the one from forge-front: `ok: blocked, timed out (exit 124)`;
+- the counters: `ok:` for the forward drop into the internal network with a packet count above 0, and the database
+  still reporting `pass` after the probes.
 
-Expected: the subnet is `10.4.1.0/24`; the `input` chain lists the `ip saddr 10.4.1.0/24 fib daddr type local ct
-state new,invalid counter drop` rule and an `iifname != { "eth0", "lo" } meta nfproto ipv6 counter drop` rule; the
-`forward` chain lists the `ip saddr 10.4.1.0/24 ip daddr != 10.4.1.0/24 ct state new,invalid counter drop` rule
-and a `meta nfproto ipv6 counter drop` rule, and, after `jump forge_dnat`, the `ip daddr 10.4.1.0/24 ip saddr !=
-10.4.1.0/24 ct state new,invalid counter drop` rule; the control connects; the throwaway container on `forge-front`
-reaches `postgres` on its internal address with exit 124 (the new rule's counter rises); the seven probes (the Lima gateway,
-`host.lima.internal`, another `user-v2` address, a public address, and the VM itself: its shared address on ports
-22 and 3300, and the internal bridge gateway `10.4.1.1` on port 22) all time out (exit 124); the health check
-reports the database as `pass`; and the second listings show the packet counters of the `input` and `forward`
-drop rules raised by the probes. `192.168.104.3` is the second VM on `user-v2`; use any other VM's
-address if it differs. A refused connection (exit 1) is no failure of the filter but means the packet got
-through.
+The six probes from the internal network reach the Lima DNS and gateway (`192.168.104.2:53`), `host.lima.internal`
+on port 22, a public address (`1.1.1.1:443`), the VM itself on its shared address (ports 22 and 3300) and the
+internal bridge gateway (`10.4.1.1:22`). Each must time out.
 
 ## Where the stack lives in the VM
 
