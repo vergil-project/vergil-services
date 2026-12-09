@@ -210,8 +210,8 @@ pre-upgrade snapshot's `status`, which releases that snapshot to retention. It c
 
 ## Changing the template or the packet filter
 
-The packet filter is written by the template's provisioning, which Lima runs once, when the VM is first
-created. A change to `lima/services.yaml` therefore reaches the running VM only when the VM is recreated:
+The packet filter is written by the template's provisioning, and its unit loads it at every boot. A change to
+`lima/services.yaml` reaches the running VM only when the VM is recreated:
 
 ```sh
 git pull          # in this repository's main clone, on develop
@@ -223,9 +223,99 @@ disk's contents, so Forgejo's and Postgres's data survive it, and `up` starts th
 disk. It takes the lifecycle lock and needs the VM stopped or absent, which its own `down` ensures. Forgejo
 is unavailable while it runs. A backup before it is cheap (`bin/services backup`).
 
+### How the ruleset is loaded at boot
+
+`services-firewall.service` (written by the template) runs `nft -f /etc/services.nft`, which replaces only
+`table inet services_fw` (the file declares the table, deletes it and declares it again, in one transaction).
+It is ordered before `network-pre.target` and before `containerd.service`, and containerd's drop-in adds
+`After=` and `Wants=` on it and an `ExecStartPre` that fails unless the table is loaded. The unit has no stop
+action, so stopping it flushes nothing.
+
+Ubuntu's own `nftables.service` is masked: its stop runs a flush of the whole ruleset, which would remove the
+rules containerd's CNI plugins install for the container networks (NAT for the published port, isolation
+between the bridges) and Lima's `LIMADNS` chain, all of which are installed after the ruleset is loaded. Nothing
+in the template restarts or stops it, loads Ubuntu's `/etc/nftables.conf` (which now only includes
+`/etc/services.nft`) or flushes the ruleset. `tests/check-template.sh` pins all of this.
+
+`services_fw` alone keeps the internal network (`10.4.1.0/24`) isolated, whatever CNI installs: a new
+connection into it from any source outside it is dropped in `forward`, after the forge port's DNAT exception
+(which the internal network's own drops precede). The other bridge pair, `bridge` and `forge-front`, carries no
+boundary the spec requires and has no rule of its own; CNI's isolation between them is defense in depth only.
+
+### Checking the services VM after a restart
+
+After `bin/services down` then `bin/services up` (or any VM restart: the backup, a Mac reboot), the services host
+session runs this on the Mac. Each line prints `ok:` or `FAIL:`; none may print `FAIL:`.
+
+```sh
+VM=services
+PORT=3300   # FORGE_PORT
+vm() { limactl shell "${VM}" -- "$@"; }
+ok() { echo "ok:   $*"; }
+bad() { echo "FAIL: $*"; }
+has() { if grep -Eq "$2" <<<"$3"; then ok "$1"; else bad "$1"; fi; }
+
+echo "== the forge answers on its published port"
+curl -fsS "http://127.0.0.1:${PORT}/api/healthz" && echo && ok "from the Mac, 127.0.0.1:${PORT}" || bad "from the Mac"
+vm curl -fsS "http://127.0.0.1:${PORT}/api/healthz" && echo && ok "inside the VM, 127.0.0.1:${PORT}" || bad "inside the VM"
+
+echo "== the boot order, and nothing that flushes the whole ruleset"
+[ "$(vm systemctl is-active services-firewall.service)" = active ] && ok "services-firewall.service is active" || bad "services-firewall.service is not active"
+[ "$(vm systemctl is-enabled nftables.service 2>&1)" = masked ] && ok "nftables.service is masked" || bad "nftables.service is not masked"
+has "containerd is ordered after services-firewall.service" 'services-firewall\.service' "$(vm systemctl show containerd.service -p After)"
+fw="$(vm systemctl show services-firewall.service -p ActiveEnterTimestampMonotonic --value)"
+cd="$(vm systemctl show containerd.service -p ActiveEnterTimestampMonotonic --value)"
+if [ "${fw}" -gt 0 ] && [ "${fw}" -lt "${cd}" ]; then ok "the services table was loaded before containerd started"; else bad "load order: firewall ${fw}, containerd ${cd}"; fi
+
+echo "== the other tables survived: CNI's NAT and isolation chains, Lima's LIMADNS"
+rs="$(vm sudo nft list ruleset)"
+for c in CNI-HOSTPORT-DNAT CNI-HOSTPORT-MASQ CNI-FORWARD CNI-ISOLATION-STAGE-1 LIMADNS; do has "chain ${c} present" "chain ${c} " "${rs}"; done
+has "the forge port's DNAT rule is present" "dport ${PORT}.*dnat" "${rs}"
+
+echo "== the services ruleset, with the internal network's rules"
+fwd="$(vm sudo nft -n list chain inet services_fw forward)"
+inp="$(vm sudo nft -n list chain inet services_fw input)"
+NEW='ct state (new,invalid|invalid,new)'
+has "forward: internal to outside dropped" "ip saddr 10\.4\.1\.0/24 ip daddr != 10\.4\.1\.0/24 ${NEW} counter packets [0-9]+ bytes [0-9]+ drop" "${fwd}"
+has "forward: DNAT hairpin from internal dropped" "ip saddr 10\.4\.1\.0/24 ct status dnat ${NEW} counter packets [0-9]+ bytes [0-9]+ drop" "${fwd}"
+has "forward: outside into internal dropped" "ip daddr 10\.4\.1\.0/24 ip saddr != 10\.4\.1\.0/24 ${NEW} counter packets [0-9]+ bytes [0-9]+ drop" "${fwd}"
+has "forward: IPv6 dropped" "meta nfproto ipv6 counter packets [0-9]+ bytes [0-9]+ drop" "${fwd}"
+has "input: internal to the VM itself dropped" "ip saddr 10\.4\.1\.0/24 fib daddr type local ${NEW} counter packets [0-9]+ bytes [0-9]+ drop" "${inp}"
+has "input: IPv6 from a bridge dropped" 'iifname != \{ "?eth0"?, "?lo"? \} meta nfproto ipv6 counter' "${inp}"
+a="$(grep -n 'ip saddr 10\.4\.1\.0/24 ct status dnat' <<<"${fwd}" | head -1 | cut -d: -f1)"
+b="$(grep -n 'jump forge_dnat' <<<"${fwd}" | head -1 | cut -d: -f1)"
+c="$(grep -n 'ip daddr 10\.4\.1\.0/24 ip saddr !=' <<<"${fwd}" | head -1 | cut -d: -f1)"
+if [ -n "${a}" ] && [ -n "${b}" ] && [ -n "${c}" ] && [ "${a}" -lt "${b}" ] && [ "${b}" -lt "${c}" ]; then ok "forward order: the internal drops, then jump forge_dnat, then the drop into the internal network"; else bad "forward order (${a} ${b} ${c})"; fi
+has "output sends the job runtime's uid to job_out" 'meta skuid 2000 jump job_out' "$(vm sudo nft -n list chain inet services_fw output)"
+has "chain job_out is present" 'chain job_out' "$(vm sudo nft list table inet services_fw)"
+
+echo "== the internal network: the control, then every probe must time out (exit 124)"
+probe() { vm sudo nerdctl exec postgres timeout 4 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
+LIMA_GW="$(vm getent ahostsv4 host.lima.internal | awk 'NR==1 {print $1}')"
+echo "internal subnet: $(vm sudo nerdctl network inspect forgejo_forge-internal | grep -o '"Subnet": *"[^"]*"')"
+if probe forgejo "${PORT}"; then ok "control: postgres reaches forgejo:${PORT}"; else bad "CONTROL FAILED"; fi
+for t in 192.168.104.2:53 "${LIMA_GW}:22" 192.168.104.3:22 1.1.1.1:443 192.168.104.1:22 "192.168.104.1:${PORT}" 10.4.1.1:22; do
+  if probe "${t%:*}" "${t##*:}"; then bad "connected: ${t}"; else echo "ok:   no connection (exit $?): ${t}"; fi
+done
+# a new connection into the internal network from another bridge: a throwaway container on
+# forge-front (the postgres image, already pulled) to postgres's internal address
+PG_IMG="$(vm sudo nerdctl inspect postgres --format '{{.Config.Image}}')"
+PG_IP="$(vm sudo nerdctl inspect postgres --format '{{(index .NetworkSettings.Networks "forgejo_forge-internal").IPAddress}}')"
+vm sudo nerdctl run --rm --network forgejo_forge-front --entrypoint timeout "${PG_IMG}" 4 bash -c "exec 3<>/dev/tcp/${PG_IP}/5432" 2>/dev/null; rc=$?
+if [ "${rc}" = 124 ]; then ok "forge-front to ${PG_IP}:5432 timed out (exit 124)"; else bad "forge-front to ${PG_IP}:5432 exit ${rc}"; fi
+vm sudo nft -n list chain inet services_fw forward | grep 'ip daddr 10.4.1.0/24 ip saddr !='   # its counter is now above 0
+vm curl -fsS "http://127.0.0.1:${PORT}/api/healthz"; echo   # the database still reports pass
+```
+
+Expected: every line `ok:`; the two health checks print the JSON with the database `pass`; the time-out probes
+exit 124 (a refusal, exit 1, means the packet got through); and the last `nft` line shows the rule into the
+internal network with a packet count above 0. The `CNI-` chains and `LIMADNS` are the ones a restart used to
+remove, and the `FAIL:` lines name what is missing. `192.168.104.3` is the second VM on `user-v2`; use any other
+VM's address if it differs.
+
 ### Checking the internal network live
 
-After a rebuild, the services host session runs this on the Mac. Postgres must reach Forgejo (the control) and
+The block above includes this check. After a rebuild, the services host session runs this on the Mac. Postgres must reach Forgejo (the control) and
 nothing else: each probe below it must time out, and Forgejo must still reach Postgres.
 
 ```sh
@@ -240,6 +330,11 @@ if probe forgejo 3300; then echo "control ok: postgres reaches forgejo:3300"; el
 for t in 192.168.104.2:53 "${LIMA_GW}:22" 192.168.104.3:22 1.1.1.1:443 192.168.104.1:22 192.168.104.1:3300 10.4.1.1:22; do
   if probe "${t%:*}" "${t##*:}"; then echo "FAIL, connected: ${t}"; else echo "ok, no connection (exit $?): ${t}"; fi
 done
+# and a new connection into the internal network from another bridge (forge-front), which the
+# rule `ip daddr 10.4.1.0/24 ip saddr != 10.4.1.0/24` drops with no help from CNI
+PG_IMG="$(vm sudo nerdctl inspect postgres --format '{{.Config.Image}}')"
+PG_IP="$(vm sudo nerdctl inspect postgres --format '{{(index .NetworkSettings.Networks "forgejo_forge-internal").IPAddress}}')"
+vm sudo nerdctl run --rm --network forgejo_forge-front --entrypoint timeout "${PG_IMG}" 4 bash -c "exec 3<>/dev/tcp/${PG_IP}/5432" 2>/dev/null; echo "forge-front to ${PG_IP}:5432: exit $?"
 vm curl -fsS http://127.0.0.1:3300/api/healthz
 vm sudo nft list chain inet services_fw input
 vm sudo nft list chain inet services_fw forward
@@ -248,7 +343,9 @@ vm sudo nft list chain inet services_fw forward
 Expected: the subnet is `10.4.1.0/24`; the `input` chain lists the `ip saddr 10.4.1.0/24 fib daddr type local ct
 state new,invalid counter drop` rule and an `iifname != { "eth0", "lo" } meta nfproto ipv6 counter drop` rule; the
 `forward` chain lists the `ip saddr 10.4.1.0/24 ip daddr != 10.4.1.0/24 ct state new,invalid counter drop` rule
-and a `meta nfproto ipv6 counter drop` rule; the control connects; the seven probes (the Lima gateway,
+and a `meta nfproto ipv6 counter drop` rule, and, after `jump forge_dnat`, the `ip daddr 10.4.1.0/24 ip saddr !=
+10.4.1.0/24 ct state new,invalid counter drop` rule; the control connects; the throwaway container on `forge-front`
+reaches `postgres` on its internal address with exit 124 (the new rule's counter rises); the seven probes (the Lima gateway,
 `host.lima.internal`, another `user-v2` address, a public address, and the VM itself: its shared address on ports
 22 and 3300, and the internal bridge gateway `10.4.1.1` on port 22) all time out (exit 124); the health check
 reports the database as `pass`; and the second listings show the packet counters of the `input` and `forward`

@@ -621,15 +621,17 @@ services VM must start first.
 Only the services VM may hold the Mac's `127.0.0.1:<FORGE_PORT>`. `up` and `status` check, with `lsof`, that
 its only listener is the services VM's own Lima host agent, and exit 1 naming the process otherwise.
 
-The VM's packet filter is the network boundary: one nftables ruleset, in the template, loaded at boot by
-`nftables.service` in place of Ubuntu's default file. On the shared interface it accepts only TCP
+The VM's packet filter is the network boundary: one nftables ruleset, in the template, loaded at every boot, before
+containerd, by its own `services-firewall.service`, which replaces only its own table and flushes nothing (Ubuntu's
+`nftables.service` is masked, so a restart keeps CNI's and Lima's rules). On the shared interface it accepts only TCP
 `FORGE_PORT` and Lima's own management path (keyed by its source address), and it forwards nothing from the
 shared interface into a container subnet except a connection DNATed to Forgejo's published port.
 
 The `forward` chain also keeps the stack's internal container network (`forgejo_forge-internal`, Forgejo and
 Postgres only, `10.4.1.0/24`, defined once as `FORGE_INTERNAL_NET`) to itself: a new connection from it to any
 address outside it is dropped, and no IPv6 is forwarded. The `input` chain likewise drops a new connection from
-it to any address of the VM itself, and IPv6 from a bridge; the forge port's DNAT exception does not apply to a
+it to any address of the VM itself, and IPv6 from a bridge. A new connection into it from any source outside it is
+dropped too, so the ruleset alone isolates it whatever CNI installs; the forge port's DNAT exception does not apply to a
 new connection from it. `nerdctl compose` does not enforce `internal: true`,
 so the ruleset does. A template change reaches the running VM only when it is recreated; see
 [Changing the template or the packet filter](docs/operating.md#changing-the-template-or-the-packet-filter).
