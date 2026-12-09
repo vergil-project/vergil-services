@@ -127,6 +127,8 @@ t_vm_stub() {
 #   mounted        present once /srv/services is mounted
 #   nerdctl_fail   present: `nerdctl run` exits 1
 #   register_fail  present: the runner's forge-side registration (`nerdctl exec ... register`) exits 1
+#                  with a non-transient error
+#   register_transient  present: the registration exits 1 with a transient error (connection refused)
 # chown only logs (the container's user may not own what the VM's table names); chmod logs
 # and applies, so a check can read the modes back with `stat -f %Lp`.
 t_install_vm_stubs() {
@@ -191,13 +193,17 @@ case "${1:-}" in
     ;;
   exec)
     # The forge-side registration: the secret arrives on stdin, never in argv; the UUID it
-    # prints is a function of the secret, so the same secret gives the same UUID.
+    # prints is a function of the secret, so the same secret gives the same UUID. Like the
+    # real CLI, it takes exactly 40 bytes: any other length is refused, a trailing newline too.
     case " $* " in
       *" forgejo-cli actions register "*)
-        secret="$(cat)"
-        echo "nerdctl register stdin-bytes=${#secret}" >>"${T_LOG}"
-        [ ! -e "${T_STATE}/register_fail" ] || { echo "nerdctl stub: register failed" >&2; exit 1; }
-        [ -n "${secret}" ] || { echo "nerdctl stub: register read no secret on stdin" >&2; exit 1; }
+        secret="$(cat; printf x)"
+        secret="${secret%x}"
+        bytes="$(printf '%s' "${secret}" | wc -c | tr -d ' ')"
+        echo "nerdctl register stdin-bytes=${bytes}" >>"${T_LOG}"
+        [ "${bytes}" = 40 ] || { echo "Error: the secret must be exactly 40 characters long, not ${bytes}" >&2; exit 1; }
+        [ ! -e "${T_STATE}/register_transient" ] || { echo "Error: Post \"https://forge.home.arpa/api/v1/runner\": dial tcp 127.0.0.1:3300: connect: connection refused" >&2; exit 1; }
+        [ ! -e "${T_STATE}/register_fail" ] || { echo "Error: the forge refused the runner's registration: unknown label" >&2; exit 1; }
         hash="$(printf '%s' "${secret}" | shasum -a 256 | cut -c1-32)"
         printf '%s-%s-%s-%s-%s\n' "${hash:0:8}" "${hash:8:4}" "${hash:12:4}" "${hash:16:4}" "${hash:20:12}"
         ;;

@@ -23,12 +23,37 @@ RUNNER_UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 _runner_secret_file() { printf '%s\n' "${DATA_ROOT:-/srv/services}/forgejo/secrets/runner_secret"; }
 _runner_dir() { printf '%s\n' "${SERVICES_ROOT}/services/forgejo/runner"; }
 
+# RUNNER_TRANSIENT_ERRORS: the registration errors that can clear by themselves, one ERE per
+# entry, matched case-insensitively against the register command's output inside the VM. The
+# runner's registration retries on these only; any other error fails at once. Each entry says
+# why it is transient:
+RUNNER_TRANSIENT_ERRORS=(
+  'connection refused'  # the forge's listener is not up yet (it is still starting)
+  'dial tcp'            # the client could not reach the forge yet (a connect error, as above)
+  'i/o timeout'         # the forge did not answer in time; it may be busy starting
+  'timed out'           # the same, worded by another layer
+  'starting up'         # the forge reports that it is still starting
+  'no such container'   # the Forgejo container is not created yet (up has not finished it)
+  'is not running'      # the Forgejo container exists but has not started yet
+  '\bEOF\b'             # the forge closed the connection before it answered, as it starts
+)
+# The exit status of the VM script when the register command fails with a transient error.
+RUNNER_REGISTER_TRANSIENT_EXIT=75
+
+# _runner_transient_re: the transient patterns as one ERE, for the VM script.
+_runner_transient_re() {
+  local IFS='|'
+  printf '%s\n' "${RUNNER_TRANSIENT_ERRORS[*]}"
+}
+
 # runner_register: the forge side of the fixed registration. Runs
 # `forgejo forgejo-cli actions register --secret-stdin` in the Forgejo container, inside the
-# VM, with the runner secret file on its stdin: the secret is never in an argument and never
-# reaches the Mac. It prints the runner's UUID, the same one on every run for the same secret.
-# The forge may still be starting, so it tries again for RUNNER_REGISTER_WAIT_SECONDS
-# (default 60).
+# VM, with the runner secret on its stdin: the secret is never in an argument and never
+# reaches the Mac. The file's one trailing newline, if present, is stripped before the
+# secret is sent (bootstrap writes none; disks bootstrapped earlier have one), and no other
+# byte is trimmed. It prints the runner's UUID, the same one on every run for the same secret.
+# A transient error (RUNNER_TRANSIENT_ERRORS) is retried for RUNNER_REGISTER_WAIT_SECONDS
+# (default 60), one attempt a second; any other error fails at once, naming the error.
 runner_register() {
   local secret waited=0 limit="${RUNNER_REGISTER_WAIT_SECONDS:-60}" rc=0 out uuids count
   secret="$(_runner_secret_file)"
@@ -46,13 +71,34 @@ runner_register() {
       _vm_var container "${FORGEJO_CONTAINER}"
       _vm_var name "${RUNNER_NAME}"
       _vm_var labels "${RUNNER_LABELS}"
+      _vm_var transient "$(_runner_transient_re)"
+      _vm_var transient_exit "${RUNNER_REGISTER_TRANSIENT_EXIT}"
       cat <<'VM_SCRIPT'
-nerdctl exec -i "${container}" forgejo forgejo-cli actions register --secret-stdin --name "${name}" --labels "${labels}" <"${secret}"
+# The secret, with exactly one trailing newline stripped if present. The x keeps cat's
+# output from losing its newlines to command substitution; a failing cat fails the script.
+value="$(cat "${secret}" && printf x)"
+value="${value%x}"
+value="${value%$'\n'}"
+rc=0
+out="$(printf '%s' "${value}" | nerdctl exec -i "${container}" forgejo forgejo-cli actions register --secret-stdin --name "${name}" --labels "${labels}" 2>&1)" || rc=$?
+if [ "${rc}" -eq 0 ]; then
+  printf '%s\n' "${out}"
+  exit 0
+fi
+printf '%s\n' "${out}"
+if grep -qiE "${transient}" <<<"${out}"; then
+  exit "${transient_exit}"
+fi
+exit 1
 VM_SCRIPT
     } | _vm_script)" || rc=$?
     [ "${rc}" -eq 0 ] && break
+    if [ "${rc}" -ne "${RUNNER_REGISTER_TRANSIENT_EXIT}" ]; then
+      err "the runner's registration with the forge failed at once (exit ${rc}): ${out}"
+      return 1
+    fi
     if [ "${waited}" -ge "${limit}" ]; then
-      err "the runner's registration with the forge failed (exit ${rc})"
+      err "the runner's registration with the forge still failed after ${limit} seconds of transient errors (exit ${rc}): ${out}"
       return 1
     fi
     sleep 1
