@@ -11,6 +11,9 @@ export REAL_CP
 
 t_init
 t_setup_services
+# the forge networks nerdctl lists and inspects once the stack has created them, on the pinned subnets
+printf 'bridge\nforgejo_forge-front\nforgejo_forge-internal\nhost\nnone\n' >"${T_STATE}/networks"
+echo '[{"Name":"forgejo_forge-internal","IPAM":{"Config":[{"Subnet":"10.4.1.0/24"}]}},{"Name":"forgejo_forge-front","IPAM":{"Config":[{"Subnet":"10.4.2.0/24"}]}}]' >"${T_STATE}/network-inspect.json"
 t_stub_defaults
 
 t_stub cp <<'EOF'

@@ -248,6 +248,28 @@ delivered locally. The runner's cache is disabled in `services/forgejo/runner/co
 listeners on every interface, on ephemeral ports), and the after-restart check below fails on any TCP listener that is
 not SSH, the forge port, the local resolver or containerd's own loopback port.
 
+### The forge networks' subnets
+
+The stack's two container networks have fixed subnets, both defined once in `lib/config.sh`: `FORGE_INTERNAL_NET`
+(`10.4.1.0/24`, `forgejo_forge-internal`, Forgejo and Postgres only), `FORGE_FRONT_NET` (`10.4.2.0/24`,
+`forgejo_forge-front`, Forgejo's published port) and `SERVICES_NETS` (`10.4.0.0/16`, the pool nerdctl draws from,
+which the packet filter names as `@svc_nets`). `services/forgejo/compose.yaml` pins each network to its variable,
+`lib/forgejo.sh` writes both into `compose.env`, and the template takes `FORGE_INTERNAL_NET` and `SERVICES_NETS`
+from the same file, so the firewall's `FORGE_INTERNAL_NET` and the network's subnet cannot disagree. `config_load`
+refuses a definition whose subnets are not networks written with their network address, lie outside `SERVICES_NETS`
+or overlap each other.
+
+Pinning is the primary control, but nerdctl creates a network only when it is absent, so a network made before the
+pin keeps the subnet it had. `up` therefore reads the live subnet of each forge network before it starts the stack,
+and refuses to start the stack when one differs from its definition. The refusal names the live subnet and the
+defined one, and nothing starts. Once the stack is up, `up` requires both networks to exist on their subnets.
+`status` runs the same comparison and exits 1 on a mismatch.
+
+After a mismatch, the network must be created again. `bin/services rebuild` does that: it recreates the VM, whose
+containers and networks are on the VM's own disk, and keeps the data disk, so the Forgejo and Postgres data survive
+it. Then `up` creates both networks on their defined subnets. A subnet change in `lib/config.sh` is applied the same
+way: the template and the networks both change at the next rebuild, and `up` refuses the old networks until then.
+
 ### Checking the services VM after a restart
 
 After `bin/services down` then `bin/services up` (or any VM restart: the backup, a Mac reboot), the services host

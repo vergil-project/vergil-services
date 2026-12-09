@@ -50,8 +50,15 @@ services:
       - forge-front
 
 networks:
-  # Forgejo <-> Postgres only; nothing on it has a route out.
+  # Forgejo <-> Postgres only; nothing on it has a route out. Its subnet is pinned: nerdctl
+  # hands out subnets in creation order, and the packet filter names this one (lib/config.sh).
   forge-internal:
     internal: true
-  # Carries Forgejo's published port.
-  forge-front: {}
+    ipam:
+      config:
+        - subnet: ${FORGE_INTERNAL_NET:?FORGE_INTERNAL_NET is set by lib/forgejo.sh}
+  # Carries Forgejo's published port; its subnet is pinned the same way.
+  forge-front:
+    ipam:
+      config:
+        - subnet: ${FORGE_FRONT_NET:?FORGE_FRONT_NET is set by lib/forgejo.sh}

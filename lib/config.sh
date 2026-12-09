@@ -8,6 +8,15 @@ SERVICES_CONFIG_DIR_NAME="vergil-services"
 SERVICES_PYTHON_VERSION="3.15"
 _SERVICES_PYTHON=""
 
+# The forge stack's container subnets: constants, not configuration, and the one definition of
+# them. compose.yaml pins each network's subnet to these (lib/forgejo.sh writes them into
+# compose.env); the packet filter names the same values (lima/services.yaml, filled by
+# _render_template in lib/vm.sh). SERVICES_NETS is nerdctl's pool, the packet filter's
+# @svc_nets set. Change a value here and nowhere else: services_subnets_check holds them together.
+FORGE_INTERNAL_NET="10.4.1.0/24"   # forgejo_forge-internal: Forgejo <-> Postgres only
+FORGE_FRONT_NET="10.4.2.0/24"      # forgejo_forge-front: Forgejo's published port
+SERVICES_NETS="10.4.0.0/16"        # every container network the services VM may run
+
 # err <message>...: print an error line on stderr.
 err() { echo "services: $*" >&2; }
 
@@ -119,6 +128,36 @@ _config_set() {
   printf -v "${key}" '%s' "${value}"
 }
 
+# services_subnets_check: exit 1, naming the value, unless FORGE_INTERNAL_NET and FORGE_FRONT_NET
+# are IPv4 networks written with their network address, each inside SERVICES_NETS, and they do
+# not overlap. Python's ipaddress reads them: a regex would accept 10.4.1.1/24. config_load runs
+# it, so a bad definition stops every command.
+services_subnets_check() {
+  local py
+  py="$(services_python)" || return 1
+  "${py}" -I -c '
+import ipaddress, sys
+
+def parse(label, value):
+    try:
+        return ipaddress.IPv4Network(value, strict=True)
+    except ValueError as exc:
+        print(f"services: {label} = {value!r} is not an IPv4 network with its network address: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+services = parse("SERVICES_NETS", sys.argv[1])
+internal = parse("FORGE_INTERNAL_NET", sys.argv[2])
+front = parse("FORGE_FRONT_NET", sys.argv[3])
+for label, net in (("FORGE_INTERNAL_NET", internal), ("FORGE_FRONT_NET", front)):
+    if not net.subnet_of(services):
+        print(f"services: {label} = {net} is outside SERVICES_NETS = {services}; the packet filter names only SERVICES_NETS", file=sys.stderr)
+        sys.exit(1)
+if internal.overlaps(front):
+    print(f"services: FORGE_INTERNAL_NET = {internal} and FORGE_FRONT_NET = {front} overlap; each network needs its own subnet", file=sys.stderr)
+    sys.exit(1)
+' "${SERVICES_NETS}" "${FORGE_INTERNAL_NET}" "${FORGE_FRONT_NET}"
+}
+
 # config_load: set the configuration from its defaults, ~/.config/vergil-services/config.env
 # (KEY=VALUE lines; never sourced, so a value is never executed) and identities.toml.
 # Sets SERVICES_DATA_DISK (read only by the first bootstrap), SERVICES_DATA_DISK_SIZE,
@@ -164,6 +203,7 @@ config_load() {
   PROJECTS_DIR="$(_read_projects_dir)" || return 1
   # The default snapshot directory is canonicalised the same way its checks will see it.
   SERVICES_SNAPSHOT_DIR="$(canonical_path "${SERVICES_SNAPSHOT_DIR}")" || return 1
+  services_subnets_check || return 1
   return 0
 }
 

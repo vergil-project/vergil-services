@@ -51,9 +51,9 @@ and the managed Python that `vrg-host` installs with `uv`.
 | Command | What it does |
 |---|---|
 | `bin/services bootstrap` | The first run on a data disk: creates and excludes the disk (or checks an existing one), starts the VM, formats and mounts the disk, generates the instance secrets and `app.ini` inside the VM and sets every owner and mode. It refuses a disk that carries a file system. See [Bootstrap](#bootstrap). |
-| `bin/services up` | Checks the data disk, starts the VM, checks its shared-network address, writes `~/.config/vergil/services-hosts` and `services-forge-origin`, checks the Mac's `/etc/hosts`, then starts the stack once its data exists, checks the forge's port, then registers and starts the runner (see [The runner and its job runtime](#the-runner-and-its-job-runtime)). With no `forgejo/conf/app.ini` on the disk it starts the VM only and says `bootstrap` comes next. |
+| `bin/services up` | Checks the data disk, starts the VM, checks its shared-network address, writes `~/.config/vergil/services-hosts` and `services-forge-origin`, checks the Mac's `/etc/hosts`, then checks the forge networks' live subnets against their defined ones (a mismatch stops it before the stack starts, see [The network](#the-network)), then starts the stack once its data exists, checks the forge's port, then registers and starts the runner (see [The runner and its job runtime](#the-runner-and-its-job-runtime)). With no `forgejo/conf/app.ini` on the disk it starts the VM only and says `bootstrap` comes next. |
 | `bin/services down` | Stops the runner, then the stack cleanly, so Postgres shuts down first, then the VM. |
-| `bin/services status` | Shows the VM, its address, the data disk (name, size, use, Time Machine exclusion), the lifecycle lock, the forward and, once the stack runs, each container network's subnet and each container's address. It takes no lock and exits 1 when anything is wrong. |
+| `bin/services status` | Shows the VM, its address, the data disk (name, size, use, Time Machine exclusion), the lifecycle lock, the forward and, once the stack runs, each container network's subnet and each container's address; a forge network on a subnet other than its defined one is wrong. It takes no lock and exits 1 when anything is wrong. |
 | `bin/services rebuild` | `down`, recreate the VM from its template with the active disk attached, then `up`. It never changes a disk's contents. |
 | `bin/services exclude-disk [<disk>]` | Excludes the data disk's directory from Time Machine (the active disk when none is named), then checks it. |
 | `bin/services backup [--pre-upgrade]` | A verified snapshot of the stopped data disk, then retention. See [Snapshots, restore and upgrade](#snapshots-restore-and-upgrade). |
@@ -671,6 +671,12 @@ containerd, by its own `services-firewall.service`, which replaces only its own 
 shared interface into a container subnet except a connection DNATed to Forgejo's published port. The last rule of
 `forward` drops every new connection arriving on the shared interface, so a container network the ruleset does not
 name is covered by default. `bin/services status` fails if `nerdctl` lists a network besides the stack's three.
+
+The forge networks' subnets come from one definition in `lib/config.sh`: `FORGE_INTERNAL_NET` (`10.4.1.0/24`),
+`FORGE_FRONT_NET` (`10.4.2.0/24`) and `SERVICES_NETS` (`10.4.0.0/16`, nerdctl's pool). `compose.yaml` pins each
+network to its subnet, and the template's `FORGE_INTERNAL_NET` and `@svc_nets` are rendered from the same values.
+nerdctl creates a network only when it is absent, so `up` also compares each live network's subnet with its
+definition and refuses to start the stack on a mismatch; `status` exits 1 on one. `docs/operating.md` says what to do.
 
 The `forward` chain also keeps the stack's internal container network (`forgejo_forge-internal`, Forgejo and
 Postgres only, `10.4.1.0/24`, defined once as `FORGE_INTERNAL_NET`) to itself: a new connection from it to any

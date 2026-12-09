@@ -1,9 +1,9 @@
 # The services VM: Ubuntu 24.04 arm64 under Lima, the home enterprise's one services host.
 # Written from docs/decisions/0001-bootstrap-spike.md. Not used as it is: vm_recreate
 # (lib/vm.sh) fills the placeholders, each written between two pairs of at signs, from the
-# configuration and the active data disk and creates the instance from the result. Every
-# placeholder in a YAML value position is a quoted string here, so this file is valid
-# YAML as it stands.
+# configuration, the forge subnets (lib/config.sh's constants, which compose.yaml pins too) and
+# the active data disk, and creates the instance from the result. Every placeholder in a YAML
+# value position is a quoted string here, so this file is valid YAML as it stands.
 
 vmType: "vz"
 arch: "aarch64"
@@ -77,13 +77,13 @@ provision:
       define LIMA_GW = 192.168.104.2     # Lima's management path (SSH) source; also host.lima.internal
       define FORGE_PORT = @@FORGE_PORT@@
       define JOB_UID = 2000              # user "runner": rootless podman jobs and the runner daemon
-      define FORGE_INTERNAL_NET = 10.4.1.0/24 # forgejo_forge-internal, nerdctl's pool (decision record 0001): Forgejo <-> Postgres only
+      define FORGE_INTERNAL_NET = @@FORGE_INTERNAL_NET@@ # forgejo_forge-internal, pinned in compose.yaml (lib/config.sh; decision record 0001): Forgejo <-> Postgres only
 
       table inet services_fw
       delete table inet services_fw
 
       table inet services_fw {
-        set svc_nets { type ipv4_addr; flags interval; elements = { 10.4.0.0/16 } }   # nerdctl subnets
+        set svc_nets { type ipv4_addr; flags interval; elements = { @@SERVICES_NETS@@ } }   # nerdctl's pool (lib/config.sh)
         set private_nets { type ipv4_addr; flags interval;
           elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
                        172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } }

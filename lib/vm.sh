@@ -198,6 +198,8 @@ _render_template() {
     -e "s/@@SERVICES_ADDRESS@@/${SERVICES_ADDRESS}/g" \
     -e "s/@@HOSTS_LINE@@/$(hosts_line "${SERVICES_ADDRESS}")/g" \
     -e "s/@@ACTIVE_DISK@@/${disk}/g" \
+    -e "s|@@FORGE_INTERNAL_NET@@|${FORGE_INTERNAL_NET}|g" \
+    -e "s|@@SERVICES_NETS@@|${SERVICES_NETS}|g" \
     "${template}"
 }
 
@@ -426,6 +428,7 @@ cmd_status() {
       0)
         forward_check || problems=1
         _networks_check || problems=1
+        forgejo_subnets_check || problems=1
         _stack_status || problems=1
         ;;
       1) echo "stack: no ${APP_INI} yet; run bin/services bootstrap" ;;
