@@ -160,7 +160,7 @@ mksnap() {
 # disk is excluded, the VM's owners and modes are right, and no snapshot exists yet.
 fresh() {
   : >"${T_LOG}"
-  rm -rf "${SNAPDIR}" "${LOCKDIR}" "${HOME}/.lima/_disks" "${T_VM}/srv" "${T_VM}/etc/vergil-services"
+  rm -rf "${SNAPDIR}" "${LOCKDIR}" "${HOME}/.lima/_disks" "${T_VM:?}/srv" "${T_VM:?}/etc/vergil-services"
   rm -f "${ACTIVE}" "${T_STATE}"/report_forward "${T_STATE}"/curl_fail "${T_STATE}"/pg_fail \
     "${T_STATE}"/compose_fail "${T_STATE}/excluded" "${HOME}/.config/vergil-services/config.env"
   : >"${DISKS}"
