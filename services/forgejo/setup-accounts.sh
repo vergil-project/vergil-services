@@ -18,10 +18,15 @@ FORGE_LIMIT_PROBE="vrg-limit-check"
 # The agent token as the run holds it, in memory: the file's, or the one minted. Empty otherwise.
 FORGE_AGENT_TOKEN=""
 
-# setup_accounts_run: the whole setup, in order. Any failure stops it; the throwaway
-# administrator is deleted on the way out whether it stops or ends.
+# setup_accounts_run: the whole setup, in order. The leftover sweep comes first: it deletes the
+# earlier throwaway administrators when another administrator exists, and defers the last one.
+# forge-admin is then made by the server-side command, so a deferred leftover can be deleted once
+# it exists. Only then is the run's own throwaway administrator opened, for the API calls. Any
+# failure stops it; the throwaway is deleted on the way out whether it stops or ends.
 setup_accounts_run() {
   forge_api_leftovers_remove || return 1
+  _setup_admin_ensure || return 1
+  forge_api_leftovers_delete_deferred || return 1
   forge_api_session || return 1
   _setup_users || return 1
   _setup_org || return 1
@@ -31,6 +36,17 @@ setup_accounts_run() {
   _setup_limit_checks || return 1
   FORGE_AGENT_TOKEN=""
   forge_api_end
+}
+
+# _setup_user_report <name> <show|hide>: report a created account. The generated password is
+# printed once when <show> is "show", and dropped otherwise. It is read from FORGE_CREATED_CREDENTIAL.
+_setup_user_report() {
+  local name="$1" show="$2"
+  if [ "${show}" = show ]; then
+    echo "the generated password for ${name}, shown once, is: ${FORGE_CREATED_CREDENTIAL}"
+  fi
+  FORGE_CREATED_CREDENTIAL=""
+  echo "created the account ${name}"
 }
 
 # _setup_user_ensure <name> <show|hide> <create flags>...: create the account unless it exists.
@@ -44,19 +60,39 @@ _setup_user_ensure() {
     return 0
   fi
   forge_user_create "${name}" "$@" || return 1
-  if [ "${show}" = show ]; then
-    echo "the generated password for ${name}, shown once, is: ${FORGE_CREATED_CREDENTIAL}"
-  fi
-  FORGE_CREATED_CREDENTIAL=""
-  echo "created the account ${name}"
+  _setup_user_report "${name}" "${show}"
 }
 
-# _setup_users: the human account, the organization administrator (a site administrator, for the
-# web UI only) and the agent account, which authenticates by token alone, so its password is
-# dropped.
+# _setup_admin_ensure: forge-admin, the site administrator for the web UI. It is made before any
+# session, by the server-side command with --admin, which needs no token, so the account list is
+# read instead of the API. An account that exists must already be an administrator; setup does not
+# change it, and an error names it.
+_setup_admin_ensure() {
+  local rows name admin status="absent"
+  rows="$(_forge_user_rows)" || return 1
+  while IFS=$'\t' read -r name admin; do
+    if [ "${name}" = "${FORGE_ADMIN_USER}" ]; then
+      if [ "${admin}" = true ]; then status="admin"; else status="user"; fi
+    fi
+  done <<<"${rows}"
+  case "${status}" in
+    admin)
+      echo "the account ${FORGE_ADMIN_USER} exists"
+      return 0
+      ;;
+    user)
+      err "the account ${FORGE_ADMIN_USER} exists and is not an administrator; setup does not change it"
+      return 1
+      ;;
+  esac
+  forge_user_create "${FORGE_ADMIN_USER}" --admin --must-change-password || return 1
+  _setup_user_report "${FORGE_ADMIN_USER}" show
+}
+
+# _setup_users: the human account and the agent account, which authenticates by token alone, so its
+# password is dropped. forge-admin is made by _setup_admin_ensure, before the session.
 _setup_users() {
   _setup_user_ensure "${FORGE_HUMAN_USER}" show --must-change-password || return 1
-  _setup_user_ensure "${FORGE_ADMIN_USER}" show --admin --must-change-password || return 1
   _setup_user_ensure "${FORGE_AGENT_USER}" hide --must-change-password=false || return 1
 }
 
