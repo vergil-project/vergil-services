@@ -390,15 +390,155 @@ for ctr in json.loads(ctrs_text):
 '
 }
 
+# _guest_mac: the guest's eth0 MAC, read inside the VM with `ip -j link show eth0` and validated
+# as six lowercase hex pairs. The MAC in `limactl list --json` is not the guest's under user-v2,
+# so it is never read (docs/operating.md).
+_guest_mac() {
+  local py out mac
+  py="$(services_python)" || return 1
+  out="$(limactl shell "${SERVICES_VM}" -- ip -j link show "${SHARED_IF}")" \
+    || { err "cannot read the ${SHARED_IF} MAC inside the ${SERVICES_VM} VM"; return 1; }
+  mac="$(printf '%s\n' "${out}" | "${py}" -I -c '
+import json, re, sys
+
+iface = sys.argv[1]
+try:
+    address = json.load(sys.stdin)[0]["address"]
+except (ValueError, KeyError, IndexError, TypeError) as exc:
+    print(f"services: cannot read the {iface} MAC from ip -j output: {exc!r}", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(address, str) or not re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", address):
+    print(f"services: the {iface} MAC in ip -j output is not six lowercase hex pairs: {address!r}", file=sys.stderr)
+    sys.exit(1)
+print(address)
+' "${SHARED_IF}")" || return 1
+  printf '%s\n' "${mac}"
+}
+
+# _container_up <name>: exit 0 when the container exists and nerdctl inspect reports it running
+# (State.Running true and State.Status "running"); exit 1 when it is absent or not running, which
+# is a service that is down, not a tool error; exit 2 when nerdctl cannot be read or its state
+# is not what it reports.
+_container_up() {
+  local name="$1" py names out
+  py="$(services_python)" || return 2
+  names="$(limactl shell "${SERVICES_VM}" -- sudo nerdctl ps -a --format '{{.Names}}')" \
+    || { err "nerdctl ps -a failed in the ${SERVICES_VM} VM"; return 2; }
+  grep -qxF -- "${name}" <<<"${names}" || return 1
+  out="$(limactl shell "${SERVICES_VM}" -- sudo nerdctl inspect "${name}")" \
+    || { err "nerdctl inspect ${name} failed in the ${SERVICES_VM} VM"; return 2; }
+  printf '%s\n' "${out}" | "${py}" -I -c '
+import json, sys
+
+name = sys.argv[1]
+try:
+    state = json.load(sys.stdin)[0]["State"]
+    running, status = state["Running"], state["Status"]
+except (ValueError, KeyError, IndexError, TypeError) as exc:
+    print(f"services: cannot read the state of container {name} from nerdctl inspect: {exc!r}", file=sys.stderr)
+    sys.exit(2)
+sys.exit(0 if running is True and status == "running" else 1)
+' "${name}"
+}
+
+# _forgejo_health: exit 0 when Forgejo's health endpoint, read inside the VM, reports status
+# "pass" at the top level and every database check passes, with at least one database check
+# present. Otherwise exit 1, naming on stderr what was seen: an endpoint that cannot be read, a
+# reply that is not a JSON object, a top-level status other than pass, or a database check that
+# is missing, empty or not passing.
+_forgejo_health() {
+  local py body rc=0
+  py="$(services_python)" || return 1
+  body="$(limactl shell "${SERVICES_VM}" -- curl -fsS "http://127.0.0.1:${FORGE_PORT}/api/healthz")" || rc=$?
+  if [ "${rc}" -ne 0 ]; then
+    err "forgejo's health endpoint could not be read inside the ${SERVICES_VM} VM (exit ${rc})"
+    return 1
+  fi
+  printf '%s\n' "${body}" | "${py}" -I -c '
+import json, sys
+
+text = sys.stdin.read()
+try:
+    data = json.loads(text)
+except ValueError as exc:
+    print(f"services: forgejo\x27s health reply is not JSON ({exc}): {text.strip()[:200]!r}", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(data, dict):
+    print(f"services: forgejo\x27s health reply is not a JSON object: {text.strip()[:200]!r}", file=sys.stderr)
+    sys.exit(1)
+
+problems = []
+top = data.get("status")
+if top != "pass":
+    problems.append(f"services: forgejo\x27s health check does not pass: top-level status is {top!r}, not \x27pass\x27")
+checks = data.get("checks")
+dbpre = "services: forgejo\x27s health check does not pass the database check: "
+if not isinstance(checks, dict):
+    problems.append(dbpre + "the reply has no checks object")
+else:
+    db = sorted(str(k) for k in checks if str(k).startswith("database"))
+    if not db:
+        problems.append(dbpre + f"no database check in the reply (checks seen: {sorted(str(k) for k in checks)!r})")
+    for key in db:
+        entries = checks[key]
+        if not isinstance(entries, list):
+            problems.append(dbpre + f"{key} reports {entries!r}, not a list of results")
+            continue
+        statuses = [e.get("status") if isinstance(e, dict) else None for e in entries]
+        if not statuses or any(s != "pass" for s in statuses):
+            problems.append(dbpre + f"{key} reports {statuses!r}")
+for problem in problems:
+    print(problem, file=sys.stderr)
+sys.exit(1 if problems else 0)
+'
+}
+
+# _runner_status: the runner unit's ActiveState, read inside the VM. Prints the line when it is
+# active; otherwise names the unit and its state on stderr and exits 1.
+_runner_status() {
+  local state
+  state="$(limactl shell "${SERVICES_VM}" -- systemctl show -p ActiveState --value "${RUNNER_UNIT}")" \
+    || { err "systemctl show ${RUNNER_UNIT} failed in the ${SERVICES_VM} VM"; return 1; }
+  if [ "${state}" = active ]; then echo "service runner: active (${RUNNER_UNIT})"; return 0; fi
+  err "${RUNNER_UNIT} is ${state:-(no state)}, not active"
+  return 1
+}
+
+# _services_status: the state lines for the running stack: Forgejo's container and database
+# check, Postgres's container, the runner unit and the Mac's hosts line. A line is printed only
+# for a service that is up. Every service is checked, and each one that is down is named on
+# stderr; the exit status is 1 when any is down.
+_services_status() {
+  local bad=0 rc=0
+  _container_up "${FORGEJO_CONTAINER}" || rc=$?
+  case "${rc}" in
+    0) if _forgejo_health; then echo "service forgejo: running, database pass"; else bad=1; fi ;;
+    1) err "${FORGEJO_CONTAINER} is not running"; bad=1 ;;
+    *) bad=1 ;;
+  esac
+  rc=0
+  _container_up "${POSTGRES_CONTAINER}" || rc=$?
+  case "${rc}" in
+    0) echo "service postgres: running" ;;
+    1) err "${POSTGRES_CONTAINER} is not running"; bad=1 ;;
+    *) bad=1 ;;
+  esac
+  _runner_status || bad=1
+  if hosts_check; then echo "hosts: ${FORGE_NAME} resolves to 127.0.0.1"; else bad=1; fi
+  return "${bad}"
+}
+
 # cmd_status: print the VM, the data disk, the lock and, once the stack runs, the forward
 # and the container networks. Takes no lock. Exit 1 when anything is wrong.
 cmd_status() {
-  local status problems=0 disk dir state address rc
+  local status problems=0 disk dir state address mac rc
   status="$(vm_status)" || return 1
   if [ -z "${status}" ]; then echo "vm: ${SERVICES_VM} does not exist"; else echo "vm: ${SERVICES_VM} ${status}"; fi
   if [ "${status}" = "Running" ]; then
     address="$(vm_address)" || problems=1
     [ -z "${address:-}" ] || echo "address: ${address} (expected ${SERVICES_ADDRESS})"
+    mac="$(_guest_mac)" || problems=1
+    [ -z "${mac:-}" ] || echo "guest mac: ${mac} (${SHARED_IF}, read in the VM)"
   fi
 
   if disk="$(active_disk)"; then
@@ -430,6 +570,7 @@ cmd_status() {
         _networks_check || problems=1
         forgejo_subnets_check || problems=1
         _stack_status || problems=1
+        _services_status || problems=1
         ;;
       1) echo "stack: no ${APP_INI} yet; run bin/services bootstrap" ;;
       *) problems=1 ;;

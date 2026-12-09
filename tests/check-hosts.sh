@@ -197,4 +197,133 @@ t_run "'${SVC}' status"
 t_expect_rc 1 "status exits 1 when a foreign process holds the forge's port"
 t_expect_out "another process holds the forge's port" "status names the foreign listener"
 
+# --- status: the service states and the guest's MAC (#51) ---
+# status_healthy: the stack up and every state it reads healthy: both containers running, the
+# health endpoint passing, the runner active, the hosts line right, the guest MAC known.
+status_healthy() {
+  reset_up
+  touch "${T_STATE}/appini"
+  t_instances services Running services-data
+  echo abc123 >"${T_STATE}/ps"
+  echo '[{"Name":"forgejo_forge-internal","IPAM":{"Config":[{"Subnet":"10.4.1.0/24"}]}},{"Name":"forgejo_forge-front","IPAM":{"Config":[{"Subnet":"10.4.2.0/24"}]}}]' >"${T_STATE}/network-inspect.json"
+  echo '[{"Name":"/forgejo","NetworkSettings":{"Networks":{"forge-internal":{"IPAddress":"10.4.1.3"}}}}]' >"${T_STATE}/inspect.json"
+  rm -f "${T_STATE}/networks" "${T_STATE}/containers" "${T_STATE}"/state-*.json "${T_STATE}/healthz.json" \
+    "${T_STATE}/healthz.fail" "${T_STATE}/runner_state" "${T_STATE}/ip_fail"
+  echo 52:55:55:a1:b2:c3 >"${T_STATE}/guest_mac"
+}
+status_healthy
+t_run "'${SVC}' status"
+t_expect_rc 0 "status of a healthy stack exits 0"
+t_expect_out "service forgejo: running, database pass" "status prints forgejo running with the database check passing"
+t_expect_out "service postgres: running" "status prints postgres running"
+t_expect_out "service runner: active (forgejo-runner.service)" "status prints the runner active"
+t_expect_out "hosts: forge.home.arpa resolves to 127.0.0.1" "status prints the hosts check passing"
+t_expect_out "guest mac: 52:55:55:a1:b2:c3 (eth0, read in the VM)" "status prints the guest's eth0 MAC read in the VM"
+t_expect_no_out "is not running" "a healthy stack names no service as down"
+t_expect_no_out "is not active" "a healthy stack names no runner as inactive"
+t_expect_no_out "not JSON" "a healthy stack reads the health endpoint"
+
+status_healthy
+echo '[{"State":{"Running":false,"Status":"exited"}}]' >"${T_STATE}/state-forgejo.json"
+t_run "'${SVC}' status"
+t_expect_rc 1 "status exits 1 when forgejo's container is not running"
+t_expect_out "services: forgejo is not running" "status names forgejo when its container is not running"
+t_expect_no_out "service forgejo: running" "status prints no running line for a forgejo that is down"
+t_expect_no_out "services: postgres" "status names only the down service, not postgres"
+t_expect_no_out "services: forgejo-runner" "status names only the down service, not the runner"
+
+status_healthy
+echo '[{"State":{"Running":false,"Status":"exited"}}]' >"${T_STATE}/state-postgres.json"
+t_run "'${SVC}' status"
+t_expect_rc 1 "status exits 1 when postgres's container is not running"
+t_expect_out "services: postgres is not running" "status names postgres when its container is not running"
+t_expect_no_out "service postgres: running" "status prints no running line for a postgres that is down"
+t_expect_no_out "services: forgejo" "status names only the down service, not forgejo"
+
+status_healthy
+echo forgejo >"${T_STATE}/containers"
+t_run "'${SVC}' status"
+t_expect_rc 1 "status exits 1 when postgres has no container at all"
+t_expect_out "services: postgres is not running" "a missing postgres container is named as down, not as a tool error"
+
+status_healthy
+echo 'inactive' >"${T_STATE}/runner_state"
+t_run "'${SVC}' status"
+t_expect_rc 1 "status exits 1 when the runner unit is not active"
+t_expect_out "services: forgejo-runner.service is inactive, not active" "status names the runner unit and its state"
+t_expect_no_out "service runner: active" "status prints no active line for a runner that is down"
+
+status_healthy
+echo '{"status":"pass","checks":{"database:ping":[{"status":"fail"}]}}' >"${T_STATE}/healthz.json"
+t_run "'${SVC}' status"
+t_expect_rc 1 "status exits 1 when the database check does not pass"
+t_expect_out "services: forgejo's health check does not pass the database check" "status says the database check does not pass"
+t_expect_out "database:ping" "status names the database check"
+t_expect_no_out "service forgejo: running" "status prints no running line for a database check that fails"
+
+status_healthy
+echo '{"status":"fail","checks":{"database:ping":[{"status":"pass"}]}}' >"${T_STATE}/healthz.json"
+t_run "'${SVC}' status"
+t_expect_rc 1 "status exits 1 when the top-level health status is not pass"
+t_expect_out "top-level status is 'fail'" "status names the top-level status it saw"
+
+status_healthy
+echo '{"status":"pass","checks":{"cache:ping":[{"status":"pass"}]}}' >"${T_STATE}/healthz.json"
+t_run "'${SVC}' status"
+t_expect_rc 1 "status exits 1 when the health reply has no database check"
+t_expect_out "no database check in the reply" "status says the database check is missing"
+t_expect_out "cache:ping" "status shows the checks it did see"
+
+status_healthy
+echo '{"status":"pass","checks":{"database:ping":[]}}' >"${T_STATE}/healthz.json"
+t_run "'${SVC}' status"
+t_expect_rc 1 "status exits 1 when the database check lists no entry"
+t_expect_out "database:ping" "status names the empty database check"
+
+status_healthy
+echo 'the forge is starting' >"${T_STATE}/healthz.json"
+t_run "'${SVC}' status"
+t_expect_rc 1 "status exits 1 when the health reply is not JSON"
+t_expect_out "not JSON" "status says the health reply is not JSON"
+t_expect_out "the forge is starting" "status shows what the health reply said"
+
+status_healthy
+touch "${T_STATE}/healthz.fail"
+t_run "'${SVC}' status"
+t_expect_rc 1 "status exits 1 when the health endpoint cannot be read"
+t_expect_out "forgejo's health endpoint could not be read" "status says the health endpoint could not be read"
+
+status_healthy
+echo '127.0.0.1 localhost
+192.0.2.11 forge.home.arpa' >"${ETC}"
+t_run "'${SVC}' status"
+t_expect_rc 1 "status exits 1 when the hosts check fails"
+t_expect_out "maps forge.home.arpa to 192.0.2.11" "status reports the hosts check's own error"
+t_expect_no_out "hosts: forge.home.arpa resolves" "status prints no hosts line when the hosts check fails"
+
+status_healthy
+echo 'not-a-mac' >"${T_STATE}/guest_mac"
+t_run "'${SVC}' status"
+t_expect_rc 1 "status exits 1 when the guest's MAC is malformed"
+t_expect_out "not six lowercase hex pairs" "status names the malformed MAC"
+echo 52:55:55:A1:B2:C3 >"${T_STATE}/guest_mac"
+t_run "'${SVC}' status"
+t_expect_rc 1 "status exits 1 when the guest's MAC is not lowercase"
+t_expect_out "52:55:55:A1:B2:C3" "status shows the MAC it read"
+touch "${T_STATE}/ip_fail"
+t_run "'${SVC}' status"
+t_expect_rc 1 "status exits 1 when the guest's MAC cannot be read"
+t_expect_out "cannot read the eth0 MAC" "status says the MAC could not be read"
+
+status_healthy
+rm -f "${T_STATE}/appini"
+t_run "'${SVC}' status"
+t_expect_no_out "service forgejo:" "status prints no service state before the data disk is bootstrapped"
+t_expect_out "stack: no /srv/services/forgejo/conf/app.ini yet" "status says the stack is not yet set up"
+
+status_healthy
+t_instances services Stopped services-data
+t_run "'${SVC}' status"
+t_expect_no_out "guest mac:" "status prints no guest MAC while the VM is stopped"
+
 t_summary

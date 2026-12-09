@@ -138,4 +138,49 @@ t_expect_grep match "the live check probes the VM itself from the default bridge
 t_expect_grep match "the live check lists the VM's TCP listeners with their processes" "${ALL}" \
   -F 'ss -ltnpH'
 
+# (k) the nft warnings: no sh block lists the whole ruleset. The after-restart script lists the
+# tables it checks; nft_table, taken from the doc, removes exactly the two warning lines that
+# iptables-nft prints for ip nat and ip filter, and fails on any other stderr line or a failed listing.
+t_expect_grep none "no sh block lists the whole ruleset with nft list ruleset" "${ALL}" \
+  -F 'nft list ruleset'
+t_expect_grep match "the expected output names no nft warning line" "${DOC}" \
+  -F "No \`# Warning:\` line is expected"
+NFT_FN="${T_TMP}/nft-table.sh"
+awk '/^nft_table\(\) \{$/ { on = 1 } on { print } on && /^\}$/ { exit }' "${ALL}" >"${NFT_FN}"
+if [ -s "${NFT_FN}" ]; then t_pass "the after-restart script defines nft_table"; else t_fail "the after-restart script defines nft_table" "no function found"; fi
+# nft_case <stderr fixture, printf %b> <vm exit status>: runs nft_table with a vm stub that prints a
+# table on stdout, the fixture on stderr and exits with the status; prints the output of that run.
+nft_case() {
+  local errf="${T_TMP}/nft-stderr" case_sh="${T_TMP}/nft-case.sh"
+  printf '%b' "$1" >"${errf}"
+  {
+    echo 'bad() { echo "FAIL: $*" >&2; }'
+    echo "vm() { echo 'table ip nat {'; echo '}'; cat '${errf}' >&2; return $2; }"
+    cat "${NFT_FN}"
+    echo 'nft_table ip nat; echo "status $?"'
+  } >"${case_sh}"
+  bash "${case_sh}" 2>&1
+}
+# nft_check pass|fail <description> <stderr fixture> <vm exit status>: pass means no FAIL line and
+# status 0; fail means a FAIL line and status 1.
+nft_check() {
+  local out
+  out="$(nft_case "$3" "$4")"
+  if [ "$1" = pass ]; then
+    if grep -q '^FAIL' <<<"${out}" || ! grep -qx 'status 0' <<<"${out}"; then t_fail "$2" "${out}"; else t_pass "$2"; fi
+  else
+    if grep -q '^FAIL' <<<"${out}" && grep -qx 'status 1' <<<"${out}"; then t_pass "$2"; else t_fail "$2" "${out}"; fi
+  fi
+}
+W_NAT='# Warning: table ip nat is managed by iptables-nft, do not touch!'
+W_FILTER='# Warning: table ip filter is managed by iptables-nft, do not touch!'
+nft_check pass "a listing with the two known iptables-nft warnings passes" "${W_NAT}\n${W_FILTER}\n" 0
+nft_check pass "a listing with no stderr passes" "" 0
+nft_check pass "a listing with only the ip filter warning passes" "${W_FILTER}\n" 0
+nft_check fail "a listing with another stderr line fails" "${W_NAT}\nError: something else\n" 0
+nft_check fail "a warning with words added to the known line fails (the match is the whole line)" "${W_NAT} (again)\n" 0
+nft_check fail "a warning for another table fails" "# Warning: table ip6 nat is managed by iptables-nft, do not touch!\n" 0
+nft_check fail "a failed listing fails, with no stderr" "" 1
+nft_check fail "a failed listing fails, with an error" "${W_NAT}\nError: No such file or directory\n" 1
+
 t_summary

@@ -345,6 +345,21 @@ case "${1:-}" in
         [ -e "${T_STATE}/appini" ] || [ -e "${T_VM}/srv/services/forgejo/conf/app.ini" ]
         ;;
       "sudo nerdctl ps -q") cat "${T_STATE}/ps" 2>/dev/null; exit 0 ;;
+      # the service states `status` reads: the containers listed (default both), each one's
+      # inspect state (default running; state-<name>.json overrides it), the health endpoint
+      # (healthz.json, or healthz.fail for a failed request), the runner unit's ActiveState,
+      # and the guest's eth0 MAC (guest_mac; ip_fail makes the read fail)
+      "sudo nerdctl ps -a --format {{.Names}}") if [ -e "${T_STATE}/containers" ]; then cat "${T_STATE}/containers"; else printf 'forgejo\npostgres\n'; fi ;;
+      "sudo nerdctl inspect forgejo" | "sudo nerdctl inspect postgres")
+        name="${!#}"
+        if [ -e "${T_STATE}/state-${name}.json" ]; then cat "${T_STATE}/state-${name}.json"; else echo '[{"State":{"Running":true,"Status":"running"}}]'; fi ;;
+      "curl -fsS http://127.0.0.1:"*"/api/healthz")
+        if [ -e "${T_STATE}/healthz.fail" ]; then echo "curl: (22) The requested URL returned error: 503" >&2; exit 22; fi
+        if [ -e "${T_STATE}/healthz.json" ]; then cat "${T_STATE}/healthz.json"; else echo '{"status":"pass","checks":{"database:ping":[{"status":"pass"}]}}'; fi ;;
+      "systemctl show -p ActiveState --value forgejo-runner.service") cat "${T_STATE}/runner_state" 2>/dev/null || echo active ;;
+      "ip -j link show eth0")
+        if [ -e "${T_STATE}/ip_fail" ]; then echo "ip: cannot read eth0" >&2; exit 1; fi
+        echo "[{\"ifindex\":2,\"ifname\":\"eth0\",\"address\":\"$(cat "${T_STATE}/guest_mac" 2>/dev/null || echo 52:55:55:a1:b2:c3)\"}]" ;;
       "sudo nerdctl network ls --format {{.Name}}") if [ -e "${T_STATE}/networks" ]; then cat "${T_STATE}/networks"; else printf 'bridge\nhost\nnone\n'; fi ;;
       "sudo nerdctl network inspect "*) cat "${T_STATE}/network-inspect.json" ;;
       "sudo nerdctl inspect "*) cat "${T_STATE}/inspect.json" ;;
