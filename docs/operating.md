@@ -305,11 +305,20 @@ probe() {
 }
 # blocked LABEL: the last probe must have timed out; any other outcome is a failure
 blocked() {
+  # exit 1 means refused only when bash printed "Connection refused" for the /dev/tcp connection;
+  # any other exit 1 is nerdctl's own error and falls to the unexpected branch
+  local refused=no
+  if [ "${rc}" = 1 ] && grep -Fq 'Connection refused' <<<"${err}"; then refused=yes; fi
   case "${rc}" in
     124) ok "blocked, timed out (exit 124): $1" ;;
     0) bad "connected: $1" ;;
-    1) bad "refused (exit 1), the packet got through: $1" ;;
-    *) bad "unexpected exit ${rc} ($(tr '\n' ' ' <<<"${err}")): $1" ;;
+    *)
+      if [ "${refused}" = yes ]; then
+        bad "refused (exit 1), the packet got through: $1"
+      else
+        bad "unexpected exit ${rc} ($(tr '\n' ' ' <<<"${err}")): $1"
+      fi
+      ;;
   esac
 }
 LIMA_GW="$(vm getent ahostsv4 host.lima.internal | awk 'NR==1 {print $1}')"
@@ -336,9 +345,10 @@ if health="$(vm curl -fsS "http://127.0.0.1:${PORT}/api/healthz")"; then has "af
 
 Expected: every line that is not a `==` heading is `ok:`, and no line is `FAIL:`. A probe is `ok:` only when it prints
 `blocked, timed out (exit 124)`, which shows the inner exit code of its container. A `FAIL:` probe line is one of
-`refused (exit 1), the packet got through` (a refused connection, so the filter let the packet out or in),
-`connected` (exit 0), or `unexpected exit N (message)` for any other code, where the message is the container's
-stderr. `FAIL: CONTROL` means postgres cannot reach forgejo on the internal network. The rule checks name each
+`refused (exit 1), the packet got through` (exit 1 with `Connection refused` in the container's stderr, the message
+bash prints for a refused `/dev/tcp` connection, so the filter let the packet out or in), `connected` (exit 0), or
+`unexpected exit N (message)` for any other code, including an exit 1 without `Connection refused` (nerdctl's own
+error, such as a missing network), where the message is the container's stderr. `FAIL: CONTROL` means postgres cannot reach forgejo on the internal network. The rule checks name each
 missing chain or rule, including the `CNI-` chains and `LIMADNS` that a restart used to remove. The subnet line
 checks that the internal network is `10.4.1.0/24`. No other output is expected.
 

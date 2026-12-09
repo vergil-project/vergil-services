@@ -64,5 +64,8 @@ done
 awk '/^### Checking the services VM after a restart$/ { on = 1; next } /^##+ / { on = 0 } on' "${DOC}" >"${SECTION}"
 t_expect_grep match "the checking section probes from a nerdctl run --rm container" "${SECTION}" \
   -F 'nerdctl run --rm'
+# (f) the blocked classifier reads the probe's stderr for "Connection refused": exit 1 is a refusal only with it
+t_expect_grep match "the blocked classifier tests its stderr for Connection refused" "${SECTION}" \
+  -F "grep -Fq 'Connection refused' <<<\"\${err}\""
 
 t_summary
