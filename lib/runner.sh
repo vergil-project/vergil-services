@@ -47,8 +47,8 @@ _runner_transient_re() {
 }
 
 # runner_register: the forge side of the fixed registration. Runs
-# `forgejo forgejo-cli actions register --secret-stdin` in the Forgejo container, inside the
-# VM, with the runner secret on its stdin: the secret is never in an argument and never
+# `forgejo forgejo-cli actions register --name=... --labels=... --secret-stdin=stdin` in the
+# Forgejo container, inside the VM, with the runner secret on its stdin: the secret is never in an argument and never
 # reaches the Mac. The file's one trailing newline, if present, is stripped before the
 # secret is sent (bootstrap writes none; disks bootstrapped earlier have one), and no other
 # byte is trimmed. It prints the runner's UUID, the same one on every run for the same secret.
@@ -79,8 +79,12 @@ runner_register() {
 value="$(cat "${secret}" && printf x)"
 value="${value%x}"
 value="${value%$'\n'}"
+# urfave/cli v3 (the forge's CLI) gives a non-bool flag written without `=` the NEXT argument as
+# its value, even one that starts with --. So `--secret-stdin --name X` sets --secret-stdin to
+# "--name", and the name stays at its default, runner. Every value flag is therefore written in
+# `=` form. The value of --secret-stdin is unused: only that the flag is set matters.
 rc=0
-out="$(printf '%s' "${value}" | nerdctl exec -i "${container}" forgejo forgejo-cli actions register --secret-stdin --name "${name}" --labels "${labels}" 2>&1)" || rc=$?
+out="$(printf '%s' "${value}" | nerdctl exec -i "${container}" forgejo forgejo-cli actions register --name="${name}" --labels="${labels}" --secret-stdin=stdin 2>&1)" || rc=$?
 if [ "${rc}" -eq 0 ]; then
   printf '%s\n' "${out}"
   exit 0
@@ -189,12 +193,45 @@ VM_SCRIPT
   } | _vm_script || { err "installing and starting the runner failed"; return 1; }
 }
 
-# runner_up: register the runner with the forge and start it. Run by every `up`, once the
-# stack is up and the forge's port is the VM's own, so a restored disk gets the same runner.
+# runner_check_name: read the runner's stored name back from the forge's action_runner table, after
+# the registration. It passes only when the table holds exactly one row and that row is RUNNER_NAME;
+# it then prints `runner name: <RUNNER_NAME>`. Otherwise it names the expected name and what it found
+# on stderr, and returns 1. A failed query is named too: nothing is taken as a default.
+runner_check_name() {
+  local out rc=0 count found
+  out="$(printf '%s\n' 'select name from action_runner order by id;' | forgejo_db_query && printf x)" || rc=$?
+  if [ "${rc}" -ne 0 ]; then
+    err "cannot read the runner's stored name from the forge's action_runner table (exit ${rc}); it must be ${RUNNER_NAME}"
+    return 1
+  fi
+  # The x keeps the output's trailing newlines, which command substitution would drop.
+  out="${out%x}"
+  count="$(printf '%s' "${out}" | grep -c '')" || true
+  case "${count}" in
+    0)
+      err "the forge stores no runner: action_runner has no rows; the runner must be stored as ${RUNNER_NAME}"
+      return 1 ;;
+    1) found="$(printf '%s' "${out}")" ;;  # one line: command substitution drops its newline
+    *)
+      found="$(printf '%s' "${out}" | awk 'NR > 1 { printf ", " } { printf "%s", $0 }')"
+      err "the forge stores ${count} runners (${found}); the runner must be the one row ${RUNNER_NAME}"
+      return 1 ;;
+  esac
+  if [ "${found}" != "${RUNNER_NAME}" ]; then
+    err "the forge stores the runner as '${found}', not ${RUNNER_NAME}"
+    return 1
+  fi
+  echo "runner name: ${RUNNER_NAME}"
+}
+
+# runner_up: register the runner with the forge, check the name the forge stored, and start it.
+# Run by every `up`, once the stack is up and the forge's port is the VM's own, so a restored disk
+# gets the same runner. A stored name other than RUNNER_NAME stops it before the runner is installed.
 runner_up() {
   local uuid
   forgejo_versions_load || return 1
   uuid="$(runner_register)" || return 1
+  runner_check_name || return 1
   runner_install "${uuid}"
 }
 
