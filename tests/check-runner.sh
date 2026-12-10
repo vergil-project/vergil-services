@@ -41,6 +41,8 @@ t_expect_eq "$(q '.container.docker_host')" "-" "no runtime socket is mounted in
 t_expect_eq "$(q '.container.valid_volumes | length')" "0" "valid_volumes is empty"
 t_expect_eq "$(q '.container.network')" "" "container.network is empty: jobs use the job runtime's own network, not forge-internal"
 t_expect_eq "$(q '.runner.capacity')" "1" "one job at a time"
+t_expect_eq "$(q '.runner | has("file")')" "false" "the config has no registration file: the UUID comes from server.connections, the token from LoadCredential"
+t_expect_eq "$(grep -c '/\.runner' "${CFG}")" "0" "the config names no .runner path"
 t_expect_eq "$(grep -cE '\.sock|/run/|/var/run' "${CFG}")" "0" "config.yaml names no socket path"
 t_expect_eq "$(grep -cE 'create-runner-file|^[[:space:]]*register' "${CFG}")" "0" "config.yaml calls neither create-runner-file nor register"
 t_expect_eq "$(q '.container.options')" "--add-host=forge.home.arpa:@@SERVICES_ADDRESS@@" "container.options adds the forge's name at the services address"
@@ -153,7 +155,16 @@ t_run "${RUNNER_LIBS}; runner_register"
 t_expect_rc 0 "runner_register succeeds"
 if [[ "${T_OUT}" =~ ${UUID_RE} ]]; then t_pass "runner_register prints the runner's UUID"; else t_fail "runner_register prints the runner's UUID" "${T_OUT}"; fi
 FIRST="${T_OUT}"
-t_expect_log "nerdctl exec -i forgejo forgejo forgejo-cli actions register --secret-stdin --name services-runner --labels debian:docker://docker.io/library/debian:bookworm" "the registration is the record's command, with the fixed name and the label"
+t_expect_log "nerdctl exec -i forgejo forgejo forgejo-cli actions register --name=services-runner --labels=debian:docker://docker.io/library/debian:bookworm --secret-stdin=stdin" "the registration is the fixed command: value flags in = form, the fixed name and the label"
+t_expect_eq "$(cat "${T_STATE}/runner_name" 2>/dev/null)" "services-runner" "the forge stores the runner under RUNNER_NAME after the registration"
+# The cause of the mismatch: with --secret-stdin before --name, the parser takes --name as the value
+# of --secret-stdin, so the name stays at its default. The stub models that parser; this run shows
+# the old argument order stores the runner as runner.
+rm -f "${T_STATE}/runner_name"
+t_run "printf '%s' '${SECRET}' | '${T_STATE}/vmbin/nerdctl' exec -i forgejo forgejo forgejo-cli actions register --secret-stdin --name services-runner --labels debian:docker://docker.io/library/debian:bookworm"
+t_expect_rc 0 "the old argument order still registers: the parser takes the next argument as the flag's value"
+t_expect_eq "$(cat "${T_STATE}/runner_name" 2>/dev/null)" "runner" "the old order stores the runner as runner: --name is read as the value of --secret-stdin"
+rm -f "${T_STATE}/runner_name"
 t_expect_log "nerdctl register stdin-bytes=" "the secret arrives on the command's stdin"
 t_expect_no_log "register stdin-bytes=0" "the stdin is not empty"
 t_expect_no_log "${SECRET}" "the secret is in no command line"
@@ -208,6 +219,36 @@ t_run "${RUNNER_LIBS}; RUNNER_REGISTER_WAIT_SECONDS=0 runner_register"
 t_expect_rc 1 "a missing runner secret is an error"
 printf '%s\n' "${SECRET}" >"${SECRET_FILE}"
 
+# --- runner_check_name: the stored name, read back from the forge's action_runner table ---
+rm -f "${T_STATE}/runner_name" "${T_STATE}/runner_rows" "${T_STATE}/psql_fail"
+: >"${T_LOG}"
+t_run "${RUNNER_LIBS}; runner_check_name"
+t_expect_rc 0 "runner_check_name passes when the forge stores services-runner"
+t_expect_out "runner name: services-runner" "runner_check_name prints the name it checked"
+t_expect_log "nerdctl psql stdin: select name from action_runner order by id;" "runner_check_name reads the action_runner table"
+printf 'runner\n' >"${T_STATE}/runner_rows"
+t_run "${RUNNER_LIBS}; runner_check_name"
+t_expect_rc 1 "runner_check_name fails when the forge stores the runner as runner"
+t_expect_out "stores the runner as 'runner', not services-runner" "the failure names the name found and the expected name"
+: >"${T_STATE}/runner_rows"
+t_run "${RUNNER_LIBS}; runner_check_name"
+t_expect_rc 1 "runner_check_name fails when the table has no rows"
+t_expect_out "action_runner has no rows" "the failure says the table has no rows"
+t_expect_out "services-runner" "the no-rows failure names the expected name"
+printf 'services-runner\nrunner\n' >"${T_STATE}/runner_rows"
+t_run "${RUNNER_LIBS}; runner_check_name"
+t_expect_rc 1 "runner_check_name fails when the table has two rows"
+t_expect_out "stores 2 runners (services-runner, runner)" "the failure names both rows"
+printf 'services-runner\n\n' >"${T_STATE}/runner_rows"
+t_run "${RUNNER_LIBS}; runner_check_name"
+t_expect_rc 1 "a blank second row is a second row, not an empty result"
+rm -f "${T_STATE}/runner_rows"
+touch "${T_STATE}/psql_fail"
+t_run "${RUNNER_LIBS}; runner_check_name"
+t_expect_rc 1 "runner_check_name fails when the query fails"
+t_expect_out "cannot read the runner's stored name" "the failure says the query could not be read"
+rm -f "${T_STATE}/psql_fail"
+
 # --- runner_up: the binary, the config, the unit, the service ---
 rm -rf "${VM:?}/etc/forgejo-runner" "${VM:?}/etc/systemd" "${VM:?}/usr"
 : >"${T_LOG}"
@@ -233,14 +274,25 @@ t_expect_before_log() {
   b="$(grep -nF -- "$2" "${T_LOG}" | head -n 1 | cut -d: -f1)"
   if [ -n "${a}" ] && [ -n "${b}" ] && [ "${a}" -lt "${b}" ]; then t_pass "$3"; else t_fail "$3" "'$1' at '${a}', '$2' at '${b}'; log: $(cat "${T_LOG}")"; fi
 }
-t_expect_before_log "register --secret-stdin" "systemctl restart forgejo-runner.service" "the registration comes before the runner starts"
+t_expect_before_log "actions register --name=services-runner" "systemctl restart forgejo-runner.service" "the registration comes before the runner starts"
 : >"${T_LOG}"
 t_run "${RUNNER_LIBS}; runner_up"
 t_expect_rc 0 "a second runner_up succeeds"
 t_expect_no_log "nerdctl create" "an installed binary of the same image is not copied again"
 t_expect_no_log "systemctl restart" "an unchanged runner is not restarted under a job"
 t_expect_log "systemctl start forgejo-runner.service" "an unchanged runner is started if it is not running"
-t_expect_log "register --secret-stdin" "every runner_up registers"
+t_expect_log "actions register --name=services-runner" "every runner_up registers"
+# a stored name other than RUNNER_NAME stops runner_up before the runner is installed or started
+printf 'runner\n' >"${T_STATE}/runner_rows"
+: >"${T_LOG}"
+t_run "${RUNNER_LIBS}; runner_up"
+t_expect_rc 1 "runner_up fails when the forge stores the runner under another name"
+t_expect_out "stores the runner as 'runner', not services-runner" "runner_up names the expected and the found name"
+t_expect_no_log "systemctl" "runner_up starts nothing when the stored name is wrong"
+t_expect_no_log "nerdctl create" "runner_up copies no binary when the stored name is wrong"
+rm -f "${T_STATE}/runner_rows"
+t_run "${RUNNER_LIBS}; runner_up"
+t_expect_rc 0 "runner_up passes once the forge stores services-runner"
 
 # --- runner_down ---
 : >"${T_LOG}"
@@ -298,7 +350,7 @@ t_expect_rc 0 "down succeeds"
 if [[ "${T_OUT}" == *RUNNER-DOWN*STACK-DOWN* ]]; then t_pass "down stops the runner before the stack"; else t_fail "down stops the runner before the stack" "${T_OUT}"; fi
 
 # --- the library and the README ---
-for fn in runner_register runner_render_config runner_install runner_up runner_down; do
+for fn in runner_register runner_render_config runner_install runner_check_name runner_up runner_down; do
   t_run "source '${LIB}'; declare -F ${fn}"
   t_expect_rc 0 "lib/runner.sh defines ${fn}"
 done
@@ -312,8 +364,10 @@ t_expect_eq "$(cat "${LIB}" "${FORGEJO_LIB}" | grep -cE 'printf .%s\\n.*>.*secre
 t_expect_eq "$(grep -cF "%\$'\\n'}" "${LIB}")" "1" "runner_register's script strips one trailing newline from the secret"
 t_expect_eq "$(grep -cF 'printf '"'"'%s'"'"' "${value}" | nerdctl' "${LIB}")" "1" "the secret goes to the register command with printf, no newline added"
 README="${T_ROOT}/README.md"
-for needle in "forgejo-runner.service" "services-runner" "--secret-stdin" "RUNNER_IMAGE" "job_out" "rootless Podman" "host.lima.internal"; do
+for needle in "forgejo-runner.service" "services-runner" "--secret-stdin=stdin" "action_runner" "RUNNER_IMAGE" "job_out" "rootless Podman" "host.lima.internal"; do
   if grep -qF -- "${needle}" "${README}"; then t_pass "the README documents '${needle}'"; else t_fail "the README documents '${needle}'"; fi
 done
+t_expect_eq "$(grep -cF -- '--secret-stdin --name' "${README}")" "0" "the README shows no register command with a value flag left bare"
+t_expect_eq "$(grep -c 'var/lib/runner' "${README}")" "0" "the README names no /var/lib/runner registration file"
 
 t_summary

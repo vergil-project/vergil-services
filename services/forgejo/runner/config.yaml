@@ -9,7 +9,10 @@
 # service network: from a job only Forgejo's published port is reachable, by name, through
 # the one DNAT exception in the VM's packet filter (lima/services.yaml, job_out).
 runner:
-  file: /var/lib/runner/.runner
+  # No registration file is used: the runner takes its UUID from server.connections below and its
+  # token from the unit's LoadCredential=. The daemon's legacy registration file (default .runner,
+  # relative to the unit's working directory) is read only when it exists, and it would conflict
+  # with server.connections, so none is ever written.
   capacity: 1
   fetch_interval: 5s
   labels: ["@@RUNNER_LABELS@@"]

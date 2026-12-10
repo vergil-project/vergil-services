@@ -129,6 +129,10 @@ t_vm_stub() {
 #   register_fail  present: the runner's forge-side registration (`nerdctl exec ... register`) exits 1
 #                  with a non-transient error
 #   register_transient  present: the registration exits 1 with a transient error (connection refused)
+#   runner_name    the name the last successful registration stored (its --name, default runner);
+#                  the forge's psql query prints it, or services-runner when the file is absent
+#   runner_rows    present: the forge's psql query prints this file verbatim instead (empty: no rows)
+#   psql_fail      present: the forge's psql query exits 1
 # chown only logs (the container's user may not own what the VM's table names); chmod logs
 # and applies, so a check can read the modes back with `stat -f %Lp`.
 t_install_vm_stubs() {
@@ -195,17 +199,62 @@ case "${1:-}" in
     # The forge-side registration: the secret arrives on stdin, never in argv; the UUID it
     # prints is a function of the secret, so the same secret gives the same UUID. Like the
     # real CLI, it takes exactly 40 bytes: any other length is refused, a trailing newline too.
+    # The arguments after `register` are parsed the way urfave/cli v3 parses them (parseFlags in
+    # command_parse.go, the forge's CLI): --flag=value sets a flag; --secret-stdin, --name,
+    # --labels, --scope, --version, --secret and --secret-file without `=` take the NEXT token as
+    # their value, even one that starts with --; --keep-labels and --ephemeral are booleans; any
+    # other bare token is an ignored positional. The name defaults to runner. The secret is read
+    # from stdin only when --secret-stdin is set. A successful registration stores its name in
+    # ${T_STATE}/runner_name, as the forge's action_runner row takes it.
     case " $* " in
       *" forgejo-cli actions register "*)
-        secret="$(cat; printf x)"
-        secret="${secret%x}"
+        reg=()
+        seen=0
+        for a in "$@"; do
+          if [ "${seen}" = 1 ]; then reg+=("$a"); elif [ "$a" = register ]; then seen=1; fi
+        done
+        name=runner
+        secret_stdin=0
+        i=0
+        while [ "${i}" -lt "${#reg[@]}" ]; do
+          tok="${reg[i]}"
+          i=$((i + 1))
+          case "${tok}" in
+            --*=*) flag="${tok%%=*}"; val="${tok#*=}" ;;
+            --secret-stdin | --name | --labels | --scope | --version | --secret | --secret-file)
+              [ "${i}" -lt "${#reg[@]}" ] || { echo "Error: flag needs an argument: ${tok}" >&2; exit 1; }
+              flag="${tok}"; val="${reg[i]}"; i=$((i + 1)) ;;
+            *) continue ;;  # the booleans (--keep-labels, --ephemeral) and ignored positionals
+          esac
+          case "${flag}" in
+            --secret-stdin) secret_stdin=1 ;;
+            --name) name="${val}" ;;
+          esac
+        done
+        if [ "${secret_stdin}" = 1 ]; then
+          secret="$(cat; printf x)"
+          secret="${secret%x}"
+        else
+          secret=""
+        fi
         bytes="$(printf '%s' "${secret}" | wc -c | tr -d ' ')"
         echo "nerdctl register stdin-bytes=${bytes}" >>"${T_LOG}"
         [ "${bytes}" = 40 ] || { echo "Error: the secret must be exactly 40 characters long, not ${bytes}" >&2; exit 1; }
         [ ! -e "${T_STATE}/register_transient" ] || { echo "Error: Post \"https://forge.home.arpa/api/v1/runner\": dial tcp 127.0.0.1:3300: connect: connection refused" >&2; exit 1; }
         [ ! -e "${T_STATE}/register_fail" ] || { echo "Error: the forge refused the runner's registration: unknown label" >&2; exit 1; }
         hash="$(printf '%s' "${secret}" | shasum -a 256 | cut -c1-32)"
+        printf '%s\n' "${name}" >"${T_STATE}/runner_name"
         printf '%s-%s-%s-%s-%s\n' "${hash:0:8}" "${hash:8:4}" "${hash:12:4}" "${hash:16:4}" "${hash:20:12}"
+        ;;
+      *" psql "*)
+        # the forge's database query (forgejo_db_query): the SQL arrives on stdin and is logged;
+        # the answer is the stored runner names, one per line, as the action_runner table has them
+        sql="$(cat)"
+        echo "nerdctl psql stdin: ${sql}" >>"${T_LOG}"
+        [ ! -e "${T_STATE}/psql_fail" ] || { echo "psql: error: the stub's query failed" >&2; exit 1; }
+        if [ -e "${T_STATE}/runner_rows" ]; then cat "${T_STATE}/runner_rows"
+        elif [ -e "${T_STATE}/runner_name" ]; then cat "${T_STATE}/runner_name"
+        else echo services-runner; fi
         ;;
     esac
     ;;
