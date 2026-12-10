@@ -63,11 +63,12 @@ and the managed Python that `vrg-host` installs with `uv`.
 | `bin/services schedule install\|remove\|status` | Installs, removes or reports the two per-user launchd agents: the daily `backup --scheduled` and the weekly `restore-test --scheduled`. See [The restore test and the schedule](#the-restore-test-and-the-schedule). |
 | `bin/services upgrade` | Backs up, starts whatever `versions.env` pins, and checks the running version and image digests against the pins. |
 | `bin/services setup-accounts` | Creates the forge's accounts, the private organization `FORGE_ORG`, its `release` and `agents` teams, the agent's limits and the agent's token, and checks the agent's limits. Idempotent. See [The forge's accounts, protection and the agent token](#the-forges-accounts-protection-and-the-agent-token). |
+| `bin/services update-agents-units` | Brings an existing `agents` team's units to the configured set (`FORGE_AGENTS_UNITS`) through the run's throwaway administrator, then reads the team back. It never touches the team's members, repositories or `can_create_org_repo`, creates no account, prints no password or token, and is safe to re-run. `setup-accounts` still refuses a team whose units differ, and `up` does not apply it. See [Changing the agents team's units](docs/operating.md#changing-the-agents-teams-units). |
 | `bin/services protect-repo <repo> --require-check <context>...` | Protects `develop` and `main` of `FORGE_ORG/<repo>`, and every tag, then reads each rule back. At least one `--require-check` is required. |
 | `bin/services rotate-agent-token` | Deletes every `agent-user` token on the forge, mints a new one and writes its file. The control for a token that must stop working, and the remedy after a data reset or a restore. It also works with no token file, or with the forge holding none. |
 | `bin/services revoke-agent-token` | Deletes every `agent-user` token on the forge and removes the token file, minting nothing. The response to a suspected exposure: the agent VMs then hold a token the forge refuses until `rotate-agent-token` runs. |
 
-All four forge commands take the lifecycle lock, so none runs while another command holds it. They are described in [The forge's accounts, protection and the agent token](#the-forges-accounts-protection-and-the-agent-token).
+All five forge commands take the lifecycle lock, so none runs while another command holds it. They are described in [The forge's accounts, protection and the agent token](#the-forges-accounts-protection-and-the-agent-token).
 
 An unknown command exits 2 with the usage line.
 
@@ -230,7 +231,7 @@ reach is shown from a trial job at D1 and again at V2.
 
 ## The forge's accounts, protection and the agent token
 
-`bin/services setup-accounts`, `protect-repo`, `rotate-agent-token` and `revoke-agent-token` call the forge
+`bin/services setup-accounts`, `update-agents-units`, `protect-repo`, `rotate-agent-token` and `revoke-agent-token` call the forge
 through its admin CLI in the Forgejo container and through its API. This section first records the facts those
 calls rest on, copied from the decision record's `FORGE_CAPABILITIES` section in
 [`docs/decisions/0001-bootstrap-spike.md`](docs/decisions/0001-bootstrap-spike.md). It then describes what the
@@ -400,14 +401,23 @@ the last administrator, and is deleted once `forge-admin` exists. Then:
   write (the constants `FORGE_RELEASE_UNITS` and `FORGE_AGENTS_UNITS`):
   - `release` holds code, pulls and releases. It is the team that updates `main` (the `main` rule names it for push
     and merge), pushes tags and cuts releases, so it needs those three units and no others;
-  - `agents` holds code, issues and pulls. It writes code and workflows, opens and merges its own pull requests into
-    `develop`, creates and comments on issues, and reads commit status through the code unit, so it needs those three
-    units and no others.
+  - `agents` holds actions, code, issues and pulls. It writes code and workflows, opens and merges its own pull
+    requests into `develop`, creates and comments on issues, and reads commit status through the code unit. It holds
+    the actions unit so that agents can read the runs, jobs and logs of the workflows they change, and re-run and
+    cancel jobs themselves. Actions at write also lets Forgejo treat the team's members as trusted to run the
+    workflows of fork pull requests and to approve runs (`services/actions/trust.go`, `userCanWriteActionsOnRepo`).
+    Neither the `main` rule nor tag protection depends on the actions unit: both name the release team by
+    membership, and the push and merge fallbacks check the code unit.
 
-  Neither team holds the wiki, projects, packages, actions, external wiki or external issue tracker units. Both
-  teams are created without repository creation (`can_create_org_repo` is false). Each team is read back after its
-  create, and then compared with what setup asks: a difference is an error naming the team and the field, and an
-  existing team is checked, never recreated;
+  Neither team holds the wiki, projects, packages, external wiki or external issue tracker units, and only `agents`
+  holds actions. Both teams are created without repository creation (`can_create_org_repo` is false). Each team is
+  read back after its create, and then compared with what setup asks: a difference is an error naming the team and
+  the field, and an existing team is checked, never recreated. Forgejo replaces a team's units wholesale: a
+  `PATCH /teams/{id}` with a `units_map` deletes the team's units and inserts the ones sent
+  (`routers/api/v1/org/team.go`, `models/org_team.go`), so the body carries every unit. An `agents` team made before
+  the actions unit was added is brought to the set by `bin/services update-agents-units`, which sends only the
+  team's name and the full units map, and leaves its members, repositories and `can_create_org_repo` alone. Setup
+  itself still refuses a team whose units differ;
 - sets the agent's own repository limit to 0, turns off its organization creation and makes it no site
   administrator, then reads the three back from the forge's database. A row that already reads 0, f and f is not
   patched again. The instance-wide limit is not set. Setup sets nothing for the Actions job token, which v17 does not
@@ -449,7 +459,7 @@ The required check contexts are the `--require-check` values, exactly, and at le
   clone, push, pull requests, issues, merge, commit status and Actions runs. Whether they are enough for `fj`
   and the agent's work is not yet confirmed.
 - Reach: the agent's reach is set by its team memberships and by having no repositories of its own. The agents
-  team holds write on the code, issues and pulls units of every repository of the organization, so the token
+  team holds write on the actions, code, issues and pulls units of every repository of the organization, so the token
   reaches those units at write level and no others. v17 cannot narrow a token per organization or per operation. That is an accepted constraint and is not
   worked around. The record also names a `repositories` field that limits a token to named repositories. The CLI
   mints the token without it, and the record does not test that field.

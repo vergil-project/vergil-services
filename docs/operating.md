@@ -16,6 +16,7 @@ session the owner runs within its limits.
 - [The schedule](#the-schedule)
 - [What a snapshot does not carry](#what-a-snapshot-does-not-carry)
 - [After a restore or a manual data reset](#after-a-restore-or-a-manual-data-reset)
+- [Changing the agents team's units](#changing-the-agents-teams-units)
 - [Erasing the data disk](#erasing-the-data-disk)
 - [Growing the disk](#growing-the-disk)
 - [The patch routine](#the-patch-routine)
@@ -187,6 +188,23 @@ Run `bin/services rotate-agent-token` after every restore and after every manual
 reset forge may not know the agent token the Mac holds, and the Mac's token file is not in a snapshot, so
 `setup-accounts` refuses on a mismatch and names this command. Rotation deletes every `agent-user` token
 first and then mints one.
+
+## Changing the agents team's units
+
+The units of the `agents` team are the constant `FORGE_AGENTS_UNITS` in `services/forgejo/setup-accounts.sh`.
+`bin/services setup-accounts` creates the team with those units. On a forge that already holds the team, setup
+only checks them, and it refuses a team whose units differ. So when that constant changes on a live forge, the
+owner runs this once, on the Mac, after the change is on the checkout:
+
+```sh
+bin/services update-agents-units
+```
+
+The command brings the existing team's units to the constant, through the run's throwaway administrator, and
+reads the team back. It is safe to re-run: when the units already match, it sends nothing and says so. It takes
+the lifecycle lock, so it does not run while another command holds it. It changes no member, no repository and
+no `can_create_org_repo`, creates no account, and prints no password or token. `bin/services up` does not apply
+the change; only this command does.
 
 ## Erasing the data disk
 
