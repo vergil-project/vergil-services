@@ -22,7 +22,8 @@
 #   teams/<org>__<name>   the team's id
 #   teams-body/<id>       the team object the forge holds: permission, includes_all_repositories,
 #                         can_create_org_repo and units_map (what GET /teams/<id> answers)
-#   members/<id>          one member per line
+#   members/<id>          one member per line (GET /teams/<id>/members answers them as {"login"})
+#   repos/<id>            one repository full name per line (GET /teams/<id>/repos answers {"full_name"})
 #   limits/<user>         max_repo_creation, once PATCH has set it (absent: the database default, -1)
 #   org-create/<user>     allow_create_organization, "true" or "false", once PATCH has set it (absent: true)
 #   bp/<repo>/<branch>    a stored branch protection body; tp/<repo>/<id>, a tag protection
@@ -31,6 +32,9 @@
 #   fail                  lines "METHOD /path-prefix"; a matching call answers 500
 #   tamper                a sed expression applied to every protection GET (a read-back that differs)
 #   team-tamper           a sed expression applied to every GET /teams/<id> reply (a read-back that differs)
+#   team-patch-ignored    PATCH /teams/<id> answers 200 but stores nothing (a read-back that differs)
+#   team-patch-clobbers-members
+#                         PATCH /teams/<id> empties the team's members/<id> file (the member check fails)
 #   fail-delete           every `admin user delete` fails
 #   repo-allowed          the three refusal probes answer 201 (the agent is allowed: a check must fail)
 #   limit-ignored         PATCH /admin/users/<user> answers 200 but stores no limit (a read-back differs)
@@ -166,6 +170,49 @@ case "${method} ${path}" in
     printf '{"id":%s,"name":"%s","permission":"%s","includes_all_repositories":true,"can_create_org_repo":%s,"units_map":%s}' \
       "${id}" "${name}" "${perm:-none}" "${can:-false}" "${units}" >"${S}/teams-body/${id}"
     respond "$(cat "${S}/teams-body/${id}")" 201
+    ;;
+  # PATCH /teams/<id> replaces the team's units_map wholesale, as Forgejo 17.0.2 does
+  # (routers/api/v1/org/team.go EditTeam, models/org_team.go UpdateTeam). Nothing else is recomputed.
+  "PATCH /teams/"*)
+    id="${path#/teams/}"
+    [ -e "${S}/teams-body/${id}" ] || respond '{"message":"team does not exist"}' 404
+    if [ -e "${S}/team-patch-clobbers-members" ]; then
+      mkdir -p "${S}/members"; : >"${S}/members/${id}"
+    fi
+    if [ ! -e "${S}/team-patch-ignored" ]; then
+      units="$(printf '%s' "${body}" | sed -n 's/.*"units_map":\({[^}]*}\).*/\1/p')"
+      [ -n "${units}" ] || respond '{"message":"no units_map"}' 422
+      old="$(cat "${S}/teams-body/${id}")"
+      pre="${old%%\"units_map\":*}"
+      printf '%s"units_map":%s}' "${pre}" "${units}" >"${S}/teams-body/${id}"
+    fi
+    respond "$(cat "${S}/teams-body/${id}")" 200
+    ;;
+  # The members and the repositories of a team, one page of each: page 1 holds every line of the
+  # file, and page 2 onward is empty, as the real pages end. An absent file is an empty team.
+  "GET /teams/"*"/members"*)
+    rest="${path%%\?*}"; id="${rest#/teams/}"; id="${id%/members}"
+    page="$(printf '%s' "${path}" | sed -n 's/.*[?&]page=\([0-9]*\).*/\1/p')"
+    list=""
+    if [ "${page:-1}" = 1 ] && [ -e "${S}/members/${id}" ]; then
+      while IFS= read -r m; do
+        [ -n "${m}" ] || continue
+        list="${list:+${list},}{\"login\":\"${m}\"}"
+      done <"${S}/members/${id}"
+    fi
+    respond "[${list}]" 200
+    ;;
+  "GET /teams/"*"/repos"*)
+    rest="${path%%\?*}"; id="${rest#/teams/}"; id="${id%/repos}"
+    page="$(printf '%s' "${path}" | sed -n 's/.*[?&]page=\([0-9]*\).*/\1/p')"
+    list=""
+    if [ "${page:-1}" = 1 ] && [ -e "${S}/repos/${id}" ]; then
+      while IFS= read -r r; do
+        [ -n "${r}" ] || continue
+        list="${list:+${list},}{\"full_name\":\"${r}\"}"
+      done <"${S}/repos/${id}"
+    fi
+    respond "[${list}]" 200
     ;;
   "GET /teams/"*)
     id="${path#/teams/}"

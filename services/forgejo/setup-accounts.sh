@@ -25,8 +25,13 @@ FORGE_SCOPE_REFUSAL="token does not have at least one of required scope(s)"
 FORGE_RELEASE_UNITS='{"repo.code":"write","repo.pulls":"write","repo.releases":"write"}'
 # The agents team writes code and workflows, opens and merges its own pull requests into develop,
 # creates and comments on issues, and reads commit status through the code unit: code, issues and
-# pulls. Nothing else.
-FORGE_AGENTS_UNITS='{"repo.code":"write","repo.issues":"write","repo.pulls":"write"}'
+# pulls. It also holds actions at write, so agents read the runs, jobs and logs of the workflows they
+# change, and re-run and cancel jobs themselves. Actions at write also lets Forgejo treat the team's
+# members as trusted to run workflows of fork pull requests (services/actions/trust.go,
+# userCanWriteActionsOnRepo) and to approve runs. Neither the main rule nor tag protection depends on
+# the actions unit: the main rule and tag protection name the release team by membership
+# (IsUserInTeams), and the push and merge fallbacks check the code unit.
+FORGE_AGENTS_UNITS='{"repo.actions":"write","repo.code":"write","repo.issues":"write","repo.pulls":"write"}'
 # The id of the team _setup_team last set up. Set by _setup_team, read by _setup_teams.
 FORGE_TEAM_ID=""
 # The agent token as the run holds it, in memory: the file's, or the one minted. Empty otherwise.
@@ -180,6 +185,90 @@ _setup_teams() {
   forge_api --ok 204 PUT "/teams/${release_id}/members/${FORGE_HUMAN_USER}" >/dev/null || return 1
   forge_api --ok 204 PUT "/teams/${agents_id}/members/${FORGE_AGENT_USER}" >/dev/null || return 1
   echo "the teams ${FORGE_RELEASE_TEAM} and ${FORGE_AGENTS_TEAM} hold their members"
+}
+
+# _setup_team_list <team id> <members|repos>: the team's members (their logins) or repositories (their
+# full names), one per line, sorted. It pages through GET /teams/<id>/<list> fifty at a time, until an
+# empty page. A reply that is not a list, or an element without the key, is an error; so is an empty
+# value, and a list that never ends.
+_setup_team_list() {
+  local id="$1" what="$2" key page=1 got all=""
+  case "${what}" in
+    members) key=login ;;
+    repos) key=full_name ;;
+    *) err "_setup_team_list: unknown list ${what}"; return 1 ;;
+  esac
+  while :; do
+    [ "${page}" -le 1000 ] || { err "the ${what} of team ${id} do not end after 1000 pages"; return 1; }
+    got="$(forge_api --ok 200 GET "/teams/${id}/${what}?limit=50&page=${page}")" || return 1
+    got="$(printf '%s' "${got}" | _forge_py '
+import json, sys
+data = json.load(sys.stdin)
+if not isinstance(data, list):
+    sys.exit("services: the forge replied with JSON that is not a list")
+for item in data:
+    if not isinstance(item, dict) or sys.argv[1] not in item:
+        sys.exit("services: the forge replied with an element that has no " + sys.argv[1])
+    if not isinstance(item[sys.argv[1]], str) or item[sys.argv[1]] == "":
+        sys.exit("services: the forge replied with an empty " + sys.argv[1])
+    print(item[sys.argv[1]])
+' "${key}")" || return 1
+    [ -n "${got}" ] || break
+    all="${all:+${all}$'\n'}${got}"
+    page=$((page + 1))
+  done
+  if [ -n "${all}" ]; then
+    printf '%s\n' "${all}" | LC_ALL=C sort
+  fi
+}
+
+# setup_agents_units_update: bring an existing agents team's units to FORGE_AGENTS_UNITS, the one
+# change the owner makes on a live forge when the constant changes; setup-accounts refuses a team whose
+# units differ. It creates nothing: no account, token, organization or team, and it prints no password
+# or token. The run's throwaway administrator makes the calls and is deleted on every exit. The team
+# must exist and must already hold write, all repositories and no repository creation, else nothing is
+# sent. The PATCH carries the team's name and the full units_map only: PATCH /teams/{id} replaces the
+# units wholesale, and no other field is sent, so the members, the repositories and can_create_org_repo
+# are not touched. The team is read back, and its members and repositories must be the ones before.
+# A second run finds the units in place and sends nothing.
+setup_agents_units_update() {
+  local team="${FORGE_AGENTS_TEAM}" reply id fixed expected fields list members repos after body
+  fixed='{"permission":"write","includes_all_repositories":true,"can_create_org_repo":false}'
+  expected="$(printf '{"permission":"write","includes_all_repositories":true,"can_create_org_repo":false,"units_map":%s}' \
+    "${FORGE_AGENTS_UNITS}")"
+  forge_api_session || return 1
+  reply="$(forge_api --ok 200 GET "/orgs/${FORGE_ORG}/teams")" || return 1
+  id="$(printf '%s' "${reply}" | _forge_json_find name "${team}")" || return 1
+  [ -n "${id}" ] || { err "the team ${team} does not exist; run bin/services setup-accounts first"; return 1; }
+  reply="$(forge_api --ok 200 GET "/teams/${id}")" || return 1
+  if ! fields="$(printf '%s' "${reply}" | _forge_json_compare "${fixed}")"; then
+    err "the team ${team} differs from what setup asks, in: ${fields//$'\n'/, }, apart from its units; nothing was changed"
+    return 1
+  fi
+  if printf '%s' "${reply}" | _forge_json_compare "${expected}" >/dev/null; then
+    list="$(printf '%s' "${reply}" | _setup_units_list)" || return 1
+    echo "the team ${team} already holds write on the units ${list}; nothing sent"
+    forge_api_end
+    return
+  fi
+  members="$(_setup_team_list "${id}" members)" || return 1
+  repos="$(_setup_team_list "${id}" repos)" || return 1
+  body="$(printf '{"name":%s,"units_map":%s}' "$(_json_str "${team}")" "${FORGE_AGENTS_UNITS}")"
+  forge_api --ok 200 PATCH "/teams/${id}" "${body}" >/dev/null || return 1
+  reply="$(forge_api --ok 200 GET "/teams/${id}")" || return 1
+  if ! fields="$(printf '%s' "${reply}" | _forge_json_compare "${expected}")"; then
+    err "the team ${team} differs from what update-agents-units sent, in: ${fields//$'\n'/, }; its units are not as sent"
+    return 1
+  fi
+  after="$(_setup_team_list "${id}" members)" || return 1
+  [ "${after}" = "${members}" ] \
+    || { err "the members of the team ${team} changed during the update; they must not be changed by it"; return 1; }
+  after="$(_setup_team_list "${id}" repos)" || return 1
+  [ "${after}" = "${repos}" ] \
+    || { err "the repositories of the team ${team} changed during the update; they must not be changed by it"; return 1; }
+  list="$(printf '%s' "${reply}" | _setup_units_list)" || return 1
+  echo "updated the team ${team}: it now holds write on the units ${list}"
+  forge_api_end
 }
 
 # _setup_agent_row: the agent's limits as the forge's database holds them, one line

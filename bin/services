@@ -59,7 +59,7 @@ source "${SERVICES_ROOT}/lib/schedule.sh"
 # lock the dispatcher took for it. Commands later tasks add are listed already.
 LOCKED_COMMANDS=(
   up down rebuild bootstrap exclude-disk backup verify restore restore-test upgrade
-  setup-accounts protect-repo rotate-agent-token revoke-agent-token
+  setup-accounts update-agents-units protect-repo rotate-agent-token revoke-agent-token
 )
 
 is_locked_command() {
@@ -71,7 +71,7 @@ is_locked_command() {
 }
 
 usage() {
-  echo "usage: bin/services <bootstrap|up|down|status|rebuild|exclude-disk [<disk>]|backup [--pre-upgrade]|verify <snapshot>|restore <snapshot> <new disk>|restore-test [<snapshot>]|schedule install|remove|status|upgrade|setup-accounts|protect-repo <repo> --require-check <context>...|rotate-agent-token|revoke-agent-token>" >&2
+  echo "usage: bin/services <bootstrap|up|down|status|rebuild|exclude-disk [<disk>]|backup [--pre-upgrade]|verify <snapshot>|restore <snapshot> <new disk>|restore-test [<snapshot>]|schedule install|remove|status|upgrade|setup-accounts|update-agents-units|protect-repo <repo> --require-check <context>...|rotate-agent-token|revoke-agent-token>" >&2
 }
 
 # --- the forge's accounts and protection (plan task 4) ---------------------------------
@@ -81,6 +81,16 @@ usage() {
 cmd_setup_accounts() {
   [ "$#" -eq 0 ] || { err "setup-accounts takes no arguments"; return 2; }
   setup_accounts_run
+}
+
+# cmd_update_agents_units: bring an existing agents team's units to the configured set (the constant
+# FORGE_AGENTS_UNITS), through the run's throwaway administrator, then read the team back. The owner
+# runs it after that constant changes on a live forge: setup-accounts refuses a team whose units
+# differ, and this is the one change that brings it in line. It creates nothing and touches no
+# member, repository or can_create_org_repo; it is safe to re-run. Takes no arguments.
+cmd_update_agents_units() {
+  [ "$#" -eq 0 ] || { err "update-agents-units takes no arguments"; return 2; }
+  setup_agents_units_update
 }
 
 _protect_usage() {

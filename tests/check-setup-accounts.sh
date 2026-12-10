@@ -67,7 +67,7 @@ t_expect_log "curl POST /admin/users/pmoore/orgs as=vrg-setup-" "the organizatio
 t_expect_log '{"username":"home","visibility":"private"}' "the organization is created private"
 t_expect_eq "$(count 'curl POST /orgs/home/teams ')" "2" "exactly two teams are created"
 t_expect_log 'body={"name":"release","permission":"write","includes_all_repositories":true,"can_create_org_repo":false,"units_map":{"repo.code":"write","repo.pulls":"write","repo.releases":"write"}}' "the release team is created with write on code, pulls and releases, and no repository creation"
-t_expect_log 'body={"name":"agents","permission":"write","includes_all_repositories":true,"can_create_org_repo":false,"units_map":{"repo.code":"write","repo.issues":"write","repo.pulls":"write"}}' "the agents team is created with write on code, issues and pulls, and no repository creation"
+t_expect_log 'body={"name":"agents","permission":"write","includes_all_repositories":true,"can_create_org_repo":false,"units_map":{"repo.actions":"write","repo.code":"write","repo.issues":"write","repo.pulls":"write"}}' "the agents team is created with write on actions, code, issues and pulls, and no repository creation"
 release_id="$(cat "${S}/teams/home__release" 2>/dev/null || true)"
 agents_id="$(cat "${S}/teams/home__agents" 2>/dev/null || true)"
 t_expect_test "the release team exists" -n "${release_id}"
@@ -312,7 +312,7 @@ t_expect_eq "$(forge_fake_throwaways)" "0" "no vrg-setup-* account remains after
 # --- the team units and the read-back. Each create is read back and compared; a team that differs
 # is an error naming the team and the field. An existing team is checked, never recreated. ---
 RELEASE_UNITS='{"repo.code":"write","repo.pulls":"write","repo.releases":"write"}'
-AGENTS_UNITS='{"repo.code":"write","repo.issues":"write","repo.pulls":"write"}'
+AGENTS_UNITS='{"repo.actions":"write","repo.code":"write","repo.issues":"write","repo.pulls":"write"}'
 # live_forge: the live forge's state after the accounts and the organization: forge-admin, the
 # human and agent accounts, and the private organization home. No team, and no token file.
 live_forge() {
@@ -612,6 +612,117 @@ t_run "${LIBS}; cmd_rotate_agent_token extra"
 t_expect_rc 2 "rotate-agent-token takes no arguments"
 t_run "${LIBS}; cmd_revoke_agent_token extra"
 t_expect_rc 2 "revoke-agent-token takes no arguments"
+
+# --- update-agents-units: an existing agents team's units are brought to the configured set. The
+# team holds the old set (code, issues, pulls), with the release team and both members, as a live
+# forge that ran setup before the actions unit was added holds it. ---
+OLD_AGENTS='{"repo.code":"write","repo.issues":"write","repo.pulls":"write"}'
+# live_units_forge <agents units> <agents can_create_org_repo>: the live forge with both teams and
+# their members and repositories set, so the update's checks have something to hold.
+live_units_forge() {
+  live_forge
+  forge_fake_team home release "${RELEASE_UNITS}" false
+  forge_fake_team home agents "$1" "$2"
+  mkdir -p "${S}/members" "${S}/repos"
+  echo "pmoore" >"${S}/members/$(cat "${S}/teams/home__release")"
+  echo "agent-user" >"${S}/members/$(cat "${S}/teams/home__agents")"
+  printf 'home/playground\nhome/vergil\n' >"${S}/repos/$(cat "${S}/teams/home__agents")"
+}
+
+live_units_forge "${OLD_AGENTS}" false
+agents_id="$(cat "${S}/teams/home__agents")"
+: >"${T_LOG}"
+setup "cmd_update_agents_units"
+t_expect_rc 0 "updating the agents team on a live forge exits 0"
+t_expect_eq "$(count "curl PATCH /teams/${agents_id} ")" "1" "exactly one PATCH of the agents team is sent"
+PATCH_BODY="$(grep -F "curl PATCH /teams/${agents_id} " "${T_LOG}" | sed 's/.*body=//')"
+t_expect_eq "${PATCH_BODY}" "{\"name\":\"agents\",\"units_map\":${AGENTS_UNITS}}" "the PATCH body is exactly the team's name and the full new units set"
+t_expect_eq "$(grep 'curl PATCH' "${T_LOG}" | grep -c -e 'permission' -e 'includes_all_repositories' -e 'can_create_org_repo' -e 'description' || true)" "0" "the PATCH names no permission, includes_all_repositories, can_create_org_repo or description"
+t_expect_test "the forge stores the actions unit on the agents team" -n "$(grep -F '"repo.actions":"write"' "${S}/teams-body/${agents_id}" || true)"
+t_expect_eq "$(cat "${S}/members/${agents_id}")" "agent-user" "the agents team's members are unchanged"
+t_expect_eq "$(cat "${S}/repos/${agents_id}")" "$(printf 'home/playground\nhome/vergil')" "the agents team's repositories are unchanged"
+t_expect_eq "$(cat "${S}/members/$(cat "${S}/teams/home__release")")" "pmoore" "the release team's members are unchanged"
+t_expect_eq "$(count 'PUT /teams/')" "0" "no team membership is set"
+t_expect_eq "$(count 'POST /orgs/home/teams')" "0" "no team is created"
+t_expect_holds "the update says it updated the agents team, with the new units" "updated the team agents: it now holds write on the units repo.actions, repo.code, repo.issues, repo.pulls" "${T_OUT}"
+t_expect_test "the update reads the members and the repositories before the PATCH" "$(grep -n -F "curl GET /teams/${agents_id}/members?" "${T_LOG}" | head -n1 | cut -d: -f1)" -lt "$(grep -n -F "curl PATCH /teams/${agents_id} " "${T_LOG}" | cut -d: -f1)"
+t_expect_log "curl GET /teams/${agents_id}/members?limit=50&page=2" "the members are paged until an empty page"
+t_expect_log "curl GET /teams/${agents_id}/repos?limit=50&page=2" "the repositories are paged until an empty page"
+t_expect_test "the team is read back after the PATCH" "$(grep -n -F "curl GET /teams/${agents_id} " "${T_LOG}" | tail -n1 | cut -d: -f1)" -gt "$(grep -n -F "curl PATCH /teams/${agents_id} " "${T_LOG}" | cut -d: -f1)"
+# the update creates no account but its throwaway administrator, mints no token but that one's, prints no
+# password or token, writes no token file, and deletes the throwaway
+t_expect_eq "$(count 'admin user create')" "1" "the update creates no account but its throwaway administrator"
+t_expect_eq "$(count 'admin user create --username vrg-setup-')" "1" "the one account created is a vrg-setup- throwaway"
+t_expect_eq "$(count 'generate-access-token')" "1" "the update mints one token, the throwaway's"
+t_expect_eq "$(count 'generate-access-token -u vrg-setup-')" "1" "the one token minted is the throwaway's"
+t_expect_lacks "the update prints no password" "PW-" "${T_OUT}"
+t_expect_test "the update prints no 40-hex token" -z "$(grep -E '[0-9a-f]{40}' <<<"${T_OUT}" || true)"
+t_expect_test "the update writes no token file" ! -e "${TOKFILE}"
+t_expect_eq "$(forge_fake_throwaways)" "0" "the update deletes its throwaway administrator"
+t_expect_log "admin user delete --username vrg-setup-" "the throwaway is deleted by forgejo admin user delete"
+
+# a second update finds the units in place: no PATCH, and it says nothing was sent
+: >"${T_LOG}"
+setup "cmd_update_agents_units"
+t_expect_rc 0 "a second update exits 0"
+t_expect_eq "$(count 'curl PATCH')" "0" "a second update sends no PATCH"
+t_expect_holds "a second update says the units are held and nothing was sent" "the team agents already holds write on the units repo.actions, repo.code, repo.issues, repo.pulls; nothing sent" "${T_OUT}"
+t_expect_eq "$(forge_fake_throwaways)" "0" "a second update deletes its throwaway administrator"
+
+# no agents team: an error naming the team and setup-accounts; nothing is created
+live_forge
+forge_fake_team home release "${RELEASE_UNITS}" false
+: >"${T_LOG}"
+setup "cmd_update_agents_units"
+t_expect_rc 1 "an update with no agents team exits 1"
+t_expect_holds "the refusal names the agents team and setup-accounts" "the team agents does not exist; run bin/services setup-accounts first" "${T_OUT}"
+t_expect_eq "$(count 'POST /orgs/home/teams')" "0" "an update with no agents team creates no team"
+t_expect_eq "$(count 'curl PATCH')" "0" "an update with no agents team sends no PATCH"
+
+# an agents team that may create repositories: an error naming the field; no PATCH
+live_units_forge "${OLD_AGENTS}" true
+: >"${T_LOG}"
+setup "cmd_update_agents_units"
+t_expect_rc 1 "an update of a team that may create repositories exits 1"
+t_expect_holds "the refusal names can_create_org_repo" "in: can_create_org_repo" "${T_OUT}"
+t_expect_eq "$(count 'curl PATCH')" "0" "a team that differs in a field other than units is not patched"
+
+# the forge answers the PATCH 200 but stores nothing: the read-back names units_map
+live_units_forge "${OLD_AGENTS}" false
+touch "${S}/team-patch-ignored"
+: >"${T_LOG}"
+setup "cmd_update_agents_units"
+t_expect_rc 1 "a PATCH the read-back does not confirm exits 1"
+t_expect_holds "the read-back names the team and units_map" "the team agents differs from what update-agents-units sent, in: units_map" "${T_OUT}"
+t_expect_eq "$(forge_fake_throwaways)" "0" "a failed read-back deletes the throwaway administrator"
+rm -f "${S}/team-patch-ignored"
+
+# the PATCH empties the team's members: the member check names members
+live_units_forge "${OLD_AGENTS}" false
+touch "${S}/team-patch-clobbers-members"
+: >"${T_LOG}"
+setup "cmd_update_agents_units"
+t_expect_rc 1 "a PATCH that changes the members exits 1"
+t_expect_holds "the member check names the members of the agents team" "the members of the team agents changed during the update" "${T_OUT}"
+rm -f "${S}/team-patch-clobbers-members"
+
+# a 500 on the PATCH: exit 1, naming the call; the throwaway is still deleted, and no token is written
+live_units_forge "${OLD_AGENTS}" false
+printf 'PATCH /teams/\n' >"${S}/fail"
+: >"${T_LOG}"
+setup "cmd_update_agents_units"
+t_expect_rc 1 "a forced 500 on the PATCH exits 1"
+t_expect_out "PATCH /teams/${agents_id} returned HTTP 500" "the failure names the PATCH and its status"
+t_expect_eq "$(forge_fake_throwaways)" "0" "the throwaway is deleted after a failed PATCH"
+t_expect_test "no token file is written after a failed PATCH" ! -e "${TOKFILE}"
+rm -f "${S}/fail"
+
+# the command takes no arguments: an extra argument is a usage error, and nothing is called
+: >"${T_LOG}"
+setup "main update-agents-units extra"
+t_expect_rc 2 "update-agents-units with an argument exits 2"
+t_expect_out "update-agents-units takes no arguments" "the usage error names the command"
+t_expect_eq "$(count 'curl')" "0" "update-agents-units with an argument makes no forge call"
 
 # --- the dispatcher path: a forced API failure after the session opens still deletes the
 # throwaway, and the command exits 1. bin/services runs the command, then releases the lock,

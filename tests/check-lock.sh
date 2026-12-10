@@ -57,7 +57,7 @@ rm -rf "${LOCKDIR}"
 # --- the forge's commands take the same lock and make no forge call while it is held ---
 healthy
 make_lock "${LIVE_PID}" "${T_BOOT_SEC}" backup
-for cmd in "setup-accounts" "protect-repo playground --require-check spike" "rotate-agent-token" "revoke-agent-token"; do
+for cmd in "setup-accounts" "update-agents-units" "protect-repo playground --require-check spike" "rotate-agent-token" "revoke-agent-token"; do
   : >"${T_LOG}"
   t_run "'${SVC}' ${cmd}"
   t_expect_rc 1 "${cmd%% *} exits 1 while another command holds the lock"
@@ -116,7 +116,7 @@ t_expect_out "lock calls: 1" "rebuild takes the lock exactly once"
 t_expect_eq "$(grep -cE '^limactl (stop|delete|create|start)' "${T_LOG}")" "4" "rebuild ran down, vm_recreate and up under that one lock"
 t_run "cd '${T_ROOT}' && grep -rn 'lifecycle_lock' lib | grep -v -e 'lifecycle_lock()' -e '^[^:]*:[0-9]*:[[:space:]]*#'"
 t_expect_rc 1 "no file under lib/ calls lifecycle_lock"
-for cmd in up down rebuild bootstrap exclude-disk backup verify restore restore-test upgrade setup-accounts protect-repo rotate-agent-token revoke-agent-token; do
+for cmd in up down rebuild bootstrap exclude-disk backup verify restore restore-test upgrade setup-accounts update-agents-units protect-repo rotate-agent-token revoke-agent-token; do
   t_run "source '${SVC}'; is_locked_command '${cmd}'"
   t_expect_rc 0 "the dispatcher locks ${cmd}"
 done
