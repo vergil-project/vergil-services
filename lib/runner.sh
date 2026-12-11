@@ -254,7 +254,7 @@ runner_check_labels() {
   local -a parts=()
   names="$(runner_label_names)" || return 1
   case "${names}" in
-    *'"'* | *'\'*)
+    *\"* | *\\*)
       err "the runner's label names '${names}' hold a double quote or a backslash; no JSON array can be built from them"
       return 1 ;;
   esac
