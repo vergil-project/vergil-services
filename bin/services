@@ -16,6 +16,11 @@
 #   restore-test [<snapshot>]   restore the newest verified snapshot into a throwaway VM and check it
 #   schedule install|remove|status  the per-user launchd agents: a daily backup, a weekly restore test
 #   upgrade      back up, start whatever versions.env pins, check what runs
+#   setup-accounts          create the forge's accounts, organization, teams, the agent's limits and token (idempotent)
+#   update-agents-units     bring an existing agents team's units to the configured set, read back (safe to re-run)
+#   protect-repo <repo> --require-check <context>...  protect develop, main and every tag of a repository
+#   rotate-agent-token      delete the agent's tokens, mint a new one and write its file
+#   revoke-agent-token      delete the agent's tokens and remove its file
 #
 # backup and restore-test take --scheduled when launchd runs them: a run that finds the
 # lifecycle lock held skips, logs the skip to backup.log and exits 0.
@@ -59,7 +64,7 @@ source "${SERVICES_ROOT}/lib/schedule.sh"
 # lock the dispatcher took for it. Commands later tasks add are listed already.
 LOCKED_COMMANDS=(
   up down rebuild bootstrap exclude-disk backup verify restore restore-test upgrade
-  setup-accounts protect-repo rotate-agent-token revoke-agent-token
+  setup-accounts update-agents-units protect-repo rotate-agent-token revoke-agent-token
 )
 
 is_locked_command() {
@@ -71,7 +76,7 @@ is_locked_command() {
 }
 
 usage() {
-  echo "usage: bin/services <bootstrap|up|down|status|rebuild|exclude-disk [<disk>]|backup [--pre-upgrade]|verify <snapshot>|restore <snapshot> <new disk>|restore-test [<snapshot>]|schedule install|remove|status|upgrade|setup-accounts|protect-repo <repo> --require-check <context>...|rotate-agent-token|revoke-agent-token>" >&2
+  echo "usage: bin/services <bootstrap|up|down|status|rebuild|exclude-disk [<disk>]|backup [--pre-upgrade]|verify <snapshot>|restore <snapshot> <new disk>|restore-test [<snapshot>]|schedule install|remove|status|upgrade|setup-accounts|update-agents-units|protect-repo <repo> --require-check <context>...|rotate-agent-token|revoke-agent-token>" >&2
 }
 
 # --- the forge's accounts and protection (plan task 4) ---------------------------------
@@ -81,6 +86,16 @@ usage() {
 cmd_setup_accounts() {
   [ "$#" -eq 0 ] || { err "setup-accounts takes no arguments"; return 2; }
   setup_accounts_run
+}
+
+# cmd_update_agents_units: bring an existing agents team's units to the configured set (the constant
+# FORGE_AGENTS_UNITS), through the run's throwaway administrator, then read the team back. The owner
+# runs it after that constant changes on a live forge: setup-accounts refuses a team whose units
+# differ, and this is the one change that brings it in line. It creates nothing and touches no
+# member, repository or can_create_org_repo; it is safe to re-run. Takes no arguments.
+cmd_update_agents_units() {
+  [ "$#" -eq 0 ] || { err "update-agents-units takes no arguments"; return 2; }
+  setup_agents_units_update
 }
 
 _protect_usage() {
