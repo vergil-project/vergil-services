@@ -16,6 +16,11 @@
 #   restore-test [<snapshot>]   restore the newest verified snapshot into a throwaway VM and check it
 #   schedule install|remove|status  the per-user launchd agents: a daily backup, a weekly restore test
 #   upgrade      back up, start whatever versions.env pins, check what runs
+#   setup-accounts          create the forge's accounts, organization, teams, the agent's limits and token (idempotent)
+#   update-agents-units     bring an existing agents team's units to the configured set, read back (safe to re-run)
+#   protect-repo <repo> --require-check <context>...  protect develop, main and every tag of a repository
+#   rotate-agent-token      delete the agent's tokens, mint a new one and write its file
+#   revoke-agent-token      delete the agent's tokens and remove its file
 #
 # backup and restore-test take --scheduled when launchd runs them: a run that finds the
 # lifecycle lock held skips, logs the skip to backup.log and exits 0.
