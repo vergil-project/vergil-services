@@ -131,7 +131,11 @@ t_vm_stub() {
 #   register_transient  present: the registration exits 1 with a transient error (connection refused)
 #   runner_name    the name the last successful registration stored (its --name, default runner);
 #                  the forge's psql query prints it, or services-runner when the file is absent
+#   runner_labels  the --labels value the last successful registration stored, verbatim (`[]` when
+#                  the registration gave no --labels); the forge's agent_labels query prints it as a
+#                  JSON array of the comma-separated values, or ["debian"] when the file is absent
 #   runner_rows    present: the forge's psql query prints this file verbatim instead (empty: no rows)
+#   runner_label_rows  present: the forge's agent_labels query prints this file verbatim instead
 #   psql_fail      present: the forge's psql query exits 1
 # chown only logs (the container's user may not own what the VM's table names); chmod logs
 # and applies, so a check can read the modes back with `stat -f %Lp`.
@@ -214,6 +218,7 @@ case "${1:-}" in
           if [ "${seen}" = 1 ]; then reg+=("$a"); elif [ "$a" = register ]; then seen=1; fi
         done
         name=runner
+        labels="[]"
         secret_stdin=0
         i=0
         while [ "${i}" -lt "${#reg[@]}" ]; do
@@ -229,6 +234,7 @@ case "${1:-}" in
           case "${flag}" in
             --secret-stdin) secret_stdin=1 ;;
             --name) name="${val}" ;;
+            --labels) labels="${val}" ;;
           esac
         done
         if [ "${secret_stdin}" = 1 ]; then
@@ -244,17 +250,37 @@ case "${1:-}" in
         [ ! -e "${T_STATE}/register_fail" ] || { echo "Error: the forge refused the runner's registration: unknown label" >&2; exit 1; }
         hash="$(printf '%s' "${secret}" | shasum -a 256 | cut -c1-32)"
         printf '%s\n' "${name}" >"${T_STATE}/runner_name"
+        printf '%s\n' "${labels}" >"${T_STATE}/runner_labels"
         printf '%s-%s-%s-%s-%s\n' "${hash:0:8}" "${hash:8:4}" "${hash:12:4}" "${hash:16:4}" "${hash:20:12}"
         ;;
       *" psql "*)
-        # the forge's database query (forgejo_db_query): the SQL arrives on stdin and is logged;
-        # the answer is the stored runner names, one per line, as the action_runner table has them
+        # the forge's database query (forgejo_db_query): the SQL arrives on stdin and is logged.
+        # The name query answers the stored runner names, one per line, as the action_runner table
+        # has them; the agent_labels query answers the stored labels as a JSON array (Go's json.Marshal
+        # form). The two are told apart by the SQL text.
         sql="$(cat)"
         echo "nerdctl psql stdin: ${sql}" >>"${T_LOG}"
         [ ! -e "${T_STATE}/psql_fail" ] || { echo "psql: error: the stub's query failed" >&2; exit 1; }
-        if [ -e "${T_STATE}/runner_rows" ]; then cat "${T_STATE}/runner_rows"
-        elif [ -e "${T_STATE}/runner_name" ]; then cat "${T_STATE}/runner_name"
-        else echo services-runner; fi
+        case "${sql}" in
+          *agent_labels*)
+            if [ -e "${T_STATE}/runner_label_rows" ]; then cat "${T_STATE}/runner_label_rows"
+            elif [ -e "${T_STATE}/runner_labels" ]; then
+              stored="$(cat "${T_STATE}/runner_labels")"
+              if [ "${stored}" = "[]" ]; then echo "[]"
+              else
+                json=""
+                IFS=',' read -r -a labels <<<"${stored}"
+                for l in "${labels[@]}"; do json="${json:+${json},}\"${l}\""; done
+                echo "[${json}]"
+              fi
+            else echo '["debian"]'; fi
+            ;;
+          *)
+            if [ -e "${T_STATE}/runner_rows" ]; then cat "${T_STATE}/runner_rows"
+            elif [ -e "${T_STATE}/runner_name" ]; then cat "${T_STATE}/runner_name"
+            else echo services-runner; fi
+            ;;
+        esac
         ;;
     esac
     ;;

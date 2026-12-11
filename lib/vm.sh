@@ -505,8 +505,8 @@ _runner_status() {
 }
 
 # _services_status: the state lines for the running stack: Forgejo's container and database
-# check, Postgres's container, the runner unit, the name the forge stores for the runner (only
-# when Postgres runs, since the name is read from its database) and the Mac's hosts line. A line
+# check, Postgres's container, the runner unit, the name and the labels the forge stores for the
+# runner (only when Postgres runs, since both are read from its database) and the Mac's hosts line. A line
 # is printed only for a service that is up. Every service is checked, and each one that is down
 # is named on stderr; the exit status is 1 when any is down.
 _services_status() {
@@ -525,7 +525,7 @@ _services_status() {
     *) bad=1 ;;
   esac
   _runner_status || bad=1
-  if [ "${postgres_up}" = 1 ]; then runner_check_name || bad=1; fi
+  if [ "${postgres_up}" = 1 ]; then runner_check_name || bad=1; runner_check_labels || bad=1; fi
   if hosts_check; then echo "hosts: ${FORGE_NAME} resolves to 127.0.0.1"; else bad=1; fi
   return "${bad}"
 }

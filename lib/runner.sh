@@ -46,16 +46,35 @@ _runner_transient_re() {
   printf '%s\n' "${RUNNER_TRANSIENT_ERRORS[*]}"
 }
 
+# runner_label_names: the label names RUNNER_LABELS declares, comma-joined: each entry cut at its
+# first ':', so `debian:docker://...` gives `debian`. The runner declares only the names when it
+# starts (forgejo-runner's daemon calls Declare with Names(), the part before the first ':'), so
+# the forge-side registration must store the same names, or the two writers disagree and the
+# forge stops matching jobs to the runner. The full image mapping stays in the runner's config.
+runner_label_names() {
+  local entry name out="" entries=()
+  local IFS=','
+  read -r -a entries <<<"${RUNNER_LABELS}"
+  for entry in "${entries[@]}"; do
+    name="${entry%%:*}"
+    if [ -z "${name}" ]; then err "RUNNER_LABELS '${RUNNER_LABELS}' has an entry with no name"; return 1; fi
+    out="${out:+${out},}${name}"
+  done
+  if [ -z "${out}" ]; then err "RUNNER_LABELS '${RUNNER_LABELS}' names no label"; return 1; fi
+  printf '%s\n' "${out}"
+}
+
 # runner_register: the forge side of the fixed registration. Runs
 # `forgejo forgejo-cli actions register --name=... --labels=... --secret-stdin=stdin` in the
 # Forgejo container, inside the VM, with the runner secret on its stdin: the secret is never in an argument and never
-# reaches the Mac. The file's one trailing newline, if present, is stripped before the
+# reaches the Mac. The labels are the names only (runner_label_names), for the reason given there. The file's one trailing newline, if present, is stripped before the
 # secret is sent (bootstrap writes none; disks bootstrapped earlier have one), and no other
 # byte is trimmed. It prints the runner's UUID, the same one on every run for the same secret.
 # A transient error (RUNNER_TRANSIENT_ERRORS) is retried for RUNNER_REGISTER_WAIT_SECONDS
 # (default 60), one attempt a second; any other error fails at once, naming the error.
 runner_register() {
-  local secret waited=0 limit="${RUNNER_REGISTER_WAIT_SECONDS:-60}" rc=0 out uuids count
+  local secret labels waited=0 limit="${RUNNER_REGISTER_WAIT_SECONDS:-60}" rc=0 out uuids count
+  labels="$(runner_label_names)" || return 1
   secret="$(_runner_secret_file)"
   limactl shell "${SERVICES_VM}" -- sudo test -f "${secret}" || rc=$?
   case "${rc}" in
@@ -70,7 +89,7 @@ runner_register() {
       _vm_var secret "${secret}"
       _vm_var container "${FORGEJO_CONTAINER}"
       _vm_var name "${RUNNER_NAME}"
-      _vm_var labels "${RUNNER_LABELS}"
+      _vm_var labels "${labels}"
       _vm_var transient "$(_runner_transient_re)"
       _vm_var transient_exit "${RUNNER_REGISTER_TRANSIENT_EXIT}"
       cat <<'VM_SCRIPT'
@@ -224,15 +243,61 @@ runner_check_name() {
   echo "runner name: ${RUNNER_NAME}"
 }
 
-# runner_up: register the runner with the forge, check the name the forge stored, and start it.
-# Run by every `up`, once the stack is up and the forge's port is the VM's own, so a restored disk
-# gets the same runner. A stored name other than RUNNER_NAME stops it before the runner is installed.
+# runner_check_labels: read the runner's stored labels back from the forge's action_runner table. The
+# column agent_labels holds a JSON array of label names in Go's json.Marshal form (no spaces), and the
+# expected array is built from runner_label_names. It passes only when the table holds exactly one row
+# and that row is exactly the expected array; it then prints `runner labels: <array>`. Otherwise it
+# names the expected array and what it found on stderr, and returns 1. Zero rows, several rows and a
+# failed query are each named failures: nothing is taken as a default.
+runner_check_labels() {
+  local names expected name out rc=0 count found
+  local -a parts=()
+  names="$(runner_label_names)" || return 1
+  case "${names}" in
+    *\"* | *\\*)
+      err "the runner's label names '${names}' hold a double quote or a backslash; no JSON array can be built from them"
+      return 1 ;;
+  esac
+  IFS=',' read -r -a parts <<<"${names}"
+  expected=""
+  for name in "${parts[@]}"; do expected="${expected:+${expected},}\"${name}\""; done
+  expected="[${expected}]"
+  out="$(printf '%s\n' 'select agent_labels from action_runner order by id;' | forgejo_db_query && printf x)" || rc=$?
+  if [ "${rc}" -ne 0 ]; then
+    err "cannot read the runner's stored labels from the forge's action_runner table (exit ${rc}); they must be ${expected}"
+    return 1
+  fi
+  # The x keeps the output's trailing newlines, which command substitution would drop.
+  out="${out%x}"
+  count="$(printf '%s' "${out}" | grep -c '')" || true
+  case "${count}" in
+    0)
+      err "the forge stores no runner: action_runner has no rows; the runner's labels must be ${expected}"
+      return 1 ;;
+    1) found="$(printf '%s' "${out}")" ;;  # one line: command substitution drops its newline
+    *)
+      found="$(printf '%s' "${out}" | awk 'NR > 1 { printf ", " } { printf "%s", $0 }')"
+      err "the forge stores ${count} runners (labels ${found}); the runner must be the one row with labels ${expected}"
+      return 1 ;;
+  esac
+  if [ "${found}" != "${expected}" ]; then
+    err "the forge stores the runner's labels as '${found}', not ${expected}; the registration must give the runner's declared names"
+    return 1
+  fi
+  echo "runner labels: ${expected}"
+}
+
+# runner_up: register the runner with the forge, check the name the forge stored, start it, then check
+# the labels the forge stored. Run by every `up`, once the stack is up and the forge's port is the VM's
+# own, so a restored disk gets the same runner. A stored name other than RUNNER_NAME stops it before the
+# runner is installed; stored labels other than the runner's declared names fail it after the install.
 runner_up() {
   local uuid
   forgejo_versions_load || return 1
   uuid="$(runner_register)" || return 1
   runner_check_name || return 1
-  runner_install "${uuid}"
+  runner_install "${uuid}" || return 1
+  runner_check_labels
 }
 
 # runner_down: stop the runner, so no job outlives the stack it reports to. Nothing to do
