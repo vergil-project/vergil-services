@@ -155,8 +155,17 @@ t_run "${RUNNER_LIBS}; runner_register"
 t_expect_rc 0 "runner_register succeeds"
 if [[ "${T_OUT}" =~ ${UUID_RE} ]]; then t_pass "runner_register prints the runner's UUID"; else t_fail "runner_register prints the runner's UUID" "${T_OUT}"; fi
 FIRST="${T_OUT}"
-t_expect_log "nerdctl exec -i forgejo forgejo forgejo-cli actions register --name=services-runner --labels=debian:docker://docker.io/library/debian:bookworm --secret-stdin=stdin" "the registration is the fixed command: value flags in = form, the fixed name and the label"
+t_expect_log "nerdctl exec -i forgejo forgejo forgejo-cli actions register --name=services-runner --labels=debian --secret-stdin=stdin" "the registration is the fixed command: value flags in = form, the fixed name and the label names only"
+t_expect_no_log "--labels=debian:docker://" "the registration never gets the image form of the label: the runner declares names only"
 t_expect_eq "$(cat "${T_STATE}/runner_name" 2>/dev/null)" "services-runner" "the forge stores the runner under RUNNER_NAME after the registration"
+t_expect_eq "$(cat "${T_STATE}/runner_labels" 2>/dev/null)" "debian" "the forge stores the runner's labels as the declared names"
+t_run "${RUNNER_LIBS}; runner_render_config ${FIRST}"
+t_expect_rc 0 "runner_render_config renders the config"
+t_expect_eq "$(printf '%s\n' "${T_OUT}" | yq -r '.runner.labels[0]')" "debian:docker://docker.io/library/debian:bookworm" "the rendered config keeps the full name:docker://image mapping"
+t_run "${RUNNER_LIBS}; runner_label_names"
+t_expect_eq "${T_OUT}" "debian" "runner_label_names prints the declared name, cut at the first colon"
+t_run "${RUNNER_LIBS}; RUNNER_LABELS='debian:docker://a,alpine:host' runner_label_names"
+t_expect_eq "${T_OUT}" "debian,alpine" "runner_label_names comma-joins the names of several labels"
 # The cause of the mismatch: with --secret-stdin before --name, the parser takes --name as the value
 # of --secret-stdin, so the name stays at its default. The stub models that parser; this run shows
 # the old argument order stores the runner as runner.
@@ -249,6 +258,46 @@ t_expect_rc 1 "runner_check_name fails when the query fails"
 t_expect_out "cannot read the runner's stored name" "the failure says the query could not be read"
 rm -f "${T_STATE}/psql_fail"
 
+# --- runner_check_labels: the stored labels, read back from the forge's action_runner table ---
+rm -f "${T_STATE}/runner_name" "${T_STATE}/runner_rows" "${T_STATE}/runner_label_rows" "${T_STATE}/psql_fail"
+: >"${T_LOG}"
+t_run "${RUNNER_LIBS}; runner_register"
+t_expect_rc 0 "runner_register registers the runner for the labels check"
+: >"${T_LOG}"
+t_run "${RUNNER_LIBS}; runner_check_labels"
+t_expect_rc 0 "runner_check_labels passes when the forge stores [\"debian\"]"
+t_expect_out 'runner labels: ["debian"]' "runner_check_labels prints the labels it checked"
+t_expect_log "nerdctl psql stdin: select agent_labels from action_runner order by id;" "runner_check_labels reads the agent_labels column of action_runner"
+printf '%s\n' '["debian:docker://docker.io/library/debian:bookworm"]' >"${T_STATE}/runner_label_rows"
+t_run "${RUNNER_LIBS}; runner_check_labels"
+t_expect_rc 1 "runner_check_labels fails when the forge stores the image form (the 2026-12-11 fault)"
+t_expect_out 'not ["debian"]' "the failure names the expected labels"
+t_expect_out 'debian:docker://docker.io/library/debian:bookworm' "the failure names the labels the forge stores"
+: >"${T_STATE}/runner_label_rows"
+t_run "${RUNNER_LIBS}; runner_check_labels"
+t_expect_rc 1 "runner_check_labels fails when the table has no rows"
+t_expect_out "action_runner has no rows" "the failure says the table has no rows"
+t_expect_out 'labels must be ["debian"]' "the no-rows failure names the expected labels"
+printf '%s\n%s\n' '["debian"]' '["alpine"]' >"${T_STATE}/runner_label_rows"
+t_run "${RUNNER_LIBS}; runner_check_labels"
+t_expect_rc 1 "runner_check_labels fails when the table has two rows"
+t_expect_out 'stores 2 runners (labels ["debian"], ["alpine"])' "the failure names both rows"
+printf '%s\n\n' '["debian"]' >"${T_STATE}/runner_label_rows"
+t_run "${RUNNER_LIBS}; runner_check_labels"
+t_expect_rc 1 "a blank second labels row is a second row, not an empty result"
+rm -f "${T_STATE}/runner_label_rows"
+touch "${T_STATE}/psql_fail"
+t_run "${RUNNER_LIBS}; runner_check_labels"
+t_expect_rc 1 "runner_check_labels fails when the labels query fails"
+t_expect_out "cannot read the runner's stored labels" "the failure says the labels could not be read"
+rm -f "${T_STATE}/psql_fail"
+t_run "${RUNNER_LIBS}; RUNNER_LABELS='bad\"name:docker://x' runner_check_labels"
+t_expect_rc 1 "a label name with a double quote is refused loudly"
+t_expect_out "no JSON array can be built" "the refusal says no JSON array can be built"
+t_run "${RUNNER_LIBS}; RUNNER_LABELS='bad\\name:docker://x' runner_check_labels"
+t_expect_rc 1 "a label name with a backslash is refused loudly"
+t_expect_out "no JSON array can be built" "the backslash refusal says no JSON array can be built"
+
 # --- runner_up: the binary, the config, the unit, the service ---
 rm -rf "${VM:?}/etc/forgejo-runner" "${VM:?}/etc/systemd" "${VM:?}/usr"
 : >"${T_LOG}"
@@ -261,6 +310,7 @@ t_expect_test "the unit is installed" -f "${RUNIT}"
 t_expect_test "the runner binary is installed" -x "${VM}/usr/local/bin/forgejo-runner"
 t_expect_eq "$(yq -r '.server.connections.services.uuid' "${RCONF}")" "${FIRST}" "the installed config carries the registered UUID"
 t_expect_eq "$(grep -c "${SECRET}" "${RCONF}")" "0" "the installed config carries no secret"
+t_expect_eq "$(yq -r '.runner.labels[0]' "${RCONF}")" "debian:docker://docker.io/library/debian:bookworm" "the installed config keeps the full name:docker://image mapping"
 t_expect_eq "$(cmp -s "${UNIT}" "${RUNIT}" && echo same)" "same" "the installed unit is the committed unit"
 t_expect_log "chown root:runner ${VM}/etc/forgejo-runner/config.yaml" "the config is owned root:runner"
 t_expect_log "chmod 0640 ${VM}/etc/forgejo-runner/config.yaml" "the config is mode 0640"
@@ -293,6 +343,16 @@ t_expect_no_log "nerdctl create" "runner_up copies no binary when the stored nam
 rm -f "${T_STATE}/runner_rows"
 t_run "${RUNNER_LIBS}; runner_up"
 t_expect_rc 0 "runner_up passes once the forge stores services-runner"
+t_expect_out 'runner labels: ["debian"]' "runner_up prints the labels the forge stores"
+# stored labels other than the declared names fail runner_up after the install, naming both
+printf '%s\n' '["debian:docker://docker.io/library/debian:bookworm"]' >"${T_STATE}/runner_label_rows"
+t_run "${RUNNER_LIBS}; runner_up"
+t_expect_rc 1 "runner_up fails when the forge stores the image form of the labels"
+t_expect_out 'not ["debian"]' "runner_up names the expected labels"
+t_expect_out 'debian:docker://docker.io/library/debian:bookworm' "runner_up names the labels the forge stores"
+rm -f "${T_STATE}/runner_label_rows"
+t_run "${RUNNER_LIBS}; runner_up"
+t_expect_rc 0 "runner_up passes once the forge stores the declared names"
 
 # --- runner_down ---
 : >"${T_LOG}"
@@ -350,7 +410,7 @@ t_expect_rc 0 "down succeeds"
 if [[ "${T_OUT}" == *RUNNER-DOWN*STACK-DOWN* ]]; then t_pass "down stops the runner before the stack"; else t_fail "down stops the runner before the stack" "${T_OUT}"; fi
 
 # --- the library and the README ---
-for fn in runner_register runner_render_config runner_install runner_check_name runner_up runner_down; do
+for fn in runner_register runner_render_config runner_install runner_label_names runner_check_name runner_check_labels runner_up runner_down; do
   t_run "source '${LIB}'; declare -F ${fn}"
   t_expect_rc 0 "lib/runner.sh defines ${fn}"
 done
@@ -364,7 +424,7 @@ t_expect_eq "$(cat "${LIB}" "${FORGEJO_LIB}" | grep -cE 'printf .%s\\n.*>.*secre
 t_expect_eq "$(grep -cF "%\$'\\n'}" "${LIB}")" "1" "runner_register's script strips one trailing newline from the secret"
 t_expect_eq "$(grep -cF 'printf '"'"'%s'"'"' "${value}" | nerdctl' "${LIB}")" "1" "the secret goes to the register command with printf, no newline added"
 README="${T_ROOT}/README.md"
-for needle in "forgejo-runner.service" "services-runner" "--secret-stdin=stdin" "action_runner" "RUNNER_IMAGE" "job_out" "rootless Podman" "host.lima.internal"; do
+for needle in "forgejo-runner.service" "services-runner" "--secret-stdin=stdin" "action_runner" "agent_labels" "RUNNER_IMAGE" "job_out" "rootless Podman" "host.lima.internal"; do
   if grep -qF -- "${needle}" "${README}"; then t_pass "the README documents '${needle}'"; else t_fail "the README documents '${needle}'"; fi
 done
 t_expect_eq "$(grep -cF -- '--secret-stdin --name' "${README}")" "0" "the README shows no register command with a value flag left bare"

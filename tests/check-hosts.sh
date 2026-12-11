@@ -209,7 +209,8 @@ status_healthy() {
   echo '[{"Name":"/forgejo","NetworkSettings":{"Networks":{"forge-internal":{"IPAddress":"10.4.1.3"}}}}]' >"${T_STATE}/inspect.json"
   rm -f "${T_STATE}/networks" "${T_STATE}/containers" "${T_STATE}"/state-*.json "${T_STATE}/healthz.json" \
     "${T_STATE}/healthz.fail" "${T_STATE}/runner_state" "${T_STATE}/ip_fail" \
-    "${T_STATE}/runner_name" "${T_STATE}/runner_rows" "${T_STATE}/psql_fail"
+    "${T_STATE}/runner_name" "${T_STATE}/runner_rows" "${T_STATE}/psql_fail" \
+    "${T_STATE}/runner_labels" "${T_STATE}/runner_label_rows"
   echo 52:55:55:a1:b2:c3 >"${T_STATE}/guest_mac"
 }
 status_healthy
@@ -221,6 +222,7 @@ t_expect_out "service runner: active (forgejo-runner.service)" "status prints th
 t_expect_out "hosts: forge.home.arpa resolves to 127.0.0.1" "status prints the hosts check passing"
 t_expect_out "guest mac: 52:55:55:a1:b2:c3 (eth0, read in the VM)" "status prints the guest's eth0 MAC read in the VM"
 t_expect_out "runner name: services-runner" "status prints the runner name the forge stores"
+t_expect_out 'runner labels: ["debian"]' "status prints the runner labels the forge stores"
 t_expect_no_out "is not running" "a healthy stack names no service as down"
 t_expect_no_out "is not active" "a healthy stack names no runner as inactive"
 t_expect_no_out "not JSON" "a healthy stack reads the health endpoint"
@@ -232,6 +234,14 @@ t_expect_rc 1 "status exits 1 when the forge stores the runner under another nam
 t_expect_out "services-runner" "status names the runner name it expects"
 t_expect_out "stores the runner as 'runner'" "status names the name the forge stores"
 t_expect_no_out "runner name: services-runner" "status prints no runner name line for a wrong stored name"
+
+status_healthy
+echo '["debian:docker://docker.io/library/debian:bookworm"]' >"${T_STATE}/runner_label_rows"
+t_run "'${SVC}' status"
+t_expect_rc 1 "status exits 1 when the forge stores the runner's labels as the image form"
+t_expect_out 'not ["debian"]' "status names the labels it expects"
+t_expect_out "debian:docker://docker.io/library/debian:bookworm" "status names the labels the forge stores"
+t_expect_no_out 'runner labels: ["debian"]' "status prints no runner labels line for wrong stored labels"
 
 status_healthy
 echo '[{"State":{"Running":false,"Status":"exited"}}]' >"${T_STATE}/state-forgejo.json"
