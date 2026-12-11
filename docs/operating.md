@@ -67,8 +67,9 @@ template's pin does not apply there, so `bin/services` does not use that value. 
 When the VM runs and its data disk holds the stack, `bin/services status` also prints one state line per service: `service forgejo: running, database
 pass` (the container runs, and the health endpoint's database check passes), `service postgres: running`, `service runner: active
 (forgejo-runner.service)`, `runner name: services-runner` (the name the forge stores for the runner, read back from its `action_runner` table once
-Postgres runs) and `hosts: forge.home.arpa resolves to 127.0.0.1`. A service that is down, a hosts check that fails, or a stored runner name other than
-`services-runner` makes `status` exit 1 and names it on stderr (for example `services: forgejo is not running`); a service that is down gets no `running` line.
+Postgres runs), `runner labels: ["debian"]` (the labels the forge stores, read back from the same table's `agent_labels` column) and `hosts: forge.home.arpa
+resolves to 127.0.0.1`. A service that is down, a hosts check that fails, a stored runner name other than `services-runner`, or stored labels other than
+`["debian"]` makes `status` exit 1 and names it on stderr (for example `services: forgejo is not running`); a service that is down gets no `running` line.
 
 ## Backups
 
@@ -297,6 +298,11 @@ After a mismatch, the network must be created again. `bin/services rebuild` does
 containers and networks are on the VM's own disk, and keeps the data disk, so the Forgejo and Postgres data survive
 it. Then `up` creates both networks on their defined subnets. A subnet change in `lib/config.sh` is applied the same
 way: the template and the networks both change at the next rebuild, and `up` refuses the old networks until then.
+
+The subnets are pinned; the container addresses are not. nerdctl assigns each container an address from its network's pool
+in start order, and an address can change on any restart (Forgejo and Postgres have swapped their forge-internal addresses
+before). Nothing may depend on a container's address. Everything connects by name, and the checks and probes read addresses
+live, from `bin/services status`, or test whole subnets. No address is pinned, and no check compares an address with an earlier one.
 
 ### Checking the services VM after a restart
 

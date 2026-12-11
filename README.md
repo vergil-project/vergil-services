@@ -51,9 +51,9 @@ and the managed Python that `vrg-host` installs with `uv`.
 | Command | What it does |
 |---|---|
 | `bin/services bootstrap` | The first run on a data disk: creates and excludes the disk (or checks an existing one), starts the VM, formats and mounts the disk, generates the instance secrets and `app.ini` inside the VM and sets every owner and mode. It refuses a disk that carries a file system. See [Bootstrap](#bootstrap). |
-| `bin/services up` | Checks the data disk, starts the VM, checks its shared-network address, writes `~/.config/vergil/services-hosts` and `services-forge-origin`, checks the Mac's `/etc/hosts`, then checks the forge networks' live subnets against their defined ones (a mismatch stops it before the stack starts, see [The network](#the-network)), then starts the stack once its data exists, checks the forge's port, then registers the runner, checks the name the forge stores for it (it must be `services-runner`, or `up` stops before the runner starts) and starts the runner (see [The runner and its job runtime](#the-runner-and-its-job-runtime)). With no `forgejo/conf/app.ini` on the disk it starts the VM only and says `bootstrap` comes next. |
+| `bin/services up` | Checks the data disk, starts the VM, checks its shared-network address, writes `~/.config/vergil/services-hosts` and `services-forge-origin`, checks the Mac's `/etc/hosts`, then checks the forge networks' live subnets against their defined ones (a mismatch stops it before the stack starts, see [The network](#the-network)), then starts the stack once its data exists, checks the forge's port, then registers the runner, checks the name the forge stores for it (it must be `services-runner`, or `up` stops before the runner starts), starts the runner and checks the labels the forge stores for it (they must be `["debian"]`, the names the runner declares, or `up` exits 1; see [The runner and its job runtime](#the-runner-and-its-job-runtime)). With no `forgejo/conf/app.ini` on the disk it starts the VM only and says `bootstrap` comes next. |
 | `bin/services down` | Stops the runner, then the stack cleanly, so Postgres shuts down first, then the VM. |
-| `bin/services status` | Shows the VM, its address and the guest's `eth0` MAC (read in the VM), the data disk (name, size, use, Time Machine exclusion), the lifecycle lock, the forward and, once the stack runs, each container network's subnet and each container's address; a forge network on a subnet other than its defined one is wrong. Once the stack runs it also shows one state line each for Forgejo (running, database check `pass`), Postgres (running), the runner unit (`forgejo-runner.service` active), the runner's stored name (`runner name: services-runner`, read back from the forge's `action_runner` table once Postgres runs) and the hosts line (`forge.home.arpa` resolves to `127.0.0.1`); a service that is down is named and makes it exit 1, and so does a stored runner name other than `services-runner`. It takes no lock and exits 1 when anything is wrong. |
+| `bin/services status` | Shows the VM, its address and the guest's `eth0` MAC (read in the VM), the data disk (name, size, use, Time Machine exclusion), the lifecycle lock, the forward and, once the stack runs, each container network's subnet and each container's address; a forge network on a subnet other than its defined one is wrong. Once the stack runs it also shows one state line each for Forgejo (running, database check `pass`), Postgres (running), the runner unit (`forgejo-runner.service` active), the runner's stored name (`runner name: services-runner`, read back from the forge's `action_runner` table once Postgres runs), the runner's stored labels (`runner labels: ["debian"]`, read back from the same table's `agent_labels` column) and the hosts line (`forge.home.arpa` resolves to `127.0.0.1`); a service that is down is named and makes it exit 1, and so does a stored runner name other than `services-runner` or stored labels other than `["debian"]`. It takes no lock and exits 1 when anything is wrong. |
 | `bin/services rebuild` | `down`, recreate the VM from its template with the active disk attached, then `up`. It never changes a disk's contents. |
 | `bin/services exclude-disk [<disk>]` | Excludes the data disk's directory from Time Machine (the active disk when none is named), then checks it. |
 | `bin/services backup [--pre-upgrade]` | A verified snapshot of the stopped data disk, then retention. See [Snapshots, restore and upgrade](#snapshots-restore-and-upgrade). |
@@ -190,11 +190,13 @@ image into `/usr/local/bin/forgejo-runner` in the VM, once per image.
 runner. Both halves come from the one `runner_secret` on the data disk, so a rebuild or a restore gets the same
 runner:
 
-- The forge side: `forgejo forgejo-cli actions register --name=services-runner --labels=... --secret-stdin=stdin`,
+- The forge side: `forgejo forgejo-cli actions register --name=services-runner --labels=debian --secret-stdin=stdin`,
   in the Forgejo container, with the secret file on stdin, so the secret is never in an argument and never
   reaches the Mac. It prints the runner's UUID, the same one on every run. Every value flag is written in
   `--flag=value` form, because urfave/cli gives a bare flag the next argument as its value: `--secret-stdin
-  --name X` would make the name `runner`.
+  --name X` would make the name `runner`. The labels are the names only (`runner_label_names` in `lib/runner.sh`
+  cuts each entry of `RUNNER_LABELS` at its first `:`): the runner declares only the names when it starts, so the
+  registration stores the same names and the forge and the runner agree.
 - The runner side: `/etc/forgejo-runner/config.yaml` (from `services/forgejo/runner/config.yaml`, owner
   `root:runner`, mode `0640`) names the forge's origin, the UUID and `token_url:
   file:$CREDENTIALS_DIRECTORY/token`; the unit loads the secret with `LoadCredential=`. Neither
@@ -205,7 +207,15 @@ After the registration, `up` reads the stored name back from the forge's `action
 holds exactly one row and that row is `services-runner`; `status` runs the same check. Each registration
 rewrites the stored name, so an `up` also corrects a runner that an earlier `up` stored under another name.
 
-A changed binary, config or unit restarts the runner; an unchanged one is only started when it is not running,
+The stored labels are read back the same way, from the `agent_labels` column (`select agent_labels from action_runner
+order by id`), a JSON array of names such as `["debian"]`. `up` checks them after it has installed and started the
+runner, and exits 1 unless the table holds exactly one row and that row is exactly the array of the names in
+`RUNNER_LABELS`; `status` runs the same check and prints `runner labels: ["debian"]`. A stored `debian:docker://...`
+form, which no `runs-on: debian` job matches, is refused by name.
+
+No restart is needed after the registration. The registration and the runner's own declaration now write the same
+names, so the forge holds what the runner declares, and the runner's config keeps the full `name:docker://image`
+mapping. A changed binary, config or unit restarts the runner; an unchanged one is only started when it is not running,
 so a re-run of `up` never cuts a job short.
 
 **What a job gets.** No privilege, no runtime socket, no volume and no service network (`privileged: false`,
@@ -698,6 +708,12 @@ The forge networks' subnets come from one definition in `lib/config.sh`: `FORGE_
 network to its subnet, and the template's `FORGE_INTERNAL_NET` and `@svc_nets` are rendered from the same values.
 nerdctl creates a network only when it is absent, so `up` also compares each live network's subnet with its
 definition and refuses to start the stack on a mismatch; `status` exits 1 on one. `docs/operating.md` says what to do.
+
+Container addresses are dynamic. nerdctl assigns each container its address from its network's pool in start order, and
+an address can change on any restart: Forgejo and Postgres have already swapped their forge-internal addresses. Nothing
+may depend on an address. Everything connects by name, and the checks and probes read addresses live, from
+`bin/services status`, or test whole subnets; no address is pinned anywhere, and the forge networks pin only their
+subnets.
 
 The `forward` chain also keeps the stack's internal container network (`forgejo_forge-internal`, Forgejo and
 Postgres only, `10.4.1.0/24`, defined once as `FORGE_INTERNAL_NET`) to itself: a new connection from it to any
