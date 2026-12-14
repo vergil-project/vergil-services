@@ -185,7 +185,7 @@ except (ValueError, KeyError, IndexError) as exc:
 # config_load or the caller's disk name, so none holds a character sed treats specially.
 _render_template() {
   local disk="$1" throwaway="$2" template="${SERVICES_ROOT}/lima/services.yaml" ssh_src
-  if [ "${throwaway}" = "1" ]; then ssh_src="${LIMA_SSH_SRC_USERMODE}"; else ssh_src='$LIMA_GW'; fi
+  if [ "${throwaway}" = "1" ]; then ssh_src="${LIMA_SSH_SRC_USERMODE}"; else ssh_src="\$LIMA_GW"; fi
   local -a omit=(-e '/^[[:space:]]*# @@BEGIN [a-z-]*@@$/d' -e '/^[[:space:]]*# @@END [a-z-]*@@$/d')
   [ -f "${template}" ] || { err "${template} does not exist"; return 1; }
   if [ "${throwaway}" = "1" ]; then
