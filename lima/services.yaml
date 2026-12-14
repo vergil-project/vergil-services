@@ -106,7 +106,7 @@ provision:
         }
         chain shared_in {
           ct state established,related accept
-          ip saddr $LIMA_GW tcp dport 22 accept           # Lima's management (limactl shell), keyed by source
+          ip saddr @@LIMA_SSH_SRC@@ tcp dport 22 accept           # Lima's management (limactl shell), keyed by source
           udp sport 67 udp dport 68 accept                # DHCP on the shared network
           icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept
           tcp dport $FORGE_PORT accept

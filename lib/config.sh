@@ -17,6 +17,12 @@ FORGE_INTERNAL_NET="10.4.1.0/24"   # forgejo_forge-internal: Forgejo <-> Postgre
 FORGE_FRONT_NET="10.4.2.0/24"      # forgejo_forge-front: Forgejo's published port
 SERVICES_NETS="10.4.0.0/16"        # every container network the services VM may run
 
+# The source address the throwaway VM's firewall accepts Lima's SSH from (@@LIMA_SSH_SRC@@ in
+# lima/services.yaml, filled by _render_template in lib/vm.sh). Lima's default user-mode network,
+# the throwaway VM's, has subnet 192.168.5.0/24: its SSH forward reaches the guest from that
+# subnet, and nothing else is on it. The live VM keeps $LIMA_GW, user-v2's gateway.
+LIMA_SSH_SRC_USERMODE="192.168.5.0/24"
+
 # err <message>...: print an error line on stderr.
 err() { echo "services: $*" >&2; }
 

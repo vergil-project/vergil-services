@@ -1,0 +1,253 @@
+# The services VM: Ubuntu 24.04 arm64 under Lima, the home enterprise's one services host.
+# Written from docs/decisions/0001-bootstrap-spike.md. Not used as it is: vm_recreate
+# (lib/vm.sh) fills the placeholders, each written between two pairs of at signs, from the
+# configuration, the forge subnets (lib/config.sh's constants, which compose.yaml pins too) and
+# the active data disk, and creates the instance from the result. Every placeholder in a YAML
+# value position is a quoted string here, so this file is valid YAML as it stands.
+
+vmType: "vz"
+arch: "aarch64"
+
+# FOOTPRINT: stated, never Lima's defaults.
+cpus: 2
+memory: "4GiB"
+disk: "20GiB"
+
+images:
+  - location: "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-arm64.img"
+    arch: "aarch64"
+
+# The services VM mounts nothing of the Mac.
+mounts: []
+
+# SERVICE_RUNTIME: Forgejo and Postgres run on rootful (system) containerd.
+containerd:
+  system: true
+  user: false
+
+# The blocks that the restore test's throwaway VM leaves out are fenced by BEGIN and END
+# comments with their block names (lib/vm.sh, _render_template); the live VM keeps them all.
+
+# NETWORK_MODE: Lima's user-v2, no bridged mode and no root-installed helper. The template pins
+# no MAC: Lima derives the interface's MAC itself (52:55:55 and a hash of the Mac's machine ID
+# and the instance directory). The address is held by user-v2's leases.json, which the daemon
+# saves when it stops cleanly, and by up's check that the address is SERVICES_ADDRESS; see the
+# README.
+networks:
+  - lima: "user-v2"
+
+# DATA_DISK: the active disk, attached with Lima's formatting off. The provisioning below
+# mounts it at /srv/services; bootstrap formats it, only when it carries no file system.
+additionalDisks:
+  - name: "services-data"
+    format: false
+    mount: false
+
+# RESOLUTION: the one forward is the Forgejo rule, the Mac's loopback to the guest's
+# loopback. The second rule turns off every other automatic forward.
+portForwards:
+  - guestIP: "127.0.0.1"
+    guestPort: 3300
+    hostIP: "127.0.0.1"
+    hostPort: 3300
+  - guestIP: "0.0.0.0"
+    guestIPMustBeZero: false
+    proto: "any"
+    guestPortRange: [1, 65535]
+    ignore: true
+
+provision:
+  # The packet filter is the network boundary (FIREWALL): one nftables ruleset, loaded at every
+  # boot by its own unit, services-firewall.service, before containerd starts. The unit
+  # replaces only `table inet services_fw` (nft -f /etc/services.nft) and never flushes the
+  # ruleset: containerd's CNI rules (NAT, isolation) and Lima's LIMADNS chain are installed
+  # after it and must survive. Ubuntu's nftables.service is masked, since its stop flushes the
+  # whole ruleset, and nothing here restarts or stops it.
+  - mode: system
+    script: |
+      #!/usr/bin/env bash
+      set -eu
+      cat > /etc/services.nft <<'NFT'
+      define SHARED_IF = "eth0"          # user-v2, the shared VM network
+      define SHARED_ADDR = 192.168.104.1 # SERVICES_ADDRESS
+      define LIMA_GW = 192.168.104.2     # Lima's management path (SSH) source; also host.lima.internal
+      define FORGE_PORT = 3300
+      define JOB_UID = 2000              # user "runner": rootless podman jobs and the runner daemon
+      define FORGE_INTERNAL_NET = 10.4.1.0/24 # forgejo_forge-internal, pinned in compose.yaml (lib/config.sh; decision record 0001): Forgejo <-> Postgres only
+
+      table inet services_fw
+      delete table inet services_fw
+
+      table inet services_fw {
+        set svc_nets { type ipv4_addr; flags interval; elements = { 10.4.0.0/16 } }   # nerdctl's pool (lib/config.sh)
+        set private_nets { type ipv4_addr; flags interval;
+          elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
+                       172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } }
+
+        chain input {
+          type filter hook input priority filter - 10; policy accept;
+          iifname $SHARED_IF jump shared_in
+          # The internal network has no route to the VM itself either: a connection from it to any
+          # local address (the bridge gateway, the shared address) never reaches forward. Replies
+          # to a connection that arrived from outside still pass.
+          ip saddr $FORGE_INTERNAL_NET fib daddr type local ct state new,invalid counter drop
+          # Nor has any other container bridge (forge-front, the default bridge, one added later):
+          # a listener the VM gains later is covered by default. No container needs a VM-local
+          # service: names resolve through the container's own hosts file and resolv.conf, and
+          # the forge port's DNAT never reaches this chain (it is rewritten before routing, so it
+          # is forwarded, not local).
+          ip saddr @svc_nets fib daddr type local ct state new,invalid counter drop
+          # No IPv6 reaches the VM from a bridge; the stack has none.
+          iifname != { $SHARED_IF, "lo" } meta nfproto ipv6 counter drop
+        }
+        chain shared_in {
+          ct state established,related accept
+          ip saddr $LIMA_GW tcp dport 22 accept           # Lima's management (limactl shell), keyed by source
+          udp sport 67 udp dport 68 accept                # DHCP on the shared network
+          icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept
+          tcp dport $FORGE_PORT accept
+          counter drop
+        }
+
+        # The single exception, written once: a connection DNATed to Forgejo's published port
+        # (the forward chain and the job runtime's job_out chain both jump here, and nothing
+        # else in this ruleset accepts traffic toward a container subnet).
+        chain forge_dnat {
+          ip daddr @svc_nets ct status dnat ct original ip daddr $SHARED_ADDR ct original proto-dst $FORGE_PORT meta l4proto tcp accept
+        }
+
+        chain forward {
+          type filter hook forward priority filter - 10; policy accept;
+          # The internal network has no route out: a new connection from it to any address outside
+          # it is dropped. nerdctl compose ignores internal: true, so nothing else enforces this.
+          # Replies to a connection that arrived from outside (the DNATed forge port) still pass.
+          ip saddr $FORGE_INTERNAL_NET ip daddr != $FORGE_INTERNAL_NET ct state new,invalid counter drop
+          # Nor may it use the forge port's DNAT from inside (a hairpin through the shared address):
+          # this comes before the exception below, which would let it through.
+          ip saddr $FORGE_INTERNAL_NET ct status dnat ct state new,invalid counter drop
+          jump forge_dnat
+          # Nothing from outside the internal network opens a connection into it, whatever CNI
+          # installs (its isolation chains are lost whenever the ruleset is reloaded): the one
+          # exception, the DNATed forge port, is the fragment's, evaluated just above.
+          ip daddr $FORGE_INTERNAL_NET ip saddr != $FORGE_INTERNAL_NET ct state new,invalid counter drop
+          iifname $SHARED_IF ip daddr @svc_nets counter drop
+          iifname $SHARED_IF meta nfproto ipv6 counter drop
+          # No IPv6 is forwarded from any bridge; the stack has none.
+          meta nfproto ipv6 counter drop
+          # Nothing new arrives from the shared interface by default, so a container network that no
+          # rule above names (a bridge added later) is covered too. The forge port's DNAT, the one
+          # connection that may arrive, is let through by forge_dnat above; replies are not new.
+          # Keep this the last rule of the chain.
+          iifname $SHARED_IF ct state new counter drop
+        }
+
+        chain output {
+          type filter hook output priority filter - 10; policy accept;
+          meta skuid $JOB_UID jump job_out
+        }
+        chain job_out {
+          ct state established,related accept
+          # The same single exception, for the job runtime.
+          jump forge_dnat
+          ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept  # systemd-resolved stub (image pulls)
+          ip daddr $LIMA_GW meta l4proto { tcp, udp } th dport 53 accept   # DNS through Lima's resolver
+          fib daddr type local counter drop                                # every port of the VM itself
+          ip daddr @private_nets counter drop                              # services, shared network, host.lima.internal, LAN
+          meta nfproto ipv6 counter drop
+          accept                                                           # the internet (images, actions)
+        }
+      }
+      NFT
+      # Ubuntu's stock /etc/nftables.conf begins by wiping the whole ruleset: this one only
+      # includes the services ruleset, so nothing that loads it can wipe another table.
+      printf 'include "/etc/services.nft"\n' > /etc/nftables.conf
+      cat > /etc/systemd/system/services-firewall.service <<'UNIT'
+      [Unit]
+      Description=Services VM packet filter (table inet services_fw only)
+      DefaultDependencies=no
+      Wants=network-pre.target
+      Before=network-pre.target containerd.service
+      After=local-fs.target
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/sbin/nft -f /etc/services.nft
+      ExecReload=/usr/sbin/nft -f /etc/services.nft
+
+      [Install]
+      WantedBy=sysinit.target
+      UNIT
+      mkdir -p /etc/systemd/system/containerd.service.d
+      cat > /etc/systemd/system/containerd.service.d/10-services-firewall.conf <<'UNIT'
+      [Unit]
+      After=services-firewall.service
+      Wants=services-firewall.service
+
+      [Service]
+      ExecStartPre=/usr/sbin/nft list table inet services_fw
+      UNIT
+      systemctl daemon-reload
+      systemctl mask nftables.service
+      systemctl enable services-firewall.service
+      systemctl start services-firewall.service
+
+  # RUNNER_RUNTIME: the job runtime, rootless Podman under its own user, uid 2000 (JOB_UID in
+  # the ruleset above), separate from the rootful containerd that runs Forgejo and Postgres:
+  # a different socket, different storage and no root. The runner user has no login shell
+  # and no group beyond its own. Its traffic is matched by owner in the ruleset's output
+  # chain. The runner daemon, its binary and its config are installed by `bin/services up`
+  # (lib/runner.sh), not here: the pinned runner image is not known to this template.
+  - mode: system
+    script: |
+      #!/usr/bin/env bash
+      set -eu
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update
+      apt-get install -y podman slirp4netns uidmap
+      # The package installs a default root network config into the CNI directory nerdctl reads.
+      # The job runtime is rootless and keeps its own networks under uid 2000, so nothing uses it:
+      # remove it, so nerdctl lists only the stack's networks. dpkg does not restore a removed
+      # conffile on an upgrade.
+      rm -f /etc/cni/net.d/87-podman-bridge.conflist
+      id runner >/dev/null 2>&1 || useradd --system --create-home --home-dir /var/lib/runner --shell /usr/sbin/nologin --uid 2000 --user-group runner
+      { grep -q '^runner:' /etc/subuid && grep -q '^runner:' /etc/subgid; } 2>/dev/null || usermod --add-subuids 200000-265535 --add-subgids 200000-265535 runner
+      loginctl enable-linger runner
+      systemctl start user@2000.service
+      systemctl --user -M runner@ enable --now podman.socket
+
+  # DATA_DISK: the by-path device name (the guest has no serial or by-id name), mounted at
+  # /srv/services with nofail so a VM whose disk holds no file system yet still boots, the
+  # empty mountpoint made immutable so nothing lands on the VM's own disk when the disk is
+  # not mounted. A blank disk (blkid exit 2) is left for bootstrap to format.
+  - mode: system
+    script: |
+      #!/usr/bin/env bash
+      set -eu
+      dev=/dev/disk/by-path/virtio-pci-0000:00:07.0
+      mkdir -p /srv/services
+      if ! mountpoint -q /srv/services; then
+        chattr +i /srv/services
+      fi
+      if ! grep -q ' /srv/services ' /etc/fstab; then
+        echo "/dev/disk/by-path/virtio-pci-0000:00:07.0 /srv/services ext4 defaults,noatime,nofail,x-systemd.device-timeout=30s 0 2" >> /etc/fstab
+      fi
+      systemctl daemon-reload
+      rc=0
+      blkid -p "${dev}" >/dev/null 2>&1 || rc=$?
+      case "${rc}" in
+        0) mountpoint -q /srv/services || mount /srv/services ;;
+        2) echo "no file system on ${dev} yet; bin/services bootstrap formats it" ;;
+        *) echo "blkid failed on ${dev} (exit ${rc})" >&2; exit 1 ;;
+      esac
+
+  # RESOLUTION: the services VM resolves the forge's name to its own shared address, at
+  # every boot, the same line services-hosts holds.
+  - mode: boot
+    script: |
+      #!/usr/bin/env bash
+      set -eu
+      grep -v '[[:space:]]forge\.home\.arpa\([[:space:]]\|$\)' /etc/hosts > /etc/hosts.services
+      echo "192.168.104.1 forge.home.arpa" >> /etc/hosts.services
+      cat /etc/hosts.services > /etc/hosts
+      rm -f /etc/hosts.services
