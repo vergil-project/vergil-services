@@ -128,6 +128,18 @@ NOPROC_SS='LISTEN 0 128 0.0.0.0:22 0.0.0.0:*'
 t_expect_eq "$(run_listeners "${NOPROC_SS}")" "${NOPROC_SS}" "a listener whose process is not shown is named"
 OTHER22_SS='LISTEN 0 128 192.168.104.1:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))'
 t_expect_eq "$(run_listeners "${OTHER22_SS}")" "${OTHER22_SS}" "SSH on one address only is named: it must be on every address"
+# ss prints a link-local scope on an address (127.0.0.53%lo): the scope is dropped before the match,
+# so the stub listeners pass; the port and the process still decide, and the other cases are named
+t_expect_eq "$(run_listeners 'LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=3,fd=15))')" "" "the resolver stub 127.0.0.53%lo:53 is accepted"
+t_expect_eq "$(run_listeners 'LISTEN 0 4096 127.0.0.54%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=3,fd=17))')" "" "the resolver stub 127.0.0.54%lo:53 is accepted"
+SCOPE_80_SS='LISTEN 0 4096 127.0.0.53%lo:80 0.0.0.0:* users:(("systemd-resolve",pid=3,fd=15))'
+t_expect_eq "$(run_listeners "${SCOPE_80_SS}")" "${SCOPE_80_SS}" "a scoped stub address on another port is named"
+SCOPE_PY_SS='LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:* users:(("python3",pid=6,fd=3))'
+t_expect_eq "$(run_listeners "${SCOPE_PY_SS}")" "${SCOPE_PY_SS}" "a scoped resolver address held by another process is named"
+SCOPE_LOOP_SS='LISTEN 0 4096 127.0.0.1%lo:9000 0.0.0.0:* users:(("python3",pid=6,fd=3))'
+t_expect_eq "$(run_listeners "${SCOPE_LOOP_SS}")" "${SCOPE_LOOP_SS}" "a scoped loopback listener that is not containerd is named"
+SCOPE_FORGE_SS='LISTEN 0 4096 0.0.0.0%lo:3300 0.0.0.0:* users:(("nerdctl",pid=2,fd=5))'
+t_expect_eq "$(run_listeners "${SCOPE_FORGE_SS}")" "${SCOPE_FORGE_SS}" "the forge port on every address, with a scope, is named"
 # (j) the live check probes the bridges' drop, with its control, and checks the rule's counter
 t_expect_grep match "the live check has the input rule for every container bridge" "${ALL}" \
   -F 'input: any container bridge to the VM itself dropped'
@@ -198,5 +210,57 @@ t_expect_grep match "the networks section says the forge has no egress, by decis
   -F 'The forge has no egress, by decision.'
 t_expect_grep none "the after-restart check expects no control that the forge reaches the internet" "${ALL}" \
   -F 'reaches the internet"'
+
+# (m) the load order: the after-restart script compares wall-clock times, not the monotonic ones
+# that false-failed on a rebuilt VM's first boot. started_before_firewall, taken from the doc, prints
+# the name of each container whose start (nanoseconds since the epoch) is before the firewall's.
+t_expect_grep none "the load-order check no longer compares monotonic start times" "${ALL}" \
+  -F 'ActiveEnterTimestampMonotonic'
+SBF="${T_TMP}/started-before-firewall.sh"
+awk '/^started_before_firewall\(\) \{$/ { on = 1 } on { print } on && /^\}$/ { exit }' "${ALL}" >"${SBF}"
+if [ -s "${SBF}" ]; then t_pass "the after-restart script defines started_before_firewall"; else t_fail "the after-restart script defines started_before_firewall" "no function found"; fi
+# run_started LINES FW: the "NAME START" lines (printf %b) on stdin of started_before_firewall FW
+run_started() { printf '%b' "$1" | bash -c "source '${SBF}'; started_before_firewall '$2'"; }
+FW=1797242400000000000
+BEFORE=1797242300000000000
+AFTER_FW=1797242500000000000
+t_expect_eq "$(run_started "" "${FW}")" "" "no input prints nothing (no container runs)"
+t_expect_eq "$(run_started "web ${AFTER_FW}\n" "${FW}")" "" "a container that started after the firewall prints nothing"
+t_expect_eq "$(run_started "forgejo ${BEFORE}\n" "${FW}")" "forgejo" "a container that started before the firewall is named"
+t_expect_eq "$(run_started "web ${AFTER_FW}\nforgejo ${BEFORE}\n" "${FW}")" "forgejo" "only the container that started before the firewall is named"
+t_expect_eq "$(run_started "a ${BEFORE}\nb ${AFTER_FW}\nc ${BEFORE}\n" "${FW}")" "$(printf 'a\nc')" "each container that started before the firewall is named"
+t_expect_eq "$(run_started "forgejo ${FW}\n" "${FW}")" "" "a container that started at the same time as the firewall is not before it"
+t_expect_eq "$(run_started "small 900\nbig 1100\n" "1000")" "small" "the comparison is numeric, not textual (900 is before 1000, 1100 is not)"
+
+# (n) the exit status: the after-restart block's FAILS line, bad() and the tail from `# the exit status:`
+# run in a small script. No FAIL line gives 0; a bad call at top level or inside a $(...) subshell gives 1.
+AFTER_SH="${T_TMP}/after-restart.sh"
+awk '/^```sh$/ { on = 1; next } /^```/ { on = 0 } on' "${SECTION}" >"${AFTER_SH}"
+t_expect_grep match "the after-restart block marks its exit status" "${AFTER_SH}" -Fx '# the exit status:'
+FAILS_LINE="$(grep -E '^FAILS=' "${AFTER_SH}")"
+BAD_LINE="$(grep -E '^bad\(\) \{' "${AFTER_SH}")"
+TAIL="$(awk '/^# the exit status:$/ { on = 1 } on' "${AFTER_SH}")"
+if [ -n "${FAILS_LINE}" ] && [ -n "${BAD_LINE}" ] && [ -n "${TAIL}" ]; then t_pass "the after-restart block has the FAILS file, bad and the exit status"; else t_fail "the after-restart block has the FAILS file, bad and the exit status" "FAILS: ${FAILS_LINE} bad: ${BAD_LINE}"; fi
+# exit_case BODY: runs the extracted lines with BODY between bad and the tail, through t_run
+exit_case() {
+  local script="${T_TMP}/exit-case.sh"
+  { echo "${FAILS_LINE}"; echo "${BAD_LINE}"; echo "$1"; echo "${TAIL}"; } >"${script}"
+  t_run "bash '${script}'"
+}
+exit_case 'echo ran'
+t_expect_rc 0 "with no bad call, the script exits 0"
+exit_case 'bad boom'
+t_expect_rc 1 "with a bad call at top level, the script exits 1"
+t_expect_out "FAIL: boom" "the top-level bad call still prints its FAIL line"
+exit_case "x=\"\$(bad boom)\""
+t_expect_rc 1 "with a bad call inside a \$(...) subshell, the script exits 1"
+exit_case 'bad boom >&2'
+t_expect_rc 1 "with a bad call on stderr (as nft_table makes it), the script exits 1"
+t_expect_out "FAIL: boom" "the stderr bad call still prints its FAIL line"
+# the doc says so, and says how to run the script
+t_expect_grep match "the doc says the script exits 1 when any line printed FAIL" "${DOC}" \
+  -F "The script exits 1 when any line printed \`FAIL:\`, and 0 otherwise"
+t_expect_grep match "the doc says to run the script as a file with bash" "${DOC}" \
+  -F 'Run it as a file with bash'
 
 t_summary
