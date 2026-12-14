@@ -3,6 +3,9 @@
 # Lima disk and started in a throwaway VM with no shared network and no port forwarded to the
 # Mac; inside that VM the restored owners and modes, Postgres and Forgejo are checked, then
 # both throwaway names are deleted and the result is recorded in the snapshot's status file.
+# Forgejo is checked through its /api/healthz on the VM's own loopback, with no sign-in and no
+# credential, and never through /api/v1/version: that needs sign-in while REQUIRE_SIGNIN_VIEW
+# is true.
 # Sourced by bin/services after lib/upgrade.sh. Runs on the Mac under Bash 5.
 #
 # Nothing here names the live VM or the live disk in a limactl call. Both throwaway names
@@ -11,7 +14,7 @@
 # disk attached to the services instance, and a disk this run did not create.
 
 RESTORE_TEST_PREFIX="vrg-restore-test-"    # the reserved prefix of both throwaway names
-RESTORE_TEST_WAIT_SECONDS_DEFAULT=120      # how long Postgres and Forgejo may take to answer
+RESTORE_TEST_WAIT_SECONDS_DEFAULT=120      # how long Postgres and Forgejo's /api/healthz may take to pass
 # The throwaway names this run created, recorded before each create or import, so a run that
 # fails half way still cleans up what it made. Only _rt_delete_disk deletes a disk, and only
 # RT_DISK_CREATED names one it may delete.
@@ -184,21 +187,23 @@ _rt_stack_up() {
   return "${rc}"
 }
 
-# _rt_services_check <VM>: inside the throwaway VM, Postgres opens Forgejo's database and
-# Forgejo's /api/v1/version answers on the VM's own loopback. Each is polled for up to
-# RESTORE_TEST_WAIT_SECONDS (120 by default), since both start after `compose up`.
+# _rt_services_check <VM>: inside the throwaway VM, Postgres opens Forgejo's database, polled for
+# up to RESTORE_TEST_WAIT_SECONDS (120 by default), since both start after `compose up`. Then, on
+# the Mac, Forgejo's /api/healthz is read on the VM's own loopback with no sign-in and no
+# credential, and must pass _forgejo_health_verdict, the check `status` applies. A try that fails
+# (a refused connection, a 503 while starting) is retried after 2 seconds; the last try's message
+# is printed when every try fails.
 _rt_services_check() {
   local name="$1" limit="${RESTORE_TEST_WAIT_SECONDS:-${RESTORE_TEST_WAIT_SECONDS_DEFAULT}}" attempts
+  local errf body tries=0
   [[ "${limit}" =~ ^[0-9]+$ ]] || { err "RESTORE_TEST_WAIT_SECONDS='${limit}' is not a whole number of seconds"; return 1; }
   attempts=$((limit / 2))
   [ "${attempts}" -ge 1 ] || attempts=1
   {
     echo 'set -uo pipefail'
-    _vm_var port "${FORGE_PORT}"
     _vm_var attempts "${attempts}"
     cat <<'VM_SCRIPT'
 pg_opens() { nerdctl exec postgres psql -U forgejo -d forgejo -tAc 'SELECT 1' | grep -qx 1; }
-forgejo_answers() { curl -fsS --max-time 5 "http://127.0.0.1:${port}/api/v1/version" | grep -q '"version"'; }
 wait_for() {
   local tries=0
   until "$2"; do
@@ -208,9 +213,25 @@ wait_for() {
   done
 }
 wait_for "Postgres opening the forgejo database" pg_opens || exit 1
-wait_for "Forgejo answering on 127.0.0.1:${port}" forgejo_answers || exit 1
 VM_SCRIPT
-  } | limactl shell "${name}" -- sudo bash -s || { err "Postgres or Forgejo did not pass inside the throwaway VM ${name}"; return 1; }
+  } | limactl shell "${name}" -- sudo bash -s || { err "Postgres did not open the forgejo database inside the throwaway VM ${name}"; return 1; }
+  errf="$(mktemp "${TMPDIR:-/tmp}/services-restore-forgejo.XXXXXX")" || { err "cannot create a temporary file"; return 1; }
+  while :; do
+    tries=$((tries + 1))
+    : >"${errf}"
+    if body="$(limactl shell "${name}" -- curl -fsS --max-time 5 "http://127.0.0.1:${FORGE_PORT}/api/healthz" 2>>"${errf}")" \
+      && printf '%s\n' "${body}" | _forgejo_health_verdict 2>>"${errf}"; then
+      rm -f "${errf}"
+      return 0
+    fi
+    if [ "${tries}" -ge "${attempts}" ]; then
+      cat "${errf}" >&2
+      rm -f "${errf}"
+      err "Forgejo's health check did not pass inside the throwaway VM ${name} after ${tries} tries"
+      return 1
+    fi
+    sleep 2
+  done
 }
 
 # _rt_run <snapshot dir> <name>: the checks, in order. Every step is made under the name the

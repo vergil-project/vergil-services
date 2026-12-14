@@ -144,7 +144,8 @@ needs no edit of `config.env`. Run `bin/services up` next, then `bin/services ro
 
 `bin/services restore-test` restores the newest verified snapshot (or the one named) into a throwaway VM
 with no shared network and no port forwarded to the Mac. Inside it, the test checks the restored owners and
-modes, that Postgres opens Forgejo's database and that Forgejo answers on the VM's own loopback. It then
+modes, that Postgres opens Forgejo's database and that Forgejo's `/api/healthz` passes on the VM's own loopback,
+read as `status` reads it (with no sign-in). It then
 deletes the throwaway VM and disk, whatever the outcome, and records `restore-test passed <time>` or
 `restore-test failed <time>` in the snapshot's `status` file. It does not need the live VM stopped.
 

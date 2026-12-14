@@ -626,8 +626,10 @@ snapshot that fails it, creating nothing. Then it:
    and the throwaway disk attached in place of the data disk. Before it starts the stack, it reads Lima's
    forwards for the throwaway VM, and exits 1 after cleaning up if any host port is forwarded;
 3. inside that VM, checks the owners and modes of every path `apply_ownership` sets, starts Postgres and
-   Forgejo, and checks that Postgres opens Forgejo's database and that Forgejo's `/api/v1/version` answers on
-   the VM's own loopback (each polled for up to `RESTORE_TEST_WAIT_SECONDS`, 120 by default);
+   Forgejo, and checks that Postgres opens Forgejo's database and that Forgejo's `/api/healthz` on the VM's own
+   loopback reports pass at the top level and for the database check, read as `status` reads it. It signs in
+   nowhere: `/api/v1/version` needs sign-in while `REQUIRE_SIGNIN_VIEW` is true, so the test does not use it
+   (each polled for up to `RESTORE_TEST_WAIT_SECONDS`, 120 by default);
 4. deletes the throwaway VM and disk, on success and on failure, and records `restore-test passed <time>` or
    `restore-test failed <time>` in the snapshot's `status` file. `status` shows the last pass, the last
    failure and the newest scheduled skip.
