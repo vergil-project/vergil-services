@@ -179,10 +179,12 @@ except (ValueError, KeyError, IndexError) as exc:
 # filled from the configuration and <disk>. The live VM keeps every block; a throwaway VM
 # (the restore test, lib/restore_test.sh) drops the blocks the template marks for it:
 # shared-network (the networks stanza) and forge-forward (the Forgejo rule), so it has no
-# shared network and forwards nothing to the Mac. Every value was validated by config_load
-# or the caller's disk name, so none holds a character sed treats specially.
+# shared network and forwards nothing to the Mac. @@LIMA_GW@@ is LIMA_GW_LIVE for the live VM and
+# LIMA_GW_USERMODE for the throwaway one, the network it is on. Every value was validated by
+# config_load or the caller's disk name, so none holds a character sed treats specially.
 _render_template() {
-  local disk="$1" throwaway="$2" template="${SERVICES_ROOT}/lima/services.yaml"
+  local disk="$1" throwaway="$2" template="${SERVICES_ROOT}/lima/services.yaml" lima_gw
+  if [ "${throwaway}" = "1" ]; then lima_gw="${LIMA_GW_USERMODE}"; else lima_gw="${LIMA_GW_LIVE}"; fi
   local -a omit=(-e '/^[[:space:]]*# @@BEGIN [a-z-]*@@$/d' -e '/^[[:space:]]*# @@END [a-z-]*@@$/d')
   [ -f "${template}" ] || { err "${template} does not exist"; return 1; }
   if [ "${throwaway}" = "1" ]; then
@@ -200,6 +202,7 @@ _render_template() {
     -e "s/@@ACTIVE_DISK@@/${disk}/g" \
     -e "s|@@FORGE_INTERNAL_NET@@|${FORGE_INTERNAL_NET}|g" \
     -e "s|@@SERVICES_NETS@@|${SERVICES_NETS}|g" \
+    -e "s|@@LIMA_GW@@|${lima_gw}|g" \
     "${template}"
 }
 
