@@ -99,7 +99,7 @@ outside every agent VM mount):
 | `datadisk` | The disk's image. It holds every instance secret. |
 | `manifest.txt` | The disk's name and size, the Forgejo image's tag and digest, the time, `pre-upgrade` when so taken, and the source image's canonical sparse hash (`sparse_sha256`). A snapshot made before #69 holds `sha256`, the full-image hash, instead. |
 | `.vrg-services-snapshot` | The marker: only a directory with it is a snapshot, and retention touches nothing else. |
-| `status` | `verified <time>`, `restore-test passed <time>` and `upgrade-succeeded <time>` lines. |
+| `status` | `verified <time>`, `restore-test passed <time>` and `upgrade-succeeded <time>` lines, and `restart failed <time>` when the VM did not start again after a backup that verified (the `verified` line stays). |
 
 `bin/services verify <snapshot>` recomputes the image's hash and compares it with the manifest: the sparse hash of
 a `sparse_sha256` manifest, or the full sha256 of an older one. `restore` and the restore test refuse a snapshot
@@ -108,11 +108,17 @@ outcome. A backup also logs, in order, one line per phase it completed, in the f
 `<UTC time> <snapshot> phase <name> <N>s`, where `<name>` is `stop`, `copy`, `restart` (when the VM is
 restarted), `copy-hash`, `verify` or `prune`. The copy phase is followed by `copy read <bytes> bytes of data`.
 At the end come `downtime <N>s` (from the stop to the end of the restart, or to the manifest when the VM is not
-restarted, and `0s` when it was not running) and `total <N>s`, and the `ok` line comes last. The `downtime` line
-is the figure to read after the next live backup.
+restarted, and `0s` when it was not running) and `total <N>s`. The last line is the run's outcome: `ok` for a
+good run, or `verified, but the VM did not restart` when the snapshot verified but the VM did not start again
+after the copy. That run prints the same outcome, records `restart failed <time>` in the snapshot's `status`
+and exits 1. A failed run never ends in `ok`. When `backup.log` cannot be written, the run still restarts the
+VM and finishes the snapshot, but it prints an error naming the log, prints no `ok`, and exits 1: it has no
+durable record. The `downtime` line is the figure to read after the next live backup.
 
 `bin/services status` shows the newest verified snapshot and its age, and when a restore test last passed.
-It warns when the newest verified snapshot is older than two days, when the snapshot directory is excluded
+When that snapshot's `status` holds `restart failed`, it also prints `last backup: verified, but the VM did
+not restart afterwards (<time>)` and warns that the VM did not start again after the newest backup; run
+`bin/services up` if the VM is still down. It warns when the newest verified snapshot is older than two days, when the snapshot directory is excluded
 from Time Machine (it must stay included: that is how the snapshots are backed up) and when a Time Machine
 destination's last known encryption state is not `Encrypted`. `backup` prints the last two warnings too.
 

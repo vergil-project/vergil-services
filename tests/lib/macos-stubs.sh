@@ -395,6 +395,7 @@ EOF
 #   disks.json      what `limactl disk list --json` prints
 #   vm_address      the address the VM reports on its shared interface
 #   appini          present when the data disk holds forgejo/conf/app.ini
+#   start_fail      present when `limactl start` exits 1 without starting the VM
 # `limactl create` copies the template it is given to $T_STATE/created.yaml.
 t_stub_limactl() {
   t_stub limactl <<'EOF'
@@ -431,6 +432,7 @@ case "${1:-}" in
     esac
     ;;
   start)
+    [ ! -e "${T_STATE}/start_fail" ] || { echo "limactl stub: start failed" >&2; exit 1; }
     sed 's/"status":"Stopped"/"status":"Running"/' "${T_STATE}/instances.json" >"${T_STATE}/instances.new"
     mv "${T_STATE}/instances.new" "${T_STATE}/instances.json"
     ;;
