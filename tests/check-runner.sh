@@ -124,14 +124,15 @@ t_expect_eq "$(rules output | grep -c 'meta skuid $JOB_UID jump job_out')" "1" "
 t_expect_eq "$(grep -c '^define JOB_UID = 2000 ' "${N}")" "1" "JOB_UID is the unit's uid"
 t_expect_eq "$(grep -c 'skuid' "${N}")" "1" "one rule matches by owner"
 
-# job_out: the fragment, then the DNS accepts, then the drops, then the internet
+# job_out: the fragment, then the DNS accept, then the drops, then the internet
 J="${T_TMP}/job_out.txt"
 rules job_out | sed 's/^[[:space:]]*//; s/[[:space:]]*#.*$//' >"${J}"
 lineof() { grep -nF -- "$1" "${J}" | head -n 1 | cut -d: -f1; }
-t_expect_eq "$(grep -c 'accept' "${J}")" "4" "job_out has four accepts of its own: replies, two DNS resolvers and the internet (the exception is the fragment's)"
+t_expect_eq "$(grep -c 'accept' "${J}")" "3" "job_out has three accepts of its own: replies, the DNS stub and the internet (the exception is the fragment's)"
 t_expect_eq "$(grep 'daddr' "${J}" | grep 'accept' | grep -vc 'dport 53')" "0" "every accept toward an address is DNS on port 53: no accept toward a private range, the forge port included"
 t_expect_eq "$(grep 'accept' "${J}" | grep -c '127.0.0.53 .*th dport 53 accept')" "1" "the stub resolver is accepted on port 53 only"
-t_expect_eq "$(grep 'accept' "${J}" | grep -c 'ip daddr $LIMA_GW .*th dport 53 accept')" "1" "host.lima.internal is accepted on DNS port 53 only"
+t_expect_eq "$(grep 'accept' "${J}" | grep -c 'th dport 53 accept')" "1" "job_out has exactly one port-53 accept, to the stub on 127.0.0.53"
+t_expect_eq "$(grep -c 'LIMA_GW' "${J}")" "0" "no job_out rule names \$LIMA_GW: job DNS has one path, the stub"
 t_expect_eq "$(grep -c 'dport $FORGE_PORT\|proto-dst $FORGE_PORT' "${J}")" "0" "job_out carries the forge port only through the fragment"
 t_expect_eq "$(grep -c '^fib daddr type local counter drop$' "${J}")" "1" "job_out drops every address of the VM itself"
 t_expect_eq "$(grep -c '^ip daddr @private_nets counter drop$' "${J}")" "1" "job_out drops every private range"
@@ -143,7 +144,7 @@ if [ "$(lineof 'jump forge_dnat')" -lt "$(lineof 'fib daddr type local')" ] \
 else
   t_fail "the exception comes before the drops, and the drops before the internet accept" "$(cat "${J}")"
 fi
-if [ "$(lineof 'jump forge_dnat')" -lt "$(lineof 'ip daddr 127.0.0.53')" ]; then t_pass "the DNS accepts come after the fragment and before the drops"; else t_fail "the DNS accepts come after the fragment and before the drops"; fi
+if [ "$(lineof 'jump forge_dnat')" -lt "$(lineof 'ip daddr 127.0.0.53')" ]; then t_pass "the DNS accept comes after the fragment and before the drops"; else t_fail "the DNS accept comes after the fragment and before the drops"; fi
 t_expect_eq "$(grep -c '127.0.0.0/8' "${N}")" "1" "the private ranges include the loopback range"
 t_expect_eq "$(grep -c '192.168.0.0/16' "${N}")" "1" "the private ranges include the shared network and host.lima.internal"
 t_expect_eq "$(grep -c '@@SERVICES_NETS@@' "${N}")" "1" "the container subnets are named once, by the placeholder config.sh's SERVICES_NETS fills (check-template.sh checks the rendered value)"

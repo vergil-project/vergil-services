@@ -229,8 +229,8 @@ by its owner (`meta skuid` 2000) in `output`, not by interface in `forward`, and
 2. includes `forge_dnat`, the one exception written once, which the `forward` chain includes too: a connection
    DNATed to Forgejo's published port (conntrack status `dnat`, original destination TCP `FORGE_PORT` on the
    shared-network address). It is the only accept toward a container subnet anywhere in the ruleset;
-3. accepts DNS on port 53 to the systemd-resolved stub and to Lima's resolver, and nothing else toward an
-   address;
+3. accepts DNS on port 53 to the systemd-resolved stub (127.0.0.53) and nothing else toward an address; Lima's
+   resolver is not accepted, so a broken stub fails visibly;
 4. drops every address of the VM itself (`fib daddr type local`), every private range, which covers the
    container subnets, the shared VM network (so a job cannot reach an agent VM), `host.lima.internal` (the
    Mac's loopback, on every port, `FORGE_PORT` included) and the LAN, and IPv6;

@@ -150,7 +150,6 @@ provision:
           # The same single exception, for the job runtime.
           jump forge_dnat
           ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept  # systemd-resolved stub (image pulls)
-          ip daddr $LIMA_GW meta l4proto { tcp, udp } th dport 53 accept   # DNS through Lima's resolver
           fib daddr type local counter drop                                # every port of the VM itself
           ip daddr @private_nets counter drop                              # services, shared network, host.lima.internal, LAN
           meta nfproto ipv6 counter drop

@@ -243,11 +243,11 @@ t_expect_eq "$(yq -r '.networks | length' "${L}")" "1" "the live template still 
 t_expect_eq "$(yq -r '.portForwards | length' "${L}")" "2" "...and its two forwards"
 t_expect_eq "$(yq -r '.additionalDisks[0].name' "${L}")" "services-data" "...and the active disk"
 # Lima's SSH source: the throwaway VM is on the user-mode network, so its firewall takes SSH from that subnet;
-# the define and the DNS accept keep user-v2's gateway in both renders
+# the define keeps user-v2's gateway in both renders; job DNS has no path through it
 t_expect_eq "$(grep -cF 'define LIMA_GW = 192.168.104.2 ' "${R}")" "1" "the throwaway template keeps LIMA_GW as user-v2's gateway, unchanged"
 t_expect_eq "$(sed -n '/chain shared_in {/,/^ *}$/p' "${R}" | grep -cF 'ip saddr 192.168.5.0/24 tcp dport 22 accept')" "1" "the throwaway shared_in accepts SSH from the user-mode subnet, once"
 t_expect_eq "$(grep -cF "ip saddr \$LIMA_GW tcp dport 22" "${R}")" "0" "the throwaway firewall takes no SSH from LIMA_GW"
-t_expect_eq "$(grep -cF "ip daddr \$LIMA_GW meta l4proto { tcp, udp } th dport 53 accept" "${R}")" "1" "the throwaway job_out keeps its DNS accept on LIMA_GW"
+t_expect_eq "$(grep -cF "ip daddr \$LIMA_GW meta l4proto { tcp, udp } th dport 53 accept" "${R}")" "0" "the throwaway job_out has no DNS accept on LIMA_GW"
 t_expect_eq "$(grep -cF 'define LIMA_GW = 192.168.104.2 ' "${L}")" "1" "the live template still defines LIMA_GW as user-v2's gateway"
 t_expect_eq "$(grep -cF "ip saddr \$LIMA_GW tcp dport 22 accept" "${L}")" "1" "the live template still accepts SSH from LIMA_GW"
 
