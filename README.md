@@ -643,7 +643,8 @@ snapshot that fails it, creating nothing. Then it:
    (each polled for up to `RESTORE_TEST_WAIT_SECONDS`, 120 by default);
 4. deletes the throwaway VM and disk, on success and on failure, and records `restore-test passed <time>` or
    `restore-test failed <time>` in the snapshot's `status` file. `status` shows the last pass, the last
-   failure and the newest scheduled skip.
+   failure and the newest scheduled skip, and warns when no restore test has passed in the last eight days
+   (or none ever has).
 
 Both throwaway names start with `vrg-restore-test-` and carry a per-run suffix. The test never names the live
 VM or the live disk, and it does not stop the live VM. It exits 1, and reuses and deletes nothing, when a name
@@ -657,7 +658,7 @@ attached to the `services` instance, and any disk this run did not create.
 | Agent | Runs | When |
 |---|---|---|
 | `com.vergil.services-backup` | `bin/services backup --scheduled` | daily at `SERVICES_BACKUP_TIME` (`03:30`) |
-| `com.vergil.services-restore-test` | `bin/services restore-test --scheduled` | weekly, on `SERVICES_RESTORE_TEST_DAY` (`Sunday`) at `SERVICES_RESTORE_TEST_TIME` (`04:30`), after the backup |
+| `com.vergil.services-restore-test` | `bin/services restore-test --scheduled` | weekly, on `SERVICES_RESTORE_TEST_DAY` (`Sunday`) at `SERVICES_RESTORE_TEST_TIME` (`04:30`), after the backup; it waits up to six hours for the lifecycle lock (see below) |
 
 Both append their output to `<SERVICES_SNAPSHOT_DIR>/backup.log`. Each starts with `/opt/homebrew/bin/bash` and
 runs with the PATH `/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin`, both fixed in the plist: launchd gives an
@@ -669,9 +670,14 @@ and every tool the CLI calls (`limactl`, `uv` and the rest) is on that PATH. It 
 `schedule remove` unloads both agents and deletes their plists. `schedule status` prints whether each agent is
 loaded and when it next runs.
 
-A scheduled run that finds the lifecycle lock held (an `up`, `rebuild`, `upgrade` or manual `backup` in
-progress) skips: it appends `skipped: lifecycle lock held by <command> (PID <n>)` to `backup.log` and exits 0.
-A manual command refuses, naming the holder, as before.
+A scheduled backup that finds the lifecycle lock held (an `up`, `rebuild`, `upgrade` or manual `backup` in
+progress) skips at once: it appends `skipped: lifecycle lock held by <command> (PID <n>)` to `backup.log` and
+exits 0. The scheduled restore test instead waits for the lock, because the daily backup can hold it for
+hours: it polls every 30 seconds for up to six hours (`SERVICES_LOCK_WAIT_SECONDS` and
+`SERVICES_LOCK_POLL_SECONDS` override the bounds, in seconds). It takes the lock as soon as the holder releases
+it and runs. If the wait ends without the lock, it logs that it waited and then skips as the backup does, and
+exits 0. A scheduled restore test whose lock holder is no longer running exits 1 at once. A manual command
+refuses at once, naming the holder, as before.
 
 launchd's calendar intervals run a job that was missed while the Mac was asleep at its next wake. So a backup
 that falls due while the Mac sleeps runs at the next wake, not at the scheduled time.
