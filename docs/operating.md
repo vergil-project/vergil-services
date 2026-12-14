@@ -341,9 +341,11 @@ the next heading.
 ```sh
 VM=services
 PORT=3300   # FORGE_PORT
+# every bad call also appends to FAILS, so the exit status below is 1 even when bad ran in a $(...) subshell
+FAILS="$(mktemp)" || exit 1
 vm() { limactl shell "${VM}" -- "$@"; }
 ok() { echo "ok:   $*"; }
-bad() { echo "FAIL: $*"; }
+bad() { echo "FAIL: $*"; echo x >>"${FAILS}"; }
 has() { if grep -Eq "$2" <<<"$3"; then ok "$1"; else bad "$1"; fi; }
 
 echo "== the forge answers on its published port"
@@ -359,9 +361,43 @@ echo "== the boot order, and nothing that flushes the whole ruleset"
 [ "$(vm systemctl is-active services-firewall.service)" = active ] && ok "services-firewall.service is active" || bad "services-firewall.service is not active"
 [ "$(vm systemctl is-enabled nftables.service 2>&1)" = masked ] && ok "nftables.service is masked" || bad "nftables.service is not masked"
 has "containerd is ordered after services-firewall.service" 'services-firewall\.service' "$(vm systemctl show containerd.service -p After)"
-fw="$(vm systemctl show services-firewall.service -p ActiveEnterTimestampMonotonic --value)"
-cd="$(vm systemctl show containerd.service -p ActiveEnterTimestampMonotonic --value)"
-if [ "${fw}" -gt 0 ] && [ "${fw}" -lt "${cd}" ]; then ok "the services table was loaded before containerd started"; else bad "load order: firewall ${fw}, containerd ${cd}"; fi
+# started_before_firewall FW: reads "NAME START" lines (START in nanoseconds since the epoch) on stdin and prints the NAME of each container that started before FW.
+started_before_firewall() {
+  awk -v fw="$1" '$2 + 0 < fw + 0 { print $1 }'
+}
+# The firewall's activation time, in nanoseconds since the epoch. An empty ActiveEnterTimestamp is not
+# a time: GNU date turns an empty string into a date, so it is refused before the conversion.
+fw_ns=""
+fw_ts="$(vm systemctl show services-firewall.service -p ActiveEnterTimestamp --value)" && [ -n "${fw_ts}" ] \
+  && fw_ns="$(vm date -d "${fw_ts}" +%s%N)"
+case "${fw_ns}" in
+  ''|*[!0-9]*) bad "load order: no activation time for services-firewall.service (ActiveEnterTimestamp: '${fw_ts}')" ;;
+  *)
+    # "NAME START" for each running container, START in nanoseconds since the epoch
+    starts=""; cs_ok=yes
+    if ids="$(vm sudo nerdctl ps -q)"; then
+      mapfile -t idarr <<<"${ids}"
+      for id in "${idarr[@]}"; do
+        [ -n "${id}" ] || continue
+        if name="$(vm sudo nerdctl inspect --format '{{.Name}}' "${id}")" \
+          && st="$(vm sudo nerdctl inspect --format '{{.State.StartedAt}}' "${id}")" \
+          && ns="$(vm date -d "${st}" +%s%N)" && [ -n "${ns}" ]; then
+          starts="${starts}${name} ${ns}"$'\n'
+        else
+          cs_ok=no
+        fi
+      done
+    else
+      cs_ok=no
+    fi
+    if [ "${cs_ok}" != yes ]; then
+      bad "load order: cannot read the containers' start times"
+    else
+      early="$(printf '%s' "${starts}" | started_before_firewall "${fw_ns}")"
+      if [ -z "${early}" ]; then ok "the services table was loaded before any container started"; else bad "load order: containers started before the services table loaded: ${early//$'\n'/ }"; fi
+    fi
+    ;;
+esac
 
 echo "== the other tables survived: CNI's NAT and isolation chains, Lima's LIMADNS"
 # nft_table FAMILY TABLE: the table's ruleset on stdout. nft prints iptables-nft's warning on stderr
@@ -473,7 +509,9 @@ if [ "${n:-0}" -gt 0 ]; then ok "input: the drop for every bridge has ${n} packe
 echo "== the VM's TCP listeners are exactly the expected ones"
 # unexpected_listeners ADDR PORT: reads `ss -ltnpH` on stdin and prints every line that is not one of
 # SSH on every address (22); the forge port on ADDR and on 127.0.0.1; systemd-resolved's stubs
-# (127.0.0.53 and 127.0.0.54, port 53); or containerd's own port on 127.0.0.1.
+# (127.0.0.53 and 127.0.0.54, port 53); or containerd's own port on 127.0.0.1. ss prints a link-local
+# scope on an address (127.0.0.53%lo); a dotted IPv4 address with a scope is matched without it, and
+# nothing else is normalised.
 unexpected_listeners() {
   awk -v addr="$1" -v port="$2" '
     NF < 5 { print; next }
@@ -482,6 +520,7 @@ unexpected_listeners() {
       if (match($0, /users:\(\("[^"]+"/)) proc = substr($0, RSTART + 9, RLENGTH - 10)
       i = match($4, /:[0-9]+$/)
       host = substr($4, 1, i - 1); p = substr($4, i + 1)
+      if (host ~ /^[0-9.]+%[A-Za-z0-9_.-]+$/) sub(/%.*$/, "", host)
       ok = 0
       if (p == 22 && (host == "0.0.0.0" || host == "[::]") && (proc == "sshd" || proc == "systemd")) ok = 1
       if (p == port && (host == addr || host == "127.0.0.1")) ok = 1
@@ -505,7 +544,20 @@ if [ "${n:-0}" -gt 0 ]; then ok "forward: the drop into the internal network has
 n="$(grep 'ip saddr @svc_nets oifname' <<<"${fwd}" | head -1 | grep -Eo 'counter packets [0-9]+' | grep -Eo '[0-9]+$')"
 if [ "${n:-0}" -gt 0 ]; then ok "forward: the drop of the forge networks' outbound connections has ${n} packets counted"; else bad "forward: the drop of the forge networks' outbound connections has no packets counted"; fi
 if health="$(vm curl -fsS "http://127.0.0.1:${PORT}/api/healthz")"; then has "after the probes, the database still reports pass" '"status": *"pass"' "${health}"; else bad "after the probes, the forge did not answer"; fi
+# the exit status:
+rc=0; [ -s "${FAILS}" ] && rc=1; rm -f "${FAILS}"; exit "${rc}"
 ```
+
+The script exits 1 when any line printed `FAIL:`, and 0 otherwise, so a caller or a validation can read the status.
+Run it as a file with bash: save it, then `bash after-restart.sh; echo "exit $?"`. Pasted into an interactive shell,
+its `exit` would close that shell.
+
+The load-order line does not compare the firewall's start with containerd's. On a rebuilt VM's first boot, Lima's
+provisioning starts services-firewall.service after containerd has started. That is harmless: containerd is idle then,
+and no container exists until `bin/services up` starts the stack, after `limactl start` (the provisioning) returns. On every
+other boot the firewall unit is ordered before containerd by its drop-in, and the `containerd is ordered after` line checks
+that. The load-order check therefore tests what matters: no running container started before the services table loaded.
+It reads each container's start time and the firewall's activation time, both as wall-clock times.
 
 Expected: every line that is not a `==` heading is `ok:`, and no line is `FAIL:`. A probe is `ok:` only when it prints
 `blocked, timed out (exit 124)`, which shows the inner exit code of its container. A `FAIL:` probe line is one of
