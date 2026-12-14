@@ -26,6 +26,9 @@ render
 t_pass "the template renders"
 t_expect_eq "$(grep -c '@@' "${R}")" "0" "no placeholder is left in the rendered template"
 t_expect_test "the template is lima/services.yaml" -f "${T_ROOT}/lima/services.yaml"
+# the live render is the golden taken before the LIMA_GW placeholder: the change alters nothing live
+if cmp -s "${R}" "${T_ROOT}/tests/data/live-template.golden.yaml"; then t_pass "the live services VM's rendered template is byte-for-byte unchanged"; else t_fail "the live services VM's rendered template is byte-for-byte unchanged" "$(diff "${T_ROOT}/tests/data/live-template.golden.yaml" "${R}" | head -n 20)"; fi
+t_expect_eq "$(grep -c '^      define LIMA_GW = 192.168.104.2 ' "${R}")" "1" "the live render names user-v2's gateway as LIMA_GW"
 
 # FOOTPRINT
 t_expect_eq "$(q .cpus)" "2" "cpus is the FOOTPRINT value"
