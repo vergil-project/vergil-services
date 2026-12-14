@@ -438,20 +438,58 @@ make_lock() {
 fresh
 mksnap "${SNAP}" "verified 2026-01-01T00:00:00Z"
 make_lock up "${LIVE_PID}"
+# The weekly test waits 2 seconds (polling every second) before it skips; the backup skips at once.
 for cmd in "restore-test --scheduled" "backup --scheduled"; do
   : >"${T_LOG}"
-  t_run "'${SVC}' ${cmd}"
+  t_run "SERVICES_LOCK_WAIT_SECONDS=2 SERVICES_LOCK_POLL_SECONDS=1 '${SVC}' ${cmd}"
   t_expect_rc 0 "${cmd} exits 0 while the lock is held (Review focus 15)"
   t_expect_no_log "limactl" "${cmd} touches no VM or disk"
 done
 t_expect_eq "$(grep -c 'skipped: lifecycle lock held by up' "${SNAPDIR}/backup.log")" "2" "each scheduled run logs its skip to backup.log"
 t_expect_eq "$(grep -c "skipped: lifecycle lock held by up (PID ${LIVE_PID})\$" "${SNAPDIR}/backup.log")" "2" "the log names the holder and its PID"
+t_expect_eq "$(grep -c 'waiting for the lifecycle lock held by up' "${SNAPDIR}/backup.log")" "1" "only the scheduled restore test waits for the lock"
+t_expect_eq "$(grep -c 'waited 2 seconds without getting the lifecycle lock' "${SNAPDIR}/backup.log")" "1" "the restore test logs that its wait ended without the lock"
 t_run "'${SVC}' status"
 t_expect_out "skipped: lifecycle lock held by up" "status shows the newest skip"
-t_run "'${SVC}' restore-test ${SNAP}"
+# A manual restore-test is refused at once, so a 600-second wait bound would show up as a wait line.
+t_run "SERVICES_LOCK_WAIT_SECONDS=600 SERVICES_LOCK_POLL_SECONDS=1 '${SVC}' restore-test ${SNAP}"
 t_expect_rc 1 "a manual restore-test refuses while the lock is held"
 t_expect_out "held by up" "...and names the holder"
+t_expect_no_out "waiting for" "...and does not wait for the lock"
 t_expect_eq "$(grep -c 'skipped:' "${SNAPDIR}/backup.log")" "2" "a manual refusal logs no skip"
+t_expect_eq "$(grep -c 'waiting for' "${SNAPDIR}/backup.log")" "1" "a manual refusal logs no wait"
+rm -rf "${LOCKDIR}"
+
+# ===== the weekly test waits for a backup's lock and takes it once released (the lost week) =====
+fresh
+mksnap "${SNAP}" "verified 2026-01-01T00:00:00Z"
+make_lock backup "${LIVE_PID}"
+: >"${T_LOG}"
+# The backup releases the lock after about two seconds; the wait bound is ten, so the test takes it.
+( sleep 2; rm -rf "${LOCKDIR}" ) &
+RELEASE_PID=$!
+t_run "SERVICES_LOCK_WAIT_SECONDS=10 SERVICES_LOCK_POLL_SECONDS=1 '${SVC}' restore-test --scheduled ${SNAP}"
+wait "${RELEASE_PID}"
+t_expect_rc 0 "a scheduled restore test waits for a lock that is released in time, and passes"
+t_expect_eq "$(grep -c '^restore-test passed ' "${SNAPDIR}/${SNAP}/status")" "1" "...and records restore-test passed"
+t_expect_eq "$(grep -c 'took the lifecycle lock after waiting for backup' "${SNAPDIR}/backup.log")" "1" "...and logs that it took the lock after waiting"
+t_expect_eq "$(grep -c 'skipped:' "${SNAPDIR}/backup.log")" "0" "...and logs no skip"
+t_expect_test "...and releases the lock when it finishes" ! -d "${LOCKDIR}"
+
+# ===== a lock whose holder is gone from this boot is an error at once, not a wait =====
+fresh
+mksnap "${SNAP}" "verified 2026-01-01T00:00:00Z"
+sleep 0 &
+DEAD_PID=$!
+wait "${DEAD_PID}"
+make_lock up "${DEAD_PID}"
+: >"${T_LOG}"
+t_run "SERVICES_LOCK_WAIT_SECONDS=600 SERVICES_LOCK_POLL_SECONDS=1 '${SVC}' restore-test --scheduled ${SNAP}"
+t_expect_rc 1 "a scheduled restore test exits 1 when the lock's holder is no longer running"
+t_expect_out "held by up (PID ${DEAD_PID}), which is no longer running" "...and names the holder"
+t_expect_no_out "without getting" "...and does not wait out the bound"
+t_expect_no_log "limactl" "...and touches no VM or disk"
+t_expect_eq "$(grep -c 'skipped:' "${SNAPDIR}/backup.log")" "0" "...and logs no skip"
 rm -rf "${LOCKDIR}"
 
 # ===== the scheduled flag is for the two scheduled commands only =====

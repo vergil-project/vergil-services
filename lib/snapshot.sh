@@ -40,6 +40,7 @@ SNAPSHOT_IMAGE="datadisk"
 SNAPSHOT_SPARSE_HELPER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sparse_image.py"
 SNAPSHOT_STAMP_RE='^[0-9]{8}T[0-9]{6}Z$'
 SNAPSHOT_STALE_SECONDS=172800      # two days
+RESTORE_TEST_STALE_SECONDS=$((8 * 86400))   # eight days: a weekly restore test that has not passed by then was missed
 TM_PREFERENCES="/Library/Preferences/com.apple.TimeMachine"
 BACKUP_SNAPSHOT=""                 # the name of the snapshot the last cmd_backup made
 
@@ -540,8 +541,9 @@ cmd_restore() {
 # --- status -----------------------------------------------------------------------
 
 # snapshot_status: the newest verified snapshot's age and result, when a restore test last
-# passed, and the warnings: a snapshot older than two days, an excluded snapshot directory
-# and an unencrypted Time Machine destination. Exit 1 only when something cannot be read.
+# passed, and the warnings: a snapshot older than two days, no restore test passed within eight
+# days (or ever), an excluded snapshot directory and an unencrypted Time Machine destination.
+# Exit 1 only when something cannot be read.
 # _last_skip: the newest backup.log line of a scheduled run that found the lock held; nothing
 # when there is none.
 _last_skip() {
@@ -552,7 +554,7 @@ _last_skip() {
 
 snapshot_status() {
   local name dir verified newest="" newest_verified="" tested="" tested_at="" failed="" failed_at=""
-  local pass_at fail_at pass_epoch="" fail_epoch="" epoch now age skip problems=0
+  local pass_at fail_at pass_epoch="" pass_latest="" pass_unreadable=0 fail_epoch="" epoch now age skip problems=0
   while IFS= read -r name; do
     [ -n "${name}" ] || continue
     dir="${SERVICES_SNAPSHOT_DIR}/${name}"
@@ -569,8 +571,10 @@ snapshot_status() {
       if ! epoch="$(_iso_epoch "${pass_at}")"; then
         err "cannot read the restore-test passed time ${pass_at} in ${dir}/status"
         problems=1
+        pass_unreadable=1
       elif [ -z "${pass_epoch}" ] || [ "${epoch}" -gt "${pass_epoch}" ]; then
         pass_epoch="${epoch}"
+        pass_latest="${pass_at}"
       fi
     fi
     fail_at="$(_status_get "${dir}" "restore-test failed")"
@@ -609,6 +613,18 @@ snapshot_status() {
   # A failure is the last test only when no pass is recorded at or after it.
   if [ -n "${failed}" ] && { [ -z "${pass_epoch}" ] || [ "${fail_epoch}" -gt "${pass_epoch}" ]; }; then
     echo "  restore test: last failed ${failed_at} (${failed})"
+  fi
+  # A missed weekly test: no pass within the last eight days, or none ever. An unreadable pass
+  # time is already reported above and makes the status exit 1, so it is not called "never".
+  if [ "${pass_unreadable}" = "0" ]; then
+    if ! now="$(date -u +%s)"; then
+      err "cannot read the time"
+      problems=1
+    elif [ -z "${pass_epoch}" ]; then
+      warn "no restore test has ever passed"
+    elif [ "$((now - pass_epoch))" -gt "${RESTORE_TEST_STALE_SECONDS}" ]; then
+      warn "no restore test has passed in the last eight days (last passed ${pass_latest})"
+    fi
   fi
   skip="$(_last_skip)" || problems=1
   if [ -n "${skip}" ]; then echo "  last skipped run: ${skip}"; fi

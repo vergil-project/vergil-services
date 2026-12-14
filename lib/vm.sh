@@ -11,6 +11,13 @@ SHARED_IF="eth0"
 
 # --- the lifecycle lock -----------------------------------------------------------
 
+# A scheduled restore test that finds the lock held in this boot waits for it, so a long daily
+# backup cannot cost the week's test. The daily backup can hold the lock for hours, so the wait
+# is six hours by default; the weekly test must still run after it. Only these two environment
+# variables change the bounds, and each is read as a whole number of seconds (0 included).
+LOCK_WAIT_SECONDS_DEFAULT=21600    # six hours: how long a scheduled restore test waits for the lock
+LOCK_POLL_SECONDS_DEFAULT=30       # how often that wait tries the lock again
+
 _lock_dir() { printf '%s\n' "${SERVICES_CONFIG_DIR}/lifecycle.lock"; }
 
 # _boot_sec: the Mac's boot time, in seconds, from `sysctl -n kern.boottime`.
@@ -58,16 +65,61 @@ _scheduled_skip() {
   _snapshot_log - "skipped: lifecycle lock held by $1 (PID $2)"
 }
 
+# _lock_wait <command> <holder command> <holder PID>: a scheduled restore test waits for the
+# lock, held in this boot by the holder, polling every LOCK_POLL_SECONDS for up to
+# LOCK_WAIT_SECONDS; the deadline comes from the clock, so a Mac that sleeps still ends the wait.
+# It returns 0 when it takes the lock, 3 when the wait ends without it (the skip is logged, as
+# _scheduled_skip logs it), and 1 when the holder is no longer running: a lock left behind is
+# reported, never waited on. Nothing here starts the VM or anything else.
+_lock_wait() {
+  local command="$1" holder_cmd="$2" holder_pid="$3" wait_s poll_s deadline now rc cmd pid
+  wait_s="${SERVICES_LOCK_WAIT_SECONDS:-${LOCK_WAIT_SECONDS_DEFAULT}}"
+  poll_s="${SERVICES_LOCK_POLL_SECONDS:-${LOCK_POLL_SECONDS_DEFAULT}}"
+  [[ "${wait_s}" =~ ^[0-9]+$ ]] || { err "SERVICES_LOCK_WAIT_SECONDS='${wait_s}' is not a whole number of seconds"; return 1; }
+  [[ "${poll_s}" =~ ^[0-9]+$ ]] || { err "SERVICES_LOCK_POLL_SECONDS='${poll_s}' is not a whole number of seconds"; return 1; }
+  _snapshot_dir_prepare || return 1
+  _snapshot_log - "waiting for the lifecycle lock held by ${holder_cmd} (PID ${holder_pid}), up to ${wait_s} seconds"
+  now="$(date +%s)" || { err "cannot read the time"; return 1; }
+  deadline=$((now + wait_s))
+  while :; do
+    if [ -n "${holder_pid}" ] && ! kill -0 "${holder_pid}" 2>/dev/null; then
+      err "the lifecycle lock is held by ${holder_cmd} (PID ${holder_pid}), which is no longer running, from this boot; check what it left half done, then remove $(_lock_dir) by hand"
+      return 1
+    fi
+    now="$(date +%s)" || { err "cannot read the time"; return 1; }
+    if [ "${now}" -ge "${deadline}" ]; then
+      _snapshot_log - "waited ${wait_s} seconds without getting the lifecycle lock held by ${holder_cmd} (PID ${holder_pid})"
+      _scheduled_skip "${holder_cmd}" "${holder_pid}" || return 1
+      return 3
+    fi
+    sleep "${poll_s}"
+    rc=0
+    _lock_claim "${command}" || rc=$?
+    case "${rc}" in
+      0)
+        _snapshot_log - "took the lifecycle lock after waiting for ${holder_cmd} (PID ${holder_pid})"
+        return 0
+        ;;
+      2) ;;
+      *) return 1 ;;
+    esac
+    # The holder may release the lock between the failed claim and this read: an empty PID is a
+    # transient, and the loop keeps waiting on the last holder it saw.
+    cmd="$(_lock_field command)"; pid="$(_lock_field pid)"
+    if [ -n "${pid}" ]; then holder_cmd="${cmd}"; holder_pid="${pid}"; fi
+  done
+}
+
 # lifecycle_lock <command> [<scheduled 0|1>]: take the host-wide lock for the whole run of
 # <command>: an atomic mkdir of ~/.config/vergil-services/lifecycle.lock holding the holder's
 # command, PID and the Mac's boot time, released on every exit path. Refuses at once, naming
-# the holder, when it is held; a scheduled run (1) instead logs the skip and returns 3, which
-# the dispatcher turns into exit 0. A lock recorded in an earlier boot cannot have a live
+# the holder, when it is held; a scheduled backup (1) instead logs the skip and returns 3, which
+# the dispatcher turns into exit 0. A scheduled restore test waits for the lock first (_lock_wait). A lock recorded in an earlier boot cannot have a live
 # holder: it is taken over, logged to <SERVICES_SNAPSHOT_DIR>/backup.log and printed, naming
 # any snapshot directory a restart interrupted. A lock from this boot whose PID is gone is
 # reported, never taken over. Only bin/services's dispatcher calls it, once.
 lifecycle_lock() {
-  local command="$1" scheduled="${2:-0}" dir rc=0 holder_cmd holder_pid holder_boot boot stale msg stamp d unmarked
+  local command="$1" scheduled="${2:-0}" dir rc=0 wait_rc holder_cmd holder_pid holder_boot boot stale msg stamp d unmarked
   dir="$(_lock_dir)"
   _lock_claim "${command}" || rc=$?
   case "${rc}" in 0) return 0 ;; 2) ;; *) return 1 ;; esac
@@ -82,6 +134,12 @@ lifecycle_lock() {
   boot="$(_boot_sec)" || return 1
   if [ "${holder_boot}" = "${boot}" ]; then
     if [ "${scheduled}" = "1" ]; then
+      if [ "${command}" = "restore-test" ]; then
+        # The weekly test waits for the lock; _lock_wait returns 0 only once it holds the lock.
+        wait_rc=0
+        _lock_wait "${command}" "${holder_cmd}" "${holder_pid}" || wait_rc=$?
+        return "${wait_rc}"
+      fi
       _scheduled_skip "${holder_cmd}" "${holder_pid}" || return 1
       return 3
     fi

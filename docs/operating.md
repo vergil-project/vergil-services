@@ -180,10 +180,13 @@ Lima's own command.
 Their output goes to `backup.log` in the snapshot directory. The daily backup stops the VM for the copy, so Forgejo
 is unreachable for the `downtime` the run logs each day (the step-3 run before #69 took 35 m 43 s in total, and the
 forge was down for about 19 minutes; the post-#69 figure is not yet measured); the weekly restore test does not stop
-the live VM. A Mac that is asleep at a scheduled time runs the job at its next wake. A scheduled run that
-finds the lifecycle lock held (an `up`, `rebuild` or `upgrade` is running, say) skips and writes a
+the live VM. A Mac that is asleep at a scheduled time runs the job at its next wake. A scheduled backup that
+finds the lifecycle lock held (an `up`, `rebuild` or `upgrade` is running, say) skips at once and writes a
 `skipped: lifecycle lock held by ...` line to `backup.log`; `bin/services status` shows the newest one, so
-look there when a backup seems to have been missed.
+look there when a backup seems to have been missed. The weekly restore test instead waits up to six hours for
+the lock, since the daily backup may hold it, and then skips and logs the same line if the lock is still held.
+`bin/services status` warns when no restore test has passed in the last eight days, so a missed weekly test
+is visible.
 
 `bin/services schedule status` prints whether each agent is loaded and when it next runs.
 `bin/services schedule remove` unloads both agents and deletes their plists. The plists run this checkout's
