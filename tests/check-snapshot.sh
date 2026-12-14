@@ -728,6 +728,56 @@ t_expect_out "  last backup: verified, but the VM did not restart afterwards (" 
 t_expect_out "warning: the services VM did not start again after the newest backup (${SNAP}); run bin/services up if it is still down" "...and warns, naming the snapshot and the command"
 rm -rf "${SNAPDIR}/backup.log"
 
+# ===== the VM did not start again, then the verify fails (#77): the kept snapshot's status says so =====
+fresh Running
+touch "${T_STATE}/start_fail"
+t_run "${SNAP_LIBS}; cmd_verify() { echo 'verify stubbed to fail' >&2; return 1; }; cmd_backup"
+rm -f "${T_STATE}/start_fail"
+t_expect_rc 1 "a backup whose VM did not start again and whose verify fails exits 1"
+t_expect_eq "$(snapshots | wc -l | tr -d ' ')" "1" "...and keeps its snapshot, since a failed verify deletes nothing"
+SNAP="$(snapshots | head -n 1)"
+t_expect_eq "$(grep -c '^restart failed [0-9]\{4\}-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$' "${SNAPDIR}/${SNAP}/status")" "1" "...and its status records restart failed with a UTC time"
+t_expect_eq "$(grep -c '^verified ' "${SNAPDIR}/${SNAP}/status")" "0" "...and, since it did not verify, its status has no verified line"
+t_expect_eq "$(tail -n 1 "${SNAPDIR}/backup.log" | sed -E 's/^[^ ]+ [^ ]+ //')" "failed: verify (kept, nothing pruned)" "backup.log's last line is the failed: verify outcome"
+t_expect_eq "$(grep -c ' ok$' "${SNAPDIR}/backup.log")" "0" "...and no line of backup.log ends in ok"
+rm -rf "${SNAPDIR}/backup.log"
+
+# ===== a prune that fails (#77): the outcome is not ok, and the final line names retention =====
+fresh Running
+t_run "${SNAP_LIBS}; snapshot_prune() { echo 'prune stubbed to fail' >&2; return 1; }; cmd_backup"
+t_expect_rc 1 "a backup whose prune fails exits 1"
+t_expect_out "retention could not delete every released snapshot" "...and names the failed prune"
+t_expect_out ": verified, but retention could not delete every released snapshot" "...and prints that outcome for the snapshot"
+t_expect_no_out ": ok" "...and prints no ok line"
+t_expect_eq "$(tail -n 1 "${SNAPDIR}/backup.log" | sed -E 's/^[^ ]+ [^ ]+ //')" "verified, but retention could not delete every released snapshot" "backup.log's last line is the prune outcome"
+t_expect_eq "$(grep -c ' ok$' "${SNAPDIR}/backup.log")" "0" "...and no line of backup.log ends in ok"
+t_expect_eq "$(grep -c ' phase prune ' "${SNAPDIR}/backup.log")" "1" "...and logs the prune phase it ran"
+t_expect_eq "$(grep -c '^restart failed' "${SNAPDIR}/$(snapshots | head -n 1)/status")" "0" "...and records no restart failure: the VM did start"
+rm -rf "${SNAPDIR}/backup.log"
+
+# ===== the VM did not start again and the prune fails (#77): the final line names both =====
+fresh Running
+touch "${T_STATE}/start_fail"
+t_run "${SNAP_LIBS}; snapshot_prune() { echo 'prune stubbed to fail' >&2; return 1; }; cmd_backup"
+rm -f "${T_STATE}/start_fail"
+t_expect_rc 1 "a backup whose VM did not start again and whose prune fails exits 1"
+t_expect_out ": verified, but the VM did not restart and retention could not delete every released snapshot" "...and prints an outcome that names both"
+t_expect_no_out ": ok" "...and prints no ok line"
+t_expect_eq "$(tail -n 1 "${SNAPDIR}/backup.log" | sed -E 's/^[^ ]+ [^ ]+ //')" "verified, but the VM did not restart and retention could not delete every released snapshot" "backup.log's last line names both"
+t_expect_eq "$(grep -c '^restart failed [0-9]\{4\}-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$' "${SNAPDIR}/$(snapshots | head -n 1)/status")" "1" "...and the restart-failed record is still written"
+rm -rf "${SNAPDIR}/backup.log"
+
+# ===== the VM did not start again, then the copy's hash differs (#77): the discard says so =====
+fresh Running
+touch "${T_STATE}/start_fail"
+touch "${T_STATE}/copy_corrupt"
+t_run "'${SVC}' backup"
+rm -f "${T_STATE}/start_fail" "${T_STATE}/copy_corrupt"
+t_expect_rc 1 "a backup whose VM did not start again and whose copy differs exits 1"
+t_expect_eq "$(tail -n 1 "${SNAPDIR}/backup.log" | sed -E 's/^[^ ]+ [^ ]+ //')" "discarded: the copy's hash differs; the VM did not restart" "backup.log's last line says the VM did not restart, though the snapshot is discarded"
+t_expect_eq "$(snapshots | wc -l | tr -d ' ')" "0" "...and the discarded snapshot is gone"
+rm -rf "${SNAPDIR}/backup.log"
+
 # ===== a backup.log that cannot be written (#77): the run still restarts the VM, and exits 1 =====
 fresh Running
 mkdir -p "${SNAPDIR}/backup.log"
