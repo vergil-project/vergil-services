@@ -280,6 +280,12 @@ delivered locally. The runner's cache is disabled in `services/forgejo/runner/co
 listeners on every interface, on ephemeral ports), and the after-restart check below fails on any TCP listener that is
 not SSH, the forge port, the local resolver or containerd's own loopback port.
 
+The forge has no egress, by decision. Forgejo runs with `OFFLINE_MODE = true`, and a service that needs outbound access
+is a new decision, not a loosened rule (`docs/decisions/0001-bootstrap-spike.md`). So `forward` drops every new connection
+from a container network out to the shared interface (`ip saddr @svc_nets oifname` the shared interface), and no rule
+accepts one. Replies to the forge port's DNAT are established, so clients outside still reach Forgejo. The after-restart
+check probes this from `forge-front` to `1.1.1.1:443`, which must time out.
+
 ### The forge networks' subnets
 
 The stack's two container networks have fixed subnets, both defined once in `lib/config.sh`: `FORGE_INTERNAL_NET`
@@ -369,6 +375,7 @@ has "forward: internal to outside dropped" "ip saddr 10\.4\.1\.0/24 ip daddr != 
 has "forward: DNAT hairpin from internal dropped" "ip saddr 10\.4\.1\.0/24 ct status dnat ${NEW} counter packets [0-9]+ bytes [0-9]+ drop" "${fwd}"
 has "forward: outside into internal dropped" "ip daddr 10\.4\.1\.0/24 ip saddr != 10\.4\.1\.0/24 ${NEW} counter packets [0-9]+ bytes [0-9]+ drop" "${fwd}"
 has "forward: IPv6 dropped" "meta nfproto ipv6 counter packets [0-9]+ bytes [0-9]+ drop" "${fwd}"
+has "forward: the forge networks' new outbound connections dropped (the forge has no egress)" "ip saddr @svc_nets oifname \"?eth0\"? ${NEW} counter packets [0-9]+ bytes [0-9]+ drop" "${fwd}"
 has "input: internal to the VM itself dropped" "ip saddr 10\.4\.1\.0/24 fib daddr type local ${NEW} counter packets [0-9]+ bytes [0-9]+ drop" "${inp}"
 has "input: any container bridge to the VM itself dropped" "ip saddr @svc_nets fib daddr type local ${NEW} counter packets [0-9]+ bytes [0-9]+ drop" "${inp}"
 has "input: IPv6 from a bridge dropped" 'iifname != \{ ("?lo"?, "?eth0"?|"?eth0"?, "?lo"?) \} meta nfproto ipv6 counter' "${inp}"
@@ -432,8 +439,8 @@ echo "== the other container bridges: the control, then the VM itself must time 
 # SSH listens on every address of the VM, so without the input drop each of these would connect.
 probe forgejo_forge-front forgejo "${PORT}"
 if [ "${rc}" = 0 ]; then ok "control: a container on forge-front reaches forgejo:${PORT}"; else bad "CONTROL: forge-front does not reach forgejo:${PORT}, exit ${rc}"; fi
-probe forgejo_forge-front one.one.one.one 443
-if [ "${rc}" = 0 ]; then ok "control: a container on forge-front resolves a name and reaches the internet"; else bad "CONTROL: forge-front does not resolve or reach the internet, exit ${rc}"; fi
+probe forgejo_forge-front 1.1.1.1 443
+blocked "forge-front to the internet, 1.1.1.1:443"
 for t in 10.4.2.1:22 "192.168.104.1:22"; do
   probe forgejo_forge-front "${t%:*}" "${t##*:}"
   blocked "forge-front to the VM itself, ${t}"
@@ -478,6 +485,8 @@ echo "== the drop into the internal network counted the probes, and the database
 fwd="$(vm sudo nft list chain inet services_fw forward)"
 n="$(grep 'ip daddr 10.4.1.0/24 ip saddr !=' <<<"${fwd}" | head -1 | grep -Eo 'counter packets [0-9]+' | grep -Eo '[0-9]+$')"
 if [ "${n:-0}" -gt 0 ]; then ok "forward: the drop into the internal network has ${n} packets counted"; else bad "forward: the drop into the internal network has no packets counted"; fi
+n="$(grep 'ip saddr @svc_nets oifname' <<<"${fwd}" | head -1 | grep -Eo 'counter packets [0-9]+' | grep -Eo '[0-9]+$')"
+if [ "${n:-0}" -gt 0 ]; then ok "forward: the drop of the forge networks' outbound connections has ${n} packets counted"; else bad "forward: the drop of the forge networks' outbound connections has no packets counted"; fi
 if health="$(vm curl -fsS "http://127.0.0.1:${PORT}/api/healthz")"; then has "after the probes, the database still reports pass" '"status": *"pass"' "${health}"; else bad "after the probes, the forge did not answer"; fi
 ```
 
@@ -488,9 +497,10 @@ bash prints for a refused `/dev/tcp` connection, so the filter let the packet ou
 `unexpected exit N (message)` for any other code, including an exit 1 without `Connection refused` (nerdctl's own
 error, such as a missing network), where the message is the container's stderr. `FAIL: CONTROL` means postgres cannot reach forgejo on the internal network. The rule checks name each
 missing chain or rule, including the `CNI-` chains and `LIMADNS` that a restart used to remove. The subnet line
-checks that the internal network is `10.4.1.0/24`. The bridges part has two controls (`forgejo:3300` and a name and
-the internet, both from `forge-front`) and four probes of the VM itself (its SSH port on the bridge gateway and on the
-shared address, from `forge-front` and from the default bridge), each of which must time out. The listeners part prints
+checks that the internal network is `10.4.1.0/24`. The bridges part has one control (`forgejo:3300` from `forge-front`) and
+five probes, each of which must time out: the internet (`1.1.1.1:443` from `forge-front`, since the forge has no egress),
+and four probes of the VM itself (its SSH port on the bridge gateway and on the shared address, from `forge-front` and
+from the default bridge). The listeners part prints
 `ok: every TCP listener is an expected one`, and otherwise names each unexpected listener's `ss` line: a `FAIL` there is a
 service listening that the VM is not meant to run. No other output is expected.
 
@@ -511,9 +521,12 @@ whole script on the Mac, not only this part, and expects these results from the 
 - the rule shapes: the `ok:` lines for the `input` and `forward` rules under `== the services ruleset`, including
   the `ip daddr 10.4.1.0/24` drop that comes after `jump forge_dnat`;
 - the control: `ok: control: postgres reaches forgejo:3300`;
-- each probe, the six from the internal network and the one from forge-front: `ok: blocked, timed out (exit 124)`;
-- the counters: `ok:` for the forward drop into the internal network with a packet count above 0, and the database
-  still reporting `pass` after the probes.
+- each probe, the six from the internal network, the one from forge-front to postgres, and the five of the bridges part
+  (the internet from forge-front, and the VM itself from forge-front and from the default bridge): `ok: blocked, timed out (exit 124)`;
+- the rule shapes also include the forward drop of new outbound connections from the forge networks
+  (`ip saddr @svc_nets oifname`), which the internet probe from forge-front exercises;
+- the counters: `ok:` for the forward drop into the internal network and for the forward drop of the forge networks'
+  outbound connections, each with a packet count above 0, and the database still reporting `pass` after the probes.
 
 The six probes from the internal network reach the Lima DNS and gateway (`192.168.104.2:53`), `host.lima.internal`
 on port 22, a public address (`1.1.1.1:443`), the VM itself on its shared address (ports 22 and 3300) and the

@@ -212,6 +212,13 @@ if [ "$(fline 'ip daddr $FORGE_INTERNAL_NET ip saddr !=')" -gt "$(fline 'jump fo
 t_expect_eq "$(grep -c '^iifname $SHARED_IF ct state new counter drop$' "${F}")" "1" "forward drops every new connection arriving on the shared interface, whatever the destination"
 t_expect_eq "$(tail -n 1 "${F}")" 'iifname $SHARED_IF ct state new counter drop' "the default drop is the last rule of forward, after the internal drops, the DNAT exception and the IPv6 drops"
 if [ "$(fline 'jump forge_dnat')" -lt "$(fline 'iifname $SHARED_IF ct state new counter drop')" ]; then t_pass "the DNAT exception is evaluated before the default drop"; else t_fail "the DNAT exception is evaluated before the default drop" "$(cat "${F}")"; fi
+# forward: the forge has no egress, by decision (OFFLINE_MODE = true). A new connection from a container
+# network out to the shared interface is dropped, once, after the DNAT exception and before the default
+# drop; replies to the DNATed forge port are established, not new, so they are not matched.
+t_expect_eq "$(grep -c '^ip saddr @svc_nets oifname $SHARED_IF ct state new,invalid counter drop$' "${F}")" "1" "forward drops every new connection from a container network out to the shared interface"
+t_expect_eq "$(grep -c 'ip saddr @svc_nets oifname' "${N}")" "1" "the outbound drop is written once in the ruleset"
+t_expect_eq "$(grep -c 'oifname' "${F}")" "1" "forward names an outbound interface in that one rule only"
+if [ "$(fline 'jump forge_dnat')" -lt "$(fline 'ip saddr @svc_nets oifname $SHARED_IF')" ] && [ "$(fline 'ip saddr @svc_nets oifname $SHARED_IF')" -lt "$(fline 'iifname $SHARED_IF ct state new counter drop')" ]; then t_pass "the outbound drop is evaluated after the DNAT exception and before the default drop"; else t_fail "the outbound drop is evaluated after the DNAT exception and before the default drop" "$(cat "${F}")"; fi
 t_expect_eq "$(grep -c 'iifname $SHARED_IF ct state new counter drop' "${N}")" "1" "the default drop is written once in the ruleset"
 t_expect_eq "$( (chain forge_dnat; chain shared_in; chain job_out; chain output) | grep -c 'FORGE_INTERNAL_NET')" "0" "no other chain names the internal subnet"
 t_expect_eq "$(chain output | grep -c 'meta skuid $JOB_UID jump job_out')" "1" "the output chain sends meta skuid 2000 to job_out"

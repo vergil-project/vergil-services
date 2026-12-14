@@ -134,6 +134,11 @@ provision:
           # installs (its isolation chains are lost whenever the ruleset is reloaded): the one
           # exception, the DNATed forge port, is the fragment's, evaluated just above.
           ip daddr $FORGE_INTERNAL_NET ip saddr != $FORGE_INTERNAL_NET ct state new,invalid counter drop
+          # The forge and its containers run offline by decision: Forgejo has OFFLINE_MODE = true, and
+          # a service that needs outbound access is a new decision, not a loosened rule (the plan). A new
+          # connection from a container network out to the shared interface is dropped. Replies to the
+          # DNATed forge port are established, so they still pass.
+          ip saddr @svc_nets oifname $SHARED_IF ct state new,invalid counter drop
           iifname $SHARED_IF ip daddr @svc_nets counter drop
           iifname $SHARED_IF meta nfproto ipv6 counter drop
           # No IPv6 is forwarded from any bridge; the stack has none.

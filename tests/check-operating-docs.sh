@@ -183,4 +183,20 @@ nft_check fail "a warning for another table fails" "# Warning: table ip6 nat is 
 nft_check fail "a failed listing fails, with no stderr" "" 1
 nft_check fail "a failed listing fails, with an error" "${W_NAT}\nError: No such file or directory\n" 1
 
+# (l) the forge has no egress, by decision: the after-restart check probes the internet from forge-front by
+# address, and that probe must time out. No block resolves a name for the internet, and no block expects a
+# connection from the forge out to the internet.
+t_expect_grep none "no sh block resolves a name for the internet probe (the forge has no egress)" "${ALL}" \
+  -F 'one.one.one.one'
+t_expect_grep match "the internet probe from forge-front is by address and must time out" "${ALL}" \
+  -F 'probe forgejo_forge-front 1.1.1.1 443'
+t_expect_grep match "the internet probe from forge-front is a blocked probe" "${ALL}" \
+  -F 'blocked "forge-front to the internet, 1.1.1.1:443"'
+t_expect_grep match "the after-restart check expects the forward drop of the forge networks' outbound connections" "${ALL}" \
+  -F 'ip saddr @svc_nets oifname'
+t_expect_grep match "the networks section says the forge has no egress, by decision" "${DOC}" \
+  -F 'The forge has no egress, by decision.'
+t_expect_grep none "the after-restart check expects no control that the forge reaches the internet" "${ALL}" \
+  -F 'reaches the internet"'
+
 t_summary
