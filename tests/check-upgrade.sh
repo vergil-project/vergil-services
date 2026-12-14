@@ -1,27 +1,19 @@
 #!/usr/bin/env bash
 # tests/check-upgrade.sh - bin/services upgrade (plan task 6; Review focus 10; the security
 # rule of GHSA-j9q8-j7hv-g8ch: upgrade checks each running image's digest against the pin).
-# limactl, tmutil, defaults, nerdctl (in the VM), cp and du are stubs.
+# limactl, tmutil, defaults, nerdctl (in the VM) and du are stubs; the snapshot copy is the real
+# lib/sparse_image.py, run through the shared wrapper (t_stub_sparse_helper).
 set -uo pipefail
 # shellcheck source=/dev/null
 source "$(dirname "$0")/lib/macos-stubs.sh"
 
-REAL_CP="$(command -v cp)"
-export REAL_CP
-
 t_init
 t_setup_services
+t_stub_sparse_helper
 # the forge networks nerdctl lists and inspects once the stack has created them, on the pinned subnets
 printf 'bridge\nforgejo_forge-front\nforgejo_forge-internal\nhost\nnone\n' >"${T_STATE}/networks"
 echo '[{"Name":"forgejo_forge-internal","IPAM":{"Config":[{"Subnet":"10.4.1.0/24"}]}},{"Name":"forgejo_forge-front","IPAM":{"Config":[{"Subnet":"10.4.2.0/24"}]}}]' >"${T_STATE}/network-inspect.json"
 t_stub_defaults
-
-t_stub cp <<'EOF'
-echo "cp $*" >>"${T_LOG}"
-[ "$#" -eq 2 ] || { echo "cp stub: only the plain 'cp SRC DST' is used; got: $*" >&2; exit 64; }
-"${REAL_CP}" "$1" "$2" || exit $?
-if [ -e "${T_STATE}/cp_corrupt" ]; then printf 'X' | dd of="$2" bs=1 count=1 conv=notrunc 2>/dev/null; fi
-EOF
 
 SVC="${T_ROOT}/bin/services"
 SNAPDIR="${HOME}/dev/services-snapshots"
@@ -54,7 +46,7 @@ version_line() {
 # fresh: a healthy, running host with a stack whose containers run the pins.
 fresh() {
   : >"${T_LOG}"
-  rm -f "${T_STATE}"/cp_corrupt "${T_STATE}"/tm.plist
+  rm -f "${T_STATE}"/copy_corrupt "${T_STATE}"/copy_start_vm "${T_STATE}"/tm.plist
   rm -rf "${SNAPDIR}" "${HOME}/.config/vergil-services/lifecycle.lock" "${HOME}/.lima/_disks" "${T_VM}/etc/vergil-services"
   : >"${T_STATE}/disks.json"
   t_disk services-data
@@ -93,7 +85,7 @@ SNAP="$(snapshots | head -n 1)"
 t_expect_eq "$(snapshots | wc -l | tr -d ' ')" "1" "upgrade took one snapshot first"
 t_expect_eq "$(grep -c '^pre-upgrade=yes$' "${SNAPDIR}/${SNAP}/manifest.txt")" "1" "...a pre-upgrade snapshot"
 t_expect_eq "$(grep -c '^verified ' "${SNAPDIR}/${SNAP}/status")" "1" "...which verify passed"
-before "^cp ${DISKDIR}/datadisk" "nerdctl compose .* up" "upgrade backs up before it starts anything on the pinned images"
+before "^sparse copy ${DISKDIR}/datadisk" "nerdctl compose .* up" "upgrade backs up before it starts anything on the pinned images"
 before "limactl stop services" "limactl start" "the VM is stopped for the backup and started again by upgrade"
 t_expect_eq "$(sed -n 's/^FORGEJO_IMAGE=//p' "${T_VM}/etc/vergil-services/forgejo/compose.env")" "${FORGEJO_PIN}" "upgrade starts the stack on the Forgejo image versions.env pins"
 t_expect_eq "$(sed -n 's/^POSTGRES_IMAGE=//p' "${T_VM}/etc/vergil-services/forgejo/compose.env")" "${POSTGRES_PIN}" "...and the Postgres image it pins"
@@ -104,7 +96,7 @@ t_expect_out "upgraded" "upgrade says it succeeded"
 
 # ===== a failed backup: nothing changes =====
 fresh
-touch "${T_STATE}/cp_corrupt"
+touch "${T_STATE}/copy_corrupt"
 t_run "'${SVC}' upgrade"
 t_expect_rc 1 "a failed backup exits 1"
 t_expect_out "backup" "...naming the backup"

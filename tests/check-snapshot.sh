@@ -2,18 +2,20 @@
 # tests/check-snapshot.sh - backup, verify, prune, restore and the snapshot fields of status
 # (plan task 6; Review focus 3, 7, 13, 14, 15, 21 and 22; the security rules of
 # GHSA-8hxq-wx52-hhxq, GHSA-854j-xrg3-mc4f, GHSA-8gqw-vxmc-c2hm, GHSA-85f5-7q4p-mgp6,
-# GHSA-2xwg-c8pv-mr5v and GHSA-x7mw-4r28-8hq6). limactl, tmutil, defaults, nerdctl, cp and du
-# are stubs; the VM, its disk and the snapshot copy are directories under a throwaway HOME.
+# GHSA-2xwg-c8pv-mr5v and GHSA-x7mw-4r28-8hq6; #69, the sparse copy and hash, the phases of
+# backup.log). limactl, tmutil, defaults, nerdctl and du are stubs; the snapshot copy and hash are
+# the real lib/sparse_image.py, run through the wrapper of t_stub_sparse_helper. The VM, its disk
+# and the snapshot copy are directories under a throwaway HOME.
 set -uo pipefail
 # shellcheck source=/dev/null
 source "$(dirname "$0")/lib/macos-stubs.sh"
 
-REAL_CP="$(command -v cp)"
 REAL_DU="$(command -v du)"
-export REAL_CP REAL_DU
+export REAL_DU
 
 t_init
 t_setup_services
+t_stub_sparse_helper
 # the forge networks nerdctl lists and inspects once the stack has created them, on the pinned subnets
 printf 'bridge\nforgejo_forge-front\nforgejo_forge-internal\nhost\nnone\n' >"${T_STATE}/networks"
 echo '[{"Name":"forgejo_forge-internal","IPAM":{"Config":[{"Subnet":"10.4.1.0/24"}]}},{"Name":"forgejo_forge-front","IPAM":{"Config":[{"Subnet":"10.4.2.0/24"}]}}]' >"${T_STATE}/network-inspect.json"
@@ -36,19 +38,6 @@ case "${1:-}" in
 esac
 EOF
 
-# cp: only the plain two-argument form exists here. State: cp_corrupt alters one byte of the
-# copy; cp_start_vm starts the VM while the copy runs.
-t_stub cp <<'EOF'
-echo "cp $*" >>"${T_LOG}"
-[ "$#" -eq 2 ] || { echo "cp stub: only the plain 'cp SRC DST' is used; got: $*" >&2; exit 64; }
-"${REAL_CP}" "$1" "$2" || exit $?
-if [ -e "${T_STATE}/cp_corrupt" ]; then printf 'X' | dd of="$2" bs=1 count=1 conv=notrunc 2>/dev/null; fi
-if [ -e "${T_STATE}/cp_start_vm" ]; then
-  sed 's/"status":"Stopped"/"status":"Running"/' "${T_STATE}/instances.json" >"${T_STATE}/instances.new"
-  mv "${T_STATE}/instances.new" "${T_STATE}/instances.json"
-fi
-EOF
-
 # du: only `du -k FILE`. State: du_src and du_copy hold the sizes, in KiB, a snapshot's copy
 # (a path under services-snapshots) and the live image report.
 t_stub du <<'EOF'
@@ -68,7 +57,7 @@ SNAP_LIBS="${T_LIBS}; source '${T_ROOT}/lib/forgejo.sh'; source '${T_ROOT}/lib/s
 # fresh <Running|Stopped>: a healthy host with the services VM in that state.
 fresh() {
   : >"${T_LOG}"
-  rm -f "${T_STATE}"/cp_corrupt "${T_STATE}"/cp_start_vm "${T_STATE}"/du_src "${T_STATE}"/du_copy "${T_STATE}"/tm.plist
+  rm -f "${T_STATE}"/copy_corrupt "${T_STATE}"/copy_start_vm "${T_STATE}"/du_src "${T_STATE}"/du_copy "${T_STATE}"/tm.plist
   rm -rf "${SNAPDIR}" "${HOME}/.config/vergil-services/lifecycle.lock" "${HOME}/.config/vergil-services/config.env" "${HOME}/.lima/_disks"
   : >"${T_STATE}/disks.json"
   t_disk services-data
@@ -97,7 +86,9 @@ before() {
   if [ "${a}" -gt 0 ] && [ "${b}" -gt "${a}" ]; then t_pass "$3"; else t_fail "$3" "'$1' at line ${a}, '$2' at line ${b}; log: $(cat "${T_LOG}")"; fi
 }
 
-src_hash() { shasum -a 256 "${DISKDIR}/datadisk" | cut -d ' ' -f 1; }
+# src_hash: the source image's canonical sparse hash, from the helper run directly (not through the
+# wrapper, so it logs nothing).
+src_hash() { python3 -I "${T_ROOT}/lib/sparse_image.py" hash "${DISKDIR}/datadisk" | cut -d ' ' -f 1; }
 
 # snapshots: the names of the directories in the snapshot directory, one per line.
 snapshots() { (cd "${SNAPDIR}" 2>/dev/null && for d in */; do [ -d "${d}" ] && echo "${d%/}"; done); }
@@ -116,6 +107,13 @@ mksnap() {
   for line in "$@"; do printf '%s\n' "${line}" >>"${SNAPDIR}/${name}/status"; done
 }
 
+# mksnap_sparse <name> <status lines...>: as mksnap, but the manifest is in the form backup writes now.
+mksnap_sparse() {
+  local name="$1"
+  mksnap "$@"
+  printf 'sparse_sha256=%s\n' "$(python3 -I "${T_ROOT}/lib/sparse_image.py" hash "${SNAPDIR}/${name}/datadisk" | cut -d ' ' -f 1)" >"${SNAPDIR}/${name}/manifest.txt"
+}
+
 # ===== backup, the happy path, with the VM running =====
 fresh Running
 touch "${T_STATE}/appini"
@@ -129,7 +127,8 @@ t_expect_test "the snapshot holds a manifest" -f "${SNAP_PATH}/manifest.txt"
 t_expect_test "the snapshot holds the marker" -f "${SNAP_PATH}/.vrg-services-snapshot"
 t_expect_eq "$(cmp "${DISKDIR}/datadisk" "${SNAP_PATH}/datadisk" && echo same)" "same" "the copy is the image"
 t_expect_eq "$(stat -f %Lp "${SNAPDIR}")" "700" "the snapshot directory is mode 0700"
-t_expect_eq "$(sed -n 's/^sha256=//p' "${SNAP_PATH}/manifest.txt")" "$(src_hash)" "the manifest's sha256 is the source image's"
+t_expect_eq "$(sed -n 's/^sparse_sha256=//p' "${SNAP_PATH}/manifest.txt")" "$(src_hash)" "the manifest's sparse_sha256 is the source image's canonical sparse hash"
+t_expect_eq "$(grep -c '^sha256=' "${SNAP_PATH}/manifest.txt")" "0" "a new manifest holds no full-image sha256"
 t_expect_eq "$(sed -n 's/^disk=//p' "${SNAP_PATH}/manifest.txt")" "services-data" "the manifest names the disk"
 t_expect_eq "$(sed -n 's/^size=//p' "${SNAP_PATH}/manifest.txt")" "274877906944" "the manifest holds the disk's size"
 t_expect_eq "$(sed -n 's/^forgejo_image=//p' "${SNAP_PATH}/manifest.txt")" "$(sed -n 's/^FORGEJO_IMAGE=//p' "${T_ROOT}/services/forgejo/versions.env")" "the manifest holds the Forgejo image tag and digest"
@@ -138,11 +137,13 @@ t_expect_eq "$(grep -c '^pre-upgrade' "${SNAP_PATH}/manifest.txt")" "0" "an ordi
 t_expect_eq "$(grep -c '^verified ' "${SNAP_PATH}/status")" "1" "backup ran verify, which recorded verified in status"
 t_expect_eq "$(grep -c "${SNAP} ok" "${SNAPDIR}/backup.log")" "1" "backup appended its line to backup.log"
 before "nerdctl compose .* stop" "limactl stop services" "backup stops the stack before the VM"
-before "limactl stop services" "^shasum -a 256 ${DISKDIR}/datadisk" "backup hashes the source only once the VM is stopped"
-before "^shasum -a 256 ${DISKDIR}/datadisk" "^cp ${DISKDIR}/datadisk ${SNAP_PATH}/datadisk" "backup hashes the source before the copy"
-before "^cp ${DISKDIR}/datadisk" "limactl start" "backup copies before it restarts the VM"
-before "limactl start" "^shasum -a 256 ${SNAP_PATH}/datadisk" "backup hashes the copy after the restart"
-t_expect_eq "$(grep -c '^cp .*/datadisk ' "${T_LOG}")" "1" "backup copies the image once, with a plain cp"
+before "limactl stop services" "^sparse copy ${DISKDIR}/datadisk ${SNAP_PATH}/datadisk" "backup copies (and takes the source's hash) only once the VM is stopped"
+before "^sparse copy ${DISKDIR}/datadisk" "limactl start" "backup copies before it restarts the VM"
+before "limactl start" "^sparse hash ${SNAP_PATH}/datadisk" "backup hashes the copy after the restart"
+t_expect_eq "$(grep -c '^sparse copy ' "${T_LOG}")" "1" "backup copies the image once, with the sparse copy"
+t_expect_eq "$(grep -c '^sparse hash ' "${T_LOG}")" "2" "backup hashes the copy twice, the copy's hash and verify's, both after the restart"
+t_expect_no_log "shasum -a 256 ${DISKDIR}/datadisk" "backup never runs a full shasum of the source"
+t_expect_no_log "shasum -a 256 ${SNAP_PATH}/datadisk" "backup never runs a full shasum of the copy"
 t_expect_no_out "warning" "an encrypted destination and a fresh snapshot print no warning"
 t_expect_test "the VM is running again" "$(grep -c '"status":"Running"' "${T_STATE}/instances.json")" -eq 1
 
@@ -172,7 +173,7 @@ for bad in "${HOME}/dev/projects/snaps" "${HOME}/dev/projects" "${HOME}/.claude/
   t_run "'${SVC}' backup"
   t_expect_rc 1 "backup refuses SERVICES_SNAPSHOT_DIR=${bad#"${HOME}"}"
   t_expect_no_log "limactl stop" "...and stops nothing (${bad#"${HOME}"})"
-  t_expect_no_log "cp " "...and copies nothing (${bad#"${HOME}"})"
+  t_expect_no_log "sparse copy" "...and copies nothing (${bad#"${HOME}"})"
 done
 fresh Running
 t_write_config "SERVICES_SNAPSHOT_DIR=~/dev/projects/snaps"
@@ -206,7 +207,7 @@ rm -rf "${HOME}/.config/vergil-services/lifecycle.lock"
 
 # ===== the VM started during the copy (Review focus 15) =====
 fresh Running
-touch "${T_STATE}/cp_start_vm"
+touch "${T_STATE}/copy_start_vm"
 t_run "'${SVC}' backup"
 t_expect_rc 1 "a backup whose VM did not stay stopped exits 1"
 t_expect_out "did not stay stopped" "...and says so"
@@ -216,13 +217,13 @@ t_expect_eq "$(grep -c 'discarded' "${SNAPDIR}/backup.log")" "1" "...and logs th
 # ===== the copy's hash differs from the source's (Review focus 22) =====
 fresh Running
 for n in 01 02 03 04 05 06 07 08 09; do mksnap "202611${n}T000000Z" "verified 2026-11-${n}T00:00:00Z"; done
-touch "${T_STATE}/cp_corrupt"
+touch "${T_STATE}/copy_corrupt"
 t_run "'${SVC}' backup"
 t_expect_rc 1 "a copy whose hash differs from the source's exits 1"
 t_expect_out "$(src_hash)" "...naming the source's hash"
 t_expect_out "differs" "...saying they differ"
 t_expect_eq "$(snapshots | wc -l | tr -d ' ')" "9" "...deletes the new snapshot and keeps the nine earlier ones (no prune)"
-t_expect_eq "$(grep -n "^shasum " "${T_LOG}" | tail -n 1 | cut -d: -f1 | awk -v s="$(ln_of "limactl start")" '{ print ($1 > s && s > 0) ? "after" : "before" }')" "after" "the copy is hashed after the restart"
+before "limactl start" "^sparse hash ${SNAPDIR}/" "...and the copy is hashed after the restart"
 
 # ===== the copy's size (spec 5.6; SNAPSHOT_COPY's size bound) =====
 fresh Running
@@ -318,6 +319,56 @@ t_run "'${SVC}' verify"
 t_expect_rc 2 "verify with no snapshot exits 2"
 t_run "'${SVC}' verify nonexistent"
 t_expect_rc 1 "verify of a snapshot that does not exist exits 1"
+
+# ===== the two manifest forms: sparse_sha256 (now) and the older sha256, each checked by its own hash (#69) =====
+fresh Running
+mksnap_sparse 20261201T000000Z "verified 2026-12-01T00:00:00Z"
+: >"${T_LOG}"
+t_run "'${SVC}' verify 20261201T000000Z"
+t_expect_rc 0 "verify passes a snapshot whose manifest holds sparse_sha256"
+t_expect_log "sparse hash ${SNAPDIR}/20261201T000000Z/datadisk" "...which it checks with the sparse hash"
+t_expect_no_log "shasum -a 256 ${SNAPDIR}/20261201T000000Z/datadisk" "...and never with a full shasum"
+printf 'Z' | dd of="${SNAPDIR}/20261201T000000Z/datadisk" bs=1 seek=5 conv=notrunc 2>/dev/null
+t_run "'${SVC}' verify 20261201T000000Z"
+t_expect_rc 1 "verify exits 1 on a sparse snapshot with one byte changed"
+t_expect_out "the image's sparse sha256 is" "...and names the sparse hash it found"
+t_expect_out "but the manifest records" "...and the manifest's"
+printf 'the data disk image' >"${SNAPDIR}/20261201T000000Z/datadisk"
+
+fresh Running
+mksnap 20261202T000000Z
+t_run "'${SVC}' verify 20261202T000000Z"
+t_expect_rc 0 "verify passes a legacy snapshot whose manifest holds sha256"
+t_expect_log "shasum -a 256 ${SNAPDIR}/20261202T000000Z/datadisk" "...which it checks with the full-image sha256 it was made with"
+printf 'x' >>"${SNAPDIR}/20261202T000000Z/datadisk"
+t_run "'${SVC}' verify 20261202T000000Z"
+t_expect_rc 1 "verify exits 1 on a legacy snapshot whose image changed"
+t_expect_out "the image's sha256 is" "...and names the full-image sha256"
+fresh Running
+mksnap_sparse 20261203T000000Z
+printf 'sparse_sha256=%s\n' "not-a-hash" >"${SNAPDIR}/20261203T000000Z/manifest.txt"
+t_run "'${SVC}' verify 20261203T000000Z"
+t_expect_rc 1 "verify exits 1 on a manifest whose sparse_sha256 is not a hash"
+t_expect_out "its manifest holds no sparse_sha256" "...and says so"
+fresh Running
+mksnap 20261204T000000Z
+rm "${SNAPDIR}/20261204T000000Z/manifest.txt"
+printf 'disk=services-data\n' >"${SNAPDIR}/20261204T000000Z/manifest.txt"
+t_run "'${SVC}' verify 20261204T000000Z"
+t_expect_rc 1 "verify exits 1 on a manifest with neither hash"
+t_expect_out "its manifest holds no sha256" "...and says so"
+
+# ===== a legacy snapshot still restores, and a new one restores too (#69) =====
+fresh Stopped
+mksnap 20261205T000000Z
+: >"${T_LOG}"
+t_run "'${SVC}' restore 20261205T000000Z services-data-legacy"
+t_expect_rc 0 "restore of a legacy snapshot exits 0"
+t_expect_log "limactl disk import services-data-legacy ${SNAPDIR}/20261205T000000Z/datadisk" "...and imports its image"
+fresh Stopped
+mksnap_sparse 20261206T000000Z
+t_run "'${SVC}' restore 20261206T000000Z services-data-sparse"
+t_expect_rc 0 "restore of a sparse_sha256 snapshot exits 0"
 
 # ===== restore (Review focus 7, 21; GHSA-85f5-7q4p-mgp6) =====
 fresh Running
@@ -478,6 +529,160 @@ fresh Running
 echo "${SNAPDIR}" >>"${T_STATE}/excluded"
 t_run "'${SVC}' backup"
 t_expect_out "warning: the snapshot directory ${SNAPDIR} is excluded from Time Machine" "backup warns when the snapshot directory is excluded"
+
+# ===== the sparse helper (lib/sparse_image.py) on real sparse files (#69) =====
+HELPER="${T_ROOT}/lib/sparse_image.py"
+SP="${T_TMP}/sparse"
+mkdir -p "${SP}"
+# helper_run <args...>: python3 -I runs the helper; T_OUT holds its stdout and stderr, T_RC its status.
+helper_run() {
+  T_OUT="$(python3 -I "${HELPER}" "$@" 2>&1)"
+  T_RC=$?
+}
+# hash_of <file>: the helper's hash of a file, alone.
+hash_of() { python3 -I "${HELPER}" hash "$1" | cut -d ' ' -f 1; }
+# REF_SRC: the canonical form written out in full, reading every byte, as the spec states it. The
+# helper must agree with it on files small enough to read whole.
+REF_SRC='
+import hashlib, sys
+W = 1 << 20
+data = open(sys.argv[1], "rb").read()
+h = hashlib.sha256(b"size=%d\n" % len(data))
+for i in range((len(data) + W - 1) // W):
+    win = data[i * W : (i + 1) * W]
+    if win.count(0) == len(win):
+        continue
+    h.update(i.to_bytes(8, "big") + len(win).to_bytes(8, "big") + win)
+print(h.hexdigest())
+'
+# mkmixed <file> <holes|zeros>: 3 MiB + 17 bytes, 'hello' in window 0, a last partial window with
+# 'tail', and window 1 either a hole or 1 MiB of zeros written as data.
+mkmixed() {
+  truncate -s $((3 * 1048576 + 17)) "$1"
+  printf 'hello' | dd of="$1" bs=1 seek=100 conv=notrunc 2>/dev/null
+  if [ "$2" = zeros ]; then dd if=/dev/zero of="$1" bs=1048576 seek=1 count=1 conv=notrunc 2>/dev/null; fi
+  printf 'tail' | dd of="$1" bs=1 seek=$((3 * 1048576 + 10)) conv=notrunc 2>/dev/null
+}
+mkmixed "${SP}/holed" holes
+mkmixed "${SP}/zeroed" zeros
+
+helper_run hash "${SP}/holed"
+t_expect_rc_helper() { if [ "${T_RC}" = "$1" ]; then t_pass "$2"; else t_fail "$2" "expected rc $1, got ${T_RC}; output: ${T_OUT}"; fi; }
+t_expect_rc_helper 0 "the helper hashes a sparse file"
+t_expect_eq "$(printf '%s' "${T_OUT}" | cut -d ' ' -f 1)" "$(python3 -I -c "${REF_SRC}" "${SP}/holed")" "...to the canonical form the spec states, read in full"
+if [[ "${T_OUT}" =~ ^[0-9a-f]{64}\ [0-9]+$ ]]; then t_pass "the helper's output is '<64 hex> <data bytes read>'"; else t_fail "the helper's output is '<64 hex> <data bytes read>'" "${T_OUT}"; fi
+t_expect_eq "$(printf '%s' "${T_OUT}" | cut -d ' ' -f 2)" "1048593" "...and it read 1 MiB of window 0 and the 17-byte last window: the holes are not read"
+helper_run hash "${SP}/zeroed"
+t_expect_eq "$(printf '%s' "${T_OUT}" | cut -d ' ' -f 2)" "2097169" "a window of zeros written as data is read, as data"
+t_expect_eq "$(hash_of "${SP}/zeroed")" "$(hash_of "${SP}/holed")" "a hole and a run of zeros hash the same: the hash does not depend on the layout"
+t_expect_test "...and the two layouts differ (the zero-filled file allocates more)" "$("${REAL_DU}" -k "${SP}/zeroed" | cut -f 1)" -gt "$("${REAL_DU}" -k "${SP}/holed" | cut -f 1)"
+
+helper_run copy "${SP}/holed" "${SP}/copyof"
+t_expect_rc_helper 0 "the helper copies a sparse file"
+t_expect_eq "$(printf '%s' "${T_OUT}" | cut -d ' ' -f 1)" "$(hash_of "${SP}/holed")" "the copy's printed hash is the source's canonical hash"
+t_expect_eq "$(hash_of "${SP}/copyof")" "$(hash_of "${SP}/holed")" "the copy hashes equal to its source"
+t_expect_eq "$(cmp "${SP}/copyof" "${SP}/holed" && echo same)" "same" "the copy's bytes are the source's"
+t_expect_eq "$(stat -f %Lp "${SP}/copyof")" "600" "the copy is made mode 0600"
+t_expect_test "the copy stays sparse: it allocates no more than its source" "$("${REAL_DU}" -k "${SP}/copyof" | cut -f 1)" -le "$("${REAL_DU}" -k "${SP}/holed" | cut -f 1)"
+printf 'Z' | dd of="${SP}/copyof" bs=1 seek=1048600 conv=notrunc 2>/dev/null
+t_expect_test "a one-byte change inside a hole changes the hash" "$(hash_of "${SP}/copyof")" != "$(hash_of "${SP}/holed")"
+
+truncate -s 256G "${SP}/big"
+printf 'hello' | dd of="${SP}/big" bs=1 seek=100 conv=notrunc 2>/dev/null
+printf 'world' | dd of="${SP}/big" bs=1 seek=$((200 * 1073741824)) conv=notrunc 2>/dev/null
+SECONDS=0
+helper_run hash "${SP}/big"
+t_expect_rc_helper 0 "the helper hashes a 256 GiB sparse image"
+t_expect_test "...in under 5 seconds, as its data is read and not its 256 GiB of holes" "${SECONDS}" -lt 5
+t_expect_eq "$(printf '%s' "${T_OUT}" | cut -d ' ' -f 2)" "2097152" "...having read two 1 MiB windows of data"
+SECONDS=0
+helper_run copy "${SP}/big" "${SP}/bigcopy"
+t_expect_rc_helper 0 "the helper copies a 256 GiB sparse image"
+t_expect_test "...in under 5 seconds" "${SECONDS}" -lt 5
+t_expect_eq "$(wc -c <"${SP}/bigcopy" | tr -d ' ')" "274877906944" "...to a file of the same logical size"
+t_expect_test "...that allocates only its data" "$("${REAL_DU}" -k "${SP}/bigcopy" | cut -f 1)" -lt 1024
+t_expect_eq "$(printf '%s' "${T_OUT}" | cut -d ' ' -f 1)" "$(hash_of "${SP}/big")" "...and whose copy hash is the source's"
+
+printf 'keep' >"${SP}/existing"
+helper_run copy "${SP}/holed" "${SP}/existing"
+t_expect_rc_helper 1 "a copy onto an existing file exits 1"
+t_expect_out "already exists" "...and says so"
+t_expect_eq "$(cat "${SP}/existing")" "keep" "...and leaves the existing file as it was"
+
+helper_run hash "${SP}/nonexistent"
+t_expect_rc_helper 1 "a missing file exits 1"
+t_expect_out "services: sparse_image:" "...naming the helper"
+helper_run hash
+t_expect_rc_helper 1 "the helper with no subcommand exits 1"
+
+# A shim that removes os.SEEK_DATA, and one whose lseek fails with EINVAL: neither may fall back
+# to a full read, so each must exit 1 with a message.
+cat >"${SP}/noseek.py" <<PY
+import os, runpy, sys
+del os.SEEK_DATA
+sys.argv = ["sparse_image.py", "hash", sys.argv[1]]
+runpy.run_path("${HELPER}", run_name="__main__")
+PY
+cat >"${SP}/badseek.py" <<PY
+import errno, os, runpy, sys
+def broken(fd, pos, how):
+    raise OSError(errno.EINVAL, "Invalid argument")
+os.lseek = broken
+sys.argv = ["sparse_image.py", "hash", sys.argv[1]]
+runpy.run_path("${HELPER}", run_name="__main__")
+PY
+T_OUT="$(python3 -I "${SP}/noseek.py" "${SP}/holed" 2>&1)"
+T_RC=$?
+t_expect_rc_helper 1 "without os.SEEK_DATA the helper exits 1, and reads nothing"
+t_expect_out "os.SEEK_DATA" "...and says why"
+T_OUT="$(python3 -I "${SP}/badseek.py" "${SP}/holed" 2>&1)"
+T_RC=$?
+t_expect_rc_helper 1 "a lseek that fails with anything but ENXIO exits 1"
+t_expect_out "lseek SEEK_DATA failed" "...and says so, rather than reading the holes"
+
+# ===== backup.log: the phase lines, in order, and ok last (#69) =====
+fresh Running
+t_run "'${SVC}' backup"
+t_expect_rc 0 "a backup for the phase log succeeds"
+LOGLINES="$(awk '{ sub(/^[^ ]+ [^ ]+ /, ""); print }' "${SNAPDIR}/backup.log" | sed -E 's/ [0-9]+s$/ Ns/; s/read [0-9]+ bytes/read N bytes/')"
+t_expect_eq "$(printf '%s\n' "${LOGLINES}" | tr '\n' '|')" "phase stop Ns|phase copy Ns|copy read N bytes of data|phase restart Ns|phase copy-hash Ns|phase verify Ns|phase prune Ns|downtime Ns|total Ns|ok|" "the backup log holds the phases in order, then downtime and total, and ok last"
+t_expect_eq "$(tail -n 1 "${SNAPDIR}/backup.log" | awk '{ print $NF }')" "ok" "the ok line is the last line of a good run"
+t_expect_eq "$(grep -c ' downtime [0-9]*s$' "${SNAPDIR}/backup.log")" "1" "the run logs one downtime line"
+t_expect_test "...and the downtime is no more than the total" "$(sed -n 's/.* downtime \([0-9]*\)s$/\1/p' "${SNAPDIR}/backup.log")" -le "$(sed -n 's/.* total \([0-9]*\)s$/\1/p' "${SNAPDIR}/backup.log")"
+t_run "'${SVC}' status"
+t_expect_rc 0 "status still reads a backup.log that holds phase lines"
+t_expect_no_out "downtime" "...and prints none of the phase lines"
+
+fresh Stopped
+t_run "'${SVC}' backup"
+t_expect_rc 0 "a backup of a stopped VM succeeds"
+t_expect_eq "$(grep -c ' phase stop 0s$' "${SNAPDIR}/backup.log")" "1" "a stopped VM's stop phase is 0s"
+t_expect_eq "$(grep -c ' downtime 0s$' "${SNAPDIR}/backup.log")" "1" "a stopped VM's downtime is 0s"
+t_expect_eq "$(grep -c 'phase restart' "${SNAPDIR}/backup.log")" "0" "a stopped VM has no restart phase"
+
+fresh Running
+t_run "'${SVC}' backup --pre-upgrade"
+t_expect_rc 0 "a pre-upgrade backup succeeds"
+t_expect_eq "$(grep -c 'phase restart' "${SNAPDIR}/backup.log")" "0" "a pre-upgrade backup has no restart phase: the VM stays stopped"
+t_expect_eq "$(grep -c ' downtime [0-9]*s$' "${SNAPDIR}/backup.log")" "1" "...and still logs its downtime, to the manifest"
+t_expect_eq "$(tail -n 1 "${SNAPDIR}/backup.log" | awk '{ print $NF }')" "ok" "...and still ends with ok"
+
+fresh Running
+touch "${T_STATE}/copy_corrupt"
+t_run "'${SVC}' backup"
+t_expect_rc 1 "a backup whose copy differs fails"
+t_expect_eq "$(grep -c ' phase stop ' "${SNAPDIR}/backup.log")" "1" "a failed backup logs the stop phase it completed"
+t_expect_eq "$(grep -c ' phase copy ' "${SNAPDIR}/backup.log")" "1" "...the copy phase"
+t_expect_eq "$(grep -c ' phase copy-hash ' "${SNAPDIR}/backup.log")" "1" "...and the copy-hash phase that found the difference"
+t_expect_eq "$(grep -c 'discarded: the copy' "${SNAPDIR}/backup.log")" "1" "...then its outcome"
+t_expect_eq "$(grep -c ' ok$' "${SNAPDIR}/backup.log")" "0" "...and no ok line"
+
+fresh Running
+touch "${T_STATE}/copy_start_vm"
+t_run "'${SVC}' backup"
+t_expect_rc 1 "a backup whose VM started during the copy fails"
+t_expect_eq "$(grep -c ' phase copy ' "${SNAPDIR}/backup.log")" "1" "...and logs its copy phase"
+t_expect_eq "$(grep -c 'phase restart' "${SNAPDIR}/backup.log")" "0" "...and no restart phase, since nothing restarted"
 
 # ===== static: what may erase =====
 t_run "cd '${T_ROOT}' && grep -rn 'disk delete' lib bin | grep -v -e '^[^:]*:[0-9]*:[[:space:]]*#' | grep -v '^lib/restore_test.sh:'"

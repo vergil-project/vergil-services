@@ -318,6 +318,42 @@ exit 64
 EOF
 }
 
+# t_stub_sparse_helper: `uv python find` prints a wrapper around the container's python3, which
+# runs every call as python3 does. A call of lib/sparse_image.py is logged as "sparse <subcommand>
+# <args>" before it runs. After a successful `copy`, the wrapper applies the test's hooks to the
+# copy, the test-only stand-in for a copy that goes wrong or a VM that starts during the copy:
+#   copy_corrupt   the copy's first byte is altered, so its hash differs from the source's
+#   copy_start_vm  the VM is recorded as running while the copy has just finished
+# It is the only test seam: no production code reads an environment variable to pick a program.
+t_stub_sparse_helper() {
+  export T_REAL_PY
+  T_REAL_PY="$(command -v python3)"
+  t_stub python-wrap <<'EOF'
+helper=0
+case "${2:-}" in */sparse_image.py) helper=1 ;; esac
+if [ "${helper}" = 1 ]; then echo "sparse ${3:-} ${4:-} ${5:-}" >>"${T_LOG}"; fi
+"${T_REAL_PY}" "$@"
+rc=$?
+if [ "${helper}" = 1 ] && [ "${rc}" = 0 ] && [ "${3:-}" = copy ]; then
+  if [ -e "${T_STATE}/copy_corrupt" ]; then printf 'X' | dd of="$5" bs=1 count=1 conv=notrunc 2>/dev/null; fi
+  if [ -e "${T_STATE}/copy_start_vm" ]; then
+    sed 's/"status":"Stopped"/"status":"Running"/' "${T_STATE}/instances.json" >"${T_STATE}/instances.new"
+    mv "${T_STATE}/instances.new" "${T_STATE}/instances.json"
+  fi
+fi
+exit "${rc}"
+EOF
+  t_stub uv <<'EOF'
+echo "uv $*" >>"${T_LOG}"
+if [ "$*" = "python find --managed-python 3.15" ]; then
+  echo "${T_STUBS}/python-wrap"
+  exit 0
+fi
+echo "uv stub: unexpected call: $*" >&2
+exit 64
+EOF
+}
+
 # t_stub_sysctl: `sysctl -n kern.boottime` prints a boot time of $T_BOOT_SEC.
 t_stub_sysctl() {
   export T_BOOT_SEC="${T_BOOT_SEC:-1700000000}"
