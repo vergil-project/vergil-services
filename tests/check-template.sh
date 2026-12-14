@@ -27,7 +27,7 @@ t_pass "the template renders"
 t_expect_eq "$(grep -c '@@' "${R}")" "0" "no placeholder is left in the rendered template"
 t_expect_test "the template is lima/services.yaml" -f "${T_ROOT}/lima/services.yaml"
 # the live render is the golden: the SSH source placeholder alters nothing live
-if cmp -s "${R}" "${T_ROOT}/tests/data/live-template.golden.yaml"; then t_pass "the live services VM's rendered template is byte-for-byte unchanged"; else t_fail "the live services VM's rendered template is byte-for-byte unchanged" "$(diff "${T_ROOT}/tests/data/live-template.golden.yaml" "${R}" | head -n 20)"; fi
+if cmp -s "${R}" "${T_ROOT}/tests/data/live-template.golden.yaml"; then t_pass "the live services VM's rendered template matches the golden of the live template"; else t_fail "the live services VM's rendered template matches the golden of the live template" "$(diff "${T_ROOT}/tests/data/live-template.golden.yaml" "${R}" | head -n 20)"; fi
 t_expect_eq "$(grep -c '^      define LIMA_GW = 192.168.104.2 ' "${R}")" "1" "the live render names user-v2's gateway as LIMA_GW"
 
 # the throwaway render: the same define, and only the SSH source differs
@@ -38,7 +38,7 @@ t_expect_eq "$(grep -c '@@' "${TR}")" "0" "no placeholder is left in the throwaw
 t_expect_eq "$(grep -cF 'define LIMA_GW = 192.168.104.2 ' "${TR}")" "1" "the throwaway render keeps LIMA_GW as user-v2's gateway"
 t_expect_eq "$(sed -n '/chain shared_in {/,/^ *}$/p' "${TR}" | grep -cF 'ip saddr 192.168.5.0/24 tcp dport 22 accept')" "1" "the throwaway shared_in accepts SSH from the user-mode subnet, once"
 t_expect_eq "$(grep -cF 'ip saddr $LIMA_GW tcp dport 22' "${TR}")" "0" "the throwaway firewall takes no SSH from LIMA_GW"
-t_expect_eq "$(grep -cF 'ip daddr $LIMA_GW meta l4proto { tcp, udp } th dport 53 accept' "${TR}")" "1" "the throwaway job_out keeps its DNS accept on LIMA_GW"
+t_expect_eq "$(grep -cF 'ip daddr $LIMA_GW meta l4proto { tcp, udp } th dport 53 accept' "${TR}")" "0" "the throwaway job_out has no DNS accept on LIMA_GW"
 
 # FOOTPRINT
 t_expect_eq "$(q .cpus)" "2" "cpus is the FOOTPRINT value"
