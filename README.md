@@ -589,13 +589,24 @@ No command erases the data disk or runs `limactl disk delete` on it. Erasing it 
 
 ## Snapshots, restore and upgrade
 
-A snapshot is a copy of the whole data disk, taken with the stack and the VM stopped, in a directory of
-`SERVICES_SNAPSHOT_DIR` (`~/dev/services-snapshots`, mode `0700`). `backup` hashes the stopped image, copies it
-with a plain `cp` (it stays sparse), confirms the VM stayed stopped, restarts what was running, checks the
-copy's hash against the source's and its size against the bound (1.10 times the source's `du -k` plus
-64 MiB), and discards the snapshot if any check fails. It then runs `verify` and, only when that passes,
-retention: the newest seven verified snapshots, the newest restore-tested one and the snapshot taken before an
-upgrade (until an upgrade succeeds) are kept, and nothing else the marker file does not name is touched.
+A snapshot is a copy of the whole data disk, in a directory of `SERVICES_SNAPSHOT_DIR` (`~/dev/services-snapshots`,
+mode `0700`). Only the copy needs the VM stopped. `backup` stops the stack and the VM, then copies the image with
+`lib/sparse_image.py`, which reads and writes only the image's allocated extents (the holes are never read) and
+reports the canonical hash of what it read from the source. It confirms the VM stayed stopped and writes the
+manifest, and only then restarts what was running. With the VM up again it hashes the copy with the same
+canonical hash and checks it against the source's, checks the copy's size against the bound (1.10 times the
+source's `du -k` plus 64 MiB), and discards the snapshot if any check fails. It then runs `verify` and, only when
+that passes, retention: the newest seven verified snapshots, the newest restore-tested one and the snapshot taken
+before an upgrade (until an upgrade succeeds) are kept, and nothing else the marker file does not name is touched.
+
+The manifest records `sparse_sha256`, the canonical hash, which is the same for a source and its copy whatever
+their extents are. A snapshot made before this change records `sha256`, the full-image hash; `verify` and `restore`
+still check those with it. A run appends one `phase` line per phase to `backup.log`, then `downtime` and `total`
+lines, and its `ok` line last. Each line reads `<UTC time> <snapshot> phase <name> <N>s`, with `<name>` one of
+`stop`, `copy`, `restart`, `copy-hash`, `verify` and `prune`. The `downtime` line is the time the VM was stopped.
+The step-3 run on 2026-12-14 took 35 m 43 s before this change, and the forge was down for about 19 minutes. The
+280 s the spike estimated did not hold on the live Mac. The downtime after this change is not yet measured: the next
+live backup's `downtime` line in `backup.log` gives it.
 
 `restore` imports a verified snapshot with `limactl disk import` into a disk whose name does not exist yet,
 excludes that disk from Time Machine (`tmutil addexclusion`), records it as the active disk and recreates the
@@ -665,8 +676,10 @@ A manual command refuses, naming the holder, as before.
 launchd's calendar intervals run a job that was missed while the Mac was asleep at its next wake. So a backup
 that falls due while the Mac sleeps runs at the next wake, not at the scheduled time.
 
-Each day the scheduled backup stops the VM for about 280 seconds at 256 GiB, while the plain `cp` copies the
-stopped disk (`SNAPSHOT_COPY` in [docs/decisions/0001-bootstrap-spike.md](docs/decisions/0001-bootstrap-spike.md)).
+Each day the scheduled backup stops the VM while the disk is copied sparsely, and the copy's hash, verify and
+prune run after the VM is up again (`SNAPSHOT_COPY` in [docs/decisions/0001-bootstrap-spike.md](docs/decisions/0001-bootstrap-spike.md),
+with its note on #69). The step-3 run took 35 m 43 s before this change, with the forge down for about 19 minutes;
+the downtime after it is not yet measured, and the next live backup's `downtime` line in `backup.log` gives it.
 [docs/operating.md](docs/operating.md) covers when to run these by hand.
 
 ## The VM's sizes
