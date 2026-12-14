@@ -74,7 +74,7 @@ provision:
       cat > /etc/services.nft <<'NFT'
       define SHARED_IF = "eth0"          # user-v2, the shared VM network
       define SHARED_ADDR = @@SERVICES_ADDRESS@@ # SERVICES_ADDRESS
-      define LIMA_GW = @@LIMA_GW@@       # Lima's management path (SSH) source; also host.lima.internal
+      define LIMA_GW = @@LIMA_GW@@   # Lima's management path (SSH) source; also host.lima.internal
       define FORGE_PORT = @@FORGE_PORT@@
       define JOB_UID = 2000              # user "runner": rootless podman jobs and the runner daemon
       define FORGE_INTERNAL_NET = @@FORGE_INTERNAL_NET@@ # forgejo_forge-internal, pinned in compose.yaml (lib/config.sh; decision record 0001): Forgejo <-> Postgres only

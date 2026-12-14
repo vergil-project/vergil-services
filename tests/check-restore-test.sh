@@ -245,7 +245,7 @@ t_expect_eq "$(yq -r '.additionalDisks[0].name' "${L}")" "services-data" "...and
 # Lima's management source: the throwaway VM is on the user-mode network, so its firewall takes SSH from that subnet
 t_expect_eq "$(grep -cF 'define LIMA_GW = 192.168.5.0/24 ' "${R}")" "1" "the throwaway template defines LIMA_GW as the user-mode subnet, once"
 t_expect_eq "$(grep -cF '192.168.104.2' "${R}")" "0" "the throwaway template names user-v2's gateway nowhere"
-t_expect_eq "$(grep -cF 'ip saddr $LIMA_GW tcp dport 22 accept' "${R}")" "1" "the throwaway firewall still accepts SSH from LIMA_GW"
+t_expect_eq "$(grep -cF "ip saddr \$LIMA_GW tcp dport 22 accept" "${R}")" "1" "the throwaway firewall still accepts SSH from LIMA_GW"
 t_expect_eq "$(grep -cF 'define LIMA_GW = 192.168.104.2 ' "${L}")" "1" "the live template still defines LIMA_GW as user-v2's gateway"
 
 # ===== a passing run: both throwaway names deleted, the result recorded (Review focus 16) =====
