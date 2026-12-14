@@ -703,7 +703,9 @@ containerd, by its own `services-firewall.service`, which replaces only its own 
 `FORGE_PORT` and Lima's own management path (keyed by its source address), and it forwards nothing from the
 shared interface into a container subnet except a connection DNATed to Forgejo's published port. The last rule of
 `forward` drops every new connection arriving on the shared interface, so a container network the ruleset does not
-name is covered by default. `bin/services status` fails if `nerdctl` lists a network besides the stack's three.
+name is covered by default. The forge has no egress, by decision: `forward` drops every new connection from a container
+network out to the shared interface (Forgejo runs with `OFFLINE_MODE = true`; see `docs/operating.md`).
+`bin/services status` fails if `nerdctl` lists a network besides the stack's three.
 
 The forge networks' subnets come from one definition in `lib/config.sh`: `FORGE_INTERNAL_NET` (`10.4.1.0/24`),
 `FORGE_FRONT_NET` (`10.4.2.0/24`) and `SERVICES_NETS` (`10.4.0.0/16`, nerdctl's pool). `compose.yaml` pins each

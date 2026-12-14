@@ -117,6 +117,7 @@ t_expect_eq "$(rules job_out | grep -c '^[[:space:]]*jump forge_dnat$')" "1" "jo
 t_expect_eq "$(rules forward | grep -c 'accept')" "0" "the forward chain accepts nothing of its own"
 t_expect_eq "$(grep -v '^[[:space:]]*#' "${N}" | grep 'daddr @svc_nets' | grep -c 'accept')" "1" "the fragment holds the only accept toward a container subnet"
 t_expect_eq "$(rules forward | grep -c 'iifname $SHARED_IF ip daddr @svc_nets counter drop')" "1" "the forward chain still drops the shared interface's traffic into the container subnets"
+t_expect_eq "$(rules forward | grep -c 'ip saddr @svc_nets oifname $SHARED_IF ct state new,invalid counter drop')" "1" "the forward chain drops new connections from the container networks out to the shared interface: the forge has no egress"
 
 # no forward rule names the job runtime; the output chain matches it by owner
 t_expect_eq "$(rules forward | grep -ci -e 'skuid' -e 'JOB_UID' -e 'job' -e 'podman' -e 'tap' -e 'runner')" "0" "no forward rule names the job runtime's uid or interface"
