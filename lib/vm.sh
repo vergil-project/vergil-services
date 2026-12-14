@@ -445,20 +445,16 @@ sys.exit(0 if running is True and status == "running" else 1)
 ' "${name}"
 }
 
-# _forgejo_health: exit 0 when Forgejo's health endpoint, read inside the VM, reports status
-# "pass" at the top level and every database check passes, with at least one database check
-# present. Otherwise exit 1, naming on stderr what was seen: an endpoint that cannot be read, a
-# reply that is not a JSON object, a top-level status other than pass, or a database check that
-# is missing, empty or not passing.
-_forgejo_health() {
-  local py body rc=0
+# _forgejo_health_verdict: read a reply of Forgejo's /api/healthz on stdin and exit 0 when it
+# reports status "pass" at the top level and every database check passes, with at least one
+# database check present (the live key is database:ping). Otherwise exit 1, naming on stderr what
+# was seen: a reply that is not a JSON object, a top-level status other than pass, or a database
+# check that is missing, empty or not passing. Shared by `status` (_forgejo_health) and the
+# restore test (_rt_services_check), so both read the health reply the same way.
+_forgejo_health_verdict() {
+  local py
   py="$(services_python)" || return 1
-  body="$(limactl shell "${SERVICES_VM}" -- curl -fsS "http://127.0.0.1:${FORGE_PORT}/api/healthz")" || rc=$?
-  if [ "${rc}" -ne 0 ]; then
-    err "forgejo's health endpoint could not be read inside the ${SERVICES_VM} VM (exit ${rc})"
-    return 1
-  fi
-  printf '%s\n' "${body}" | "${py}" -I -c '
+  "${py}" -I -c '
 import json, sys
 
 text = sys.stdin.read()
@@ -495,6 +491,20 @@ for problem in problems:
     print(problem, file=sys.stderr)
 sys.exit(1 if problems else 0)
 '
+}
+
+# _forgejo_health: exit 0 when Forgejo's health endpoint, read inside the VM, passes the verdict
+# of _forgejo_health_verdict. The endpoint is /api/healthz, which needs no sign-in (the
+# /api/v1 API needs one while REQUIRE_SIGNIN_VIEW is true). Exit 1, naming on stderr what was
+# seen: an endpoint that cannot be read, or the verdict's reason.
+_forgejo_health() {
+  local body rc=0
+  body="$(limactl shell "${SERVICES_VM}" -- curl -fsS "http://127.0.0.1:${FORGE_PORT}/api/healthz")" || rc=$?
+  if [ "${rc}" -ne 0 ]; then
+    err "forgejo's health endpoint could not be read inside the ${SERVICES_VM} VM (exit ${rc})"
+    return 1
+  fi
+  printf '%s\n' "${body}" | _forgejo_health_verdict
 }
 
 # _runner_status: the runner unit's ActiveState, read inside the VM. Prints the line when it is
