@@ -467,6 +467,25 @@ t_run "'${SVC}' status"
 t_expect_no_out "older than two days" "status does not warn on a fresh snapshot"
 t_expect_out "restore test: last passed 2026-01-02T00:00:00Z (20260101T000000Z)" "status says when a restore test last passed"
 
+# ===== status: a restore test that has not passed in eight days warns (a missed weekly test) =====
+fresh Running
+mksnap 20200101T000000Z "verified 2020-01-01T00:00:00Z" "restore-test passed 2020-01-02T00:00:00Z"
+t_run "'${SVC}' status"
+t_expect_rc 0 "status exits 0 when only a restore-test warning applies"
+t_expect_out "warning: no restore test has passed in the last eight days (last passed 2020-01-02T00:00:00Z)" "status warns when the last restore test passed more than eight days ago"
+t_expect_no_out "no restore test has ever passed" "...and does not say it never passed"
+
+fresh Running
+mksnap 20200101T000000Z "verified 2020-01-01T00:00:00Z"
+t_run "'${SVC}' status"
+t_expect_out "warning: no restore test has ever passed" "status warns when no restore test has ever passed"
+
+fresh Running
+now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+mksnap 20260101T000000Z "verified ${now}" "restore-test passed ${now}"
+t_run "'${SVC}' status"
+t_expect_no_out "no restore test has" "status does not warn when a restore test passed within the last eight days"
+
 # ===== status: restore test last failed shows only when no later pass is recorded =====
 fresh Running
 mksnap 20260301T000000Z "verified 2026-03-01T00:00:00Z" "restore-test failed 2026-03-02T00:00:00Z"
