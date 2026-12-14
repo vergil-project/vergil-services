@@ -876,6 +876,15 @@ tmutil addexclusion <new disk's directory>
 
 Size bound: discard the snapshot when its `du -k` exceeds 1.10 times the source's plus 64 MiB.
 
+**Note, 2026-12-14 (#69): this method was superseded in part.** The plain `cp` and `shasum -a 256` both read
+every hole of the 256 GiB sparse image as zeros, so the VM stayed stopped for the source hash and the copy, and
+the timings above did not carry to the live Mac. The live Mac's backup of 2026-12-14 took 35 m 43 s, with the
+forge down for about 19 minutes, against the 280 s estimated above. The copy and both hashes now come from
+`lib/sparse_image.py`, which reads and writes only the allocated extents and hashes them canonically
+(layout-independent, the same strength as a full-image SHA-256). Inside the VM's stop are only the copy, with the
+source's hash, and the manifest; the copy's hash, verify and prune run after the restart. The size bound, the sparse copy and the restore by
+`limactl disk import` stand as recorded above. The downtime after #69 is not yet measured.
+
 ## Not established, and where each is settled
 
 | Item | Settled in |

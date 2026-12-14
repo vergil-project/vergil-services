@@ -73,11 +73,18 @@ resolves to 127.0.0.1`. A service that is down, a hosts check that fails, a stor
 
 ## Backups
 
-`bin/services backup` takes a snapshot of the data disk: it stops the stack cleanly and then the VM, hashes
-the disk's image, copies it with a plain `cp` (the copy stays sparse, so a snapshot occupies about what the
-data uses), checks that the VM stayed stopped throughout, starts what was running again, hashes the copy and
-compares it with the source's hash, and checks the copy's size. It then runs `verify` on the new snapshot
-and, only when that passes, retention. The VM is stopped for about 280 seconds at 256 GiB.
+`bin/services backup` takes a snapshot of the data disk. It stops the stack cleanly and then the VM, copies the
+disk's image with `lib/sparse_image.py`, and checks that the VM stayed stopped throughout. That helper reads and
+writes only the image's allocated extents, so the copy and its hash take the time the data takes, not the
+256 GiB logical size, and the copy stays sparse. It returns the canonical hash of what it read from the source. The
+backup then writes the manifest and starts what was running again. With the VM up, it hashes the copy with the same
+canonical hash and compares it with the source's, and checks the copy's size. It then runs `verify` on the new
+snapshot and, only when that passes, retention.
+
+The VM is stopped only for the stop, the copy and the manifest. The step-3 run on 2026-12-14, before this change,
+took 35 m 43 s, and the forge was down for about 19 minutes. The spike's estimate of about 280 seconds did not hold
+on the live Mac. The downtime after this change is not yet measured. The next live backup's `downtime` line in
+`backup.log` gives it, as described under the snapshot table below.
 
 A snapshot that fails any check is deleted by the backup that made it, and the command exits 1: a VM that
 did not stay stopped, a copy whose hash differs, or a copy over the size bound (1.10 times the source's
@@ -90,13 +97,19 @@ outside every agent VM mount):
 | File | Holds |
 |---|---|
 | `datadisk` | The disk's image. It holds every instance secret. |
-| `manifest.txt` | The disk's name and size, the Forgejo image's tag and digest, the time, `pre-upgrade` when so taken, and the source image's sha256. |
+| `manifest.txt` | The disk's name and size, the Forgejo image's tag and digest, the time, `pre-upgrade` when so taken, and the source image's canonical sparse hash (`sparse_sha256`). A snapshot made before #69 holds `sha256`, the full-image hash, instead. |
 | `.vrg-services-snapshot` | The marker: only a directory with it is a snapshot, and retention touches nothing else. |
 | `status` | `verified <time>`, `restore-test passed <time>` and `upgrade-succeeded <time>` lines. |
 
-`bin/services verify <snapshot>` recomputes the image's sha256 and compares it with the manifest. `restore`
-and the restore test refuse a snapshot that fails it. `backup.log` in the snapshot directory gets one line
-for every run: the time, the snapshot and the outcome.
+`bin/services verify <snapshot>` recomputes the image's hash and compares it with the manifest: the sparse hash of
+a `sparse_sha256` manifest, or the full sha256 of an older one. `restore` and the restore test refuse a snapshot
+that fails it. `backup.log` in the snapshot directory gets one line for every run: the time, the snapshot and the
+outcome. A backup also logs, in order, one line per phase it completed, in the form
+`<UTC time> <snapshot> phase <name> <N>s`, where `<name>` is `stop`, `copy`, `restart` (when the VM is
+restarted), `copy-hash`, `verify` or `prune`. The copy phase is followed by `copy read <bytes> bytes of data`.
+At the end come `downtime <N>s` (from the stop to the end of the restart, or to the manifest when the VM is not
+restarted, and `0s` when it was not running) and `total <N>s`, and the `ok` line comes last. The `downtime` line
+is the figure to read after the next live backup.
 
 `bin/services status` shows the newest verified snapshot and its age, and when a restore test last passed.
 It warns when the newest verified snapshot is older than two days, when the snapshot directory is excluded
@@ -164,8 +177,9 @@ Lima's own command.
 - `restore-test --scheduled` every week, on `SERVICES_RESTORE_TEST_DAY` (Sunday) at `SERVICES_RESTORE_TEST_TIME`
   (04:30), after the backup.
 
-Their output goes to `backup.log` in the snapshot directory. The daily backup stops the VM for about 280
-seconds at 256 GiB, so Forgejo is unreachable for that time each day; the weekly restore test does not stop
+Their output goes to `backup.log` in the snapshot directory. The daily backup stops the VM for the copy, so Forgejo
+is unreachable for the `downtime` the run logs each day (the step-3 run before #69 took 35 m 43 s in total, and the
+forge was down for about 19 minutes; the post-#69 figure is not yet measured); the weekly restore test does not stop
 the live VM. A Mac that is asleep at a scheduled time runs the job at its next wake. A scheduled run that
 finds the lifecycle lock held (an `up`, `rebuild` or `upgrade` is running, say) skips and writes a
 `skipped: lifecycle lock held by ...` line to `backup.log`; `bin/services status` shows the newest one, so

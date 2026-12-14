@@ -3,9 +3,10 @@
 # and the snapshot fields of `status`. Sourced by bin/services after lib/forgejo.sh. Runs on
 # the Mac under Bash 5, with the BSD forms of every tool.
 #
-# A snapshot is a directory <SERVICES_SNAPSHOT_DIR>/<UTC stamp>/ holding the stopped disk's
-# image (`datadisk`, a plain sparse `cp`: docs/decisions/0001-bootstrap-spike.md,
-# SNAPSHOT_COPY), `manifest.txt`, the marker file and `status`. Every snapshot holds the
+# A snapshot is a directory <SERVICES_SNAPSHOT_DIR>/<UTC stamp>/ holding the disk's image
+# (`datadisk`, a sparse copy made by lib/sparse_image.py, which reads and writes only the
+# image's allocated extents: docs/decisions/0001-bootstrap-spike.md, SNAPSHOT_COPY, and its
+# note on #69), `manifest.txt`, the marker file and `status`. Every snapshot holds the
 # instance secrets, so the snapshot directory is mode 0700 and every file in it is made
 # under umask 077. The commands here never take the lifecycle lock: bin/services takes it
 # once, for the command the human or the schedule ran.
@@ -16,13 +17,27 @@
 #   restore-test failed <UTC time>   the restore test, when it did not pass
 #   upgrade-succeeded <UTC time>     cmd_upgrade, on a pre-upgrade snapshot
 #
-# backup.log, one line per outcome: "<UTC time> <snapshot or -> <outcome>". A scheduled run
-# that finds the lifecycle lock held adds "skipped: lifecycle lock held by <command> (PID n)".
+# backup.log, one line per outcome: "<UTC time> <snapshot or -> <outcome>". A backup that runs
+# logs, before its final outcome, one line per phase it completed, in order:
+#   phase stop <N>s         stopping the stack and the VM (0s when the VM was not running)
+#   phase copy <N>s         the sparse copy, with the source's hash
+#   copy read <B> bytes of data   the data bytes the copy read from the source
+#   phase restart <N>s      starting the VM and the stack (omitted when not restarted)
+#   phase copy-hash <N>s    the copy's hash, after the restart
+#   phase verify <N>s       cmd_verify
+#   phase prune <N>s        retention
+#   downtime <N>s           from the stop to the end of the restart, or to the manifest when the
+#                           VM is not restarted (a pre-upgrade backup); 0s when it was not running
+#   total <N>s              the whole run
+# and then the final "ok" line, which a good run always ends with. A failed run logs the phases it
+# completed and then its failure outcome. A scheduled run that finds the lifecycle lock held adds
+# "skipped: lifecycle lock held by <command> (PID n)".
 
 # shellcheck disable=SC2034 # BACKUP_SNAPSHOT is read by lib/upgrade.sh, which shellcheck cannot see file by file
 SNAPSHOT_KEEP=7                    # prune keeps this many verified snapshots
 SNAPSHOT_SLACK_KIB=65536           # 64 MiB: the size bound's slack (SNAPSHOT_COPY)
 SNAPSHOT_IMAGE="datadisk"
+SNAPSHOT_SPARSE_HELPER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sparse_image.py"
 SNAPSHOT_STAMP_RE='^[0-9]{8}T[0-9]{6}Z$'
 SNAPSHOT_STALE_SECONDS=172800      # two days
 TM_PREFERENCES="/Library/Preferences/com.apple.TimeMachine"
@@ -41,6 +56,32 @@ _sha256() {
   hash="${out%% *}"
   [[ "${hash}" =~ ^[0-9a-f]{64}$ ]] || { err "shasum printed something unexpected for $1: ${out}"; return 1; }
   printf '%s\n' "${hash}"
+}
+
+# _sparse_parse <helper output> <what>: exit 1 unless the output is "<64 hex> <number>", the
+# form lib/sparse_image.py prints.
+_sparse_parse() {
+  [[ "$1" =~ ^[0-9a-f]{64}\ [0-9]+$ ]] || { err "sparse_image.py printed something unexpected for $2: $1"; return 1; }
+}
+
+# _sparse_hash <file>: print the file's canonical sparse hash (lib/sparse_image.py hash). It
+# reads only the allocated extents, so it takes the time the data takes, not the logical size.
+_sparse_hash() {
+  local py out
+  py="$(services_python)" || return 1
+  out="$("${py}" -I "${SNAPSHOT_SPARSE_HELPER}" hash "$1")" || { err "the sparse hash of $1 failed"; return 1; }
+  _sparse_parse "${out}" "$1" || return 1
+  printf '%s\n' "${out%% *}"
+}
+
+# _sparse_copy <src> <dst>: copy the image sparsely into a new file (lib/sparse_image.py copy),
+# and print "<64 hex> <data bytes read>": the canonical hash of what was read from the source.
+_sparse_copy() {
+  local py out
+  py="$(services_python)" || return 1
+  out="$("${py}" -I "${SNAPSHOT_SPARSE_HELPER}" copy "$1" "$2")" || { err "the sparse copy of $1 to $2 failed"; return 1; }
+  _sparse_parse "${out}" "the copy of $1" || return 1
+  printf '%s\n' "${out}"
 }
 
 # _du_kib <file>: print the file's allocated size in KiB (`du -k`).
@@ -134,23 +175,39 @@ _snapshot_resolve() {
 }
 
 # _snapshot_check <snapshot dir>: exit 1, naming the snapshot, unless it carries the marker
-# and a manifest, and its image's sha256 equals the manifest's.
+# and a manifest, and its image matches the manifest's hash. A manifest with sparse_sha256
+# (every snapshot backup makes now) is checked against _sparse_hash of the image. A manifest with
+# only the older sha256 (a snapshot made before the sparse copy) is checked against the full
+# image's _sha256, as it was made.
 _snapshot_check() {
-  local dir="$1" name want got
+  local dir="$1" name want got method label
   name="$(basename "${dir}")"
   [ -f "${dir}/${SNAPSHOT_MARKER}" ] || { err "snapshot ${name} failed verification: it has no ${SNAPSHOT_MARKER} marker"; return 1; }
   [ -f "${dir}/manifest.txt" ] || { err "snapshot ${name} failed verification: it has no manifest.txt"; return 1; }
-  want="$(sed -n 's/^sha256=//p' "${dir}/manifest.txt")"
-  [[ "${want}" =~ ^[0-9a-f]{64}$ ]] || { err "snapshot ${name} failed verification: its manifest holds no sha256"; return 1; }
+  if grep -q '^sparse_sha256=' "${dir}/manifest.txt"; then
+    method=sparse
+    want="$(sed -n 's/^sparse_sha256=//p' "${dir}/manifest.txt")"
+    [[ "${want}" =~ ^[0-9a-f]{64}$ ]] || { err "snapshot ${name} failed verification: its manifest holds no sparse_sha256"; return 1; }
+  else
+    method=full
+    want="$(sed -n 's/^sha256=//p' "${dir}/manifest.txt")"
+    [[ "${want}" =~ ^[0-9a-f]{64}$ ]] || { err "snapshot ${name} failed verification: its manifest holds no sha256"; return 1; }
+  fi
   [ -f "${dir}/${SNAPSHOT_IMAGE}" ] || { err "snapshot ${name} failed verification: it has no ${SNAPSHOT_IMAGE} image"; return 1; }
-  got="$(_sha256 "${dir}/${SNAPSHOT_IMAGE}")" || return 1
+  if [ "${method}" = sparse ]; then
+    got="$(_sparse_hash "${dir}/${SNAPSHOT_IMAGE}")" || return 1
+    label="sparse sha256"
+  else
+    got="$(_sha256 "${dir}/${SNAPSHOT_IMAGE}")" || return 1
+    label="sha256"
+  fi
   if [ "${got}" != "${want}" ]; then
-    err "snapshot ${name} failed verification: the image's sha256 is ${got}, but the manifest records ${want}"
+    err "snapshot ${name} failed verification: the image's ${label} is ${got}, but the manifest records ${want}"
     return 1
   fi
 }
 
-# cmd_verify <snapshot>: recompute the image's sha256 against the manifest and, on a pass,
+# cmd_verify <snapshot>: recompute the image's hash against the manifest and, on a pass,
 # record `verified <time>` in the snapshot's status file (Review focus 14).
 cmd_verify() {
   local dir
@@ -292,16 +349,28 @@ _backup_abort() {
   return 1
 }
 
-# cmd_backup [--pre-upgrade]: a verified snapshot of the stopped data disk.
+# _phase_log <snapshot name> <phase> <start epoch>: the backup.log line "phase <phase> <N>s" for
+# a phase that began at <start epoch> and has just ended, whatever its result.
+_phase_log() {
+  _snapshot_log "$1" "phase $2 $(($(date +%s) - $3))s"
+}
+
+# cmd_backup [--pre-upgrade]: a verified snapshot of the data disk.
 #
-# The VM is stopped, the source image hashed, the image copied with a plain cp, and the VM
-# confirmed stopped throughout; the VM is then restarted if it was running (a pre-upgrade
-# backup leaves it stopped, because the restart would start the images versions.env now
-# pins before the snapshot is known good: cmd_upgrade starts them). The copy is hashed
-# after the restart, compared with the source's hash and bounded in size, and only then
-# verified and pruned.
+# With the VM stopped, and only then: the stack and the VM are stopped, the image is copied
+# sparsely (lib/sparse_image.py, which reads and writes only its allocated extents and yields the
+# canonical hash of what it read), the VM is confirmed stopped throughout, and the manifest is
+# written. The VM is then restarted if it was running (a pre-upgrade backup leaves it stopped,
+# because the restart would start the images versions.env now pins before the snapshot is known
+# good: cmd_upgrade starts them). With the VM up, the copy is hashed, compared with the copy's
+# source hash and bounded in size, and only then verified and pruned.
+#
+# backup.log gets the per-phase lines described at the top of this file, so a run's downtime is
+# recorded where the next live run can be checked against it.
 cmd_backup() {
-  local pre=0 arg disk ddir image status was_running=0 snap="" stamp src_hash copy_hash src_kib copy_kib bound size restart_failed=0 rc=0
+  local pre=0 arg disk ddir image status was_running=0 snap="" stamp size t_total t_stop t_down_end
+  local copy_out copy_rc copy_bytes src_hash src_kib copy_hash copy_kib bound down_rc=0 up_rc=0 hash_rc=0
+  local verify_rc prune_rc t_phase restart_failed=0 rc=0
   for arg in "$@"; do
     case "${arg}" in
       --pre-upgrade) pre=1 ;;
@@ -309,6 +378,7 @@ cmd_backup() {
     esac
   done
   BACKUP_SNAPSHOT=""
+  t_total="$(date +%s)"
   disk="$(active_disk)" || return 1
   disk_check "${disk}" || return 1
   _snapshot_dir_prepare || return 1
@@ -327,13 +397,15 @@ cmd_backup() {
   esac
   stamp="$(_utc_stamp)"
 
+  # The downtime runs from the stop to the end of the restart, or of the manifest when the VM is
+  # not restarted. It is measured from t_stop.
+  t_stop="$(date +%s)"
   if [ "${was_running}" = "1" ]; then
-    cmd_down || { _snapshot_log "${stamp}" "failed: the stack or VM did not stop"; return 1; }
+    cmd_down || down_rc=$?
   fi
+  _phase_log "${stamp}" stop "${t_stop}"
+  if [ "${down_rc}" != "0" ]; then _snapshot_log "${stamp}" "failed: the stack or VM did not stop"; return 1; fi
   size="$(limactl disk list --json | json_select "${disk}" size)" || { _backup_abort "" "failed: cannot read the disk's size" "cannot read the data disk ${disk}'s size" "$((was_running && !pre))"; return 1; }
-
-  src_hash="$(_sha256 "${image}")" || { _backup_abort "" "failed: cannot hash the source image" "the source image could not be hashed" "$((was_running && !pre))"; return 1; }
-  src_kib="$(_du_kib "${image}")" || { _backup_abort "" "failed: cannot size the source image" "the source image could not be sized" "$((was_running && !pre))"; return 1; }
 
   snap="${SERVICES_SNAPSHOT_DIR}/${stamp}"
   if ! (umask 077 && mkdir "${snap}") 2>/dev/null; then
@@ -341,10 +413,19 @@ cmd_backup() {
     _backup_abort "" "failed: ${stamp} exists" "the snapshot directory ${SERVICES_SNAPSHOT_DIR}/${stamp} already exists; wait a second and run backup again" "$((was_running && !pre))"
     return 1
   fi
-  if ! (umask 077 && cp "${image}" "${snap}/${SNAPSHOT_IMAGE}"); then
+
+  t_phase="$(date +%s)"
+  copy_out="$(_sparse_copy "${image}" "${snap}/${SNAPSHOT_IMAGE}")"
+  copy_rc=$?
+  _phase_log "${stamp}" copy "${t_phase}"
+  if [ "${copy_rc}" != "0" ]; then
     _backup_abort "${snap}" "failed: the copy failed" "copying ${image} into ${snap} failed" "$((was_running && !pre))"
     return 1
   fi
+  read -r src_hash copy_bytes <<<"${copy_out}"
+  _snapshot_log "${stamp}" "copy read ${copy_bytes} bytes of data"
+  src_kib="$(_du_kib "${image}")" || { _backup_abort "${snap}" "failed: cannot size the source image" "the source image could not be sized" "$((was_running && !pre))"; return 1; }
+
   status="$(vm_status)" || { _backup_abort "${snap}" "failed: cannot read the VM's state" "cannot read the ${SERVICES_VM} VM's state after the copy" 0; return 1; }
   case "${status}" in
     "" | Stopped) ;;
@@ -357,17 +438,31 @@ cmd_backup() {
     printf 'forgejo_image=%s\n' "${FORGEJO_IMAGE}"
     printf 'timestamp=%s\n' "${stamp}"
     [ "${pre}" = "1" ] && printf 'pre-upgrade=yes\n'
-    printf 'sha256=%s\n' "${src_hash}"
+    printf 'sparse_sha256=%s\n' "${src_hash}"
   } >"${snap}/manifest.txt" && : >"${snap}/${SNAPSHOT_MARKER}") \
     || { _backup_abort "${snap}" "failed: cannot write the manifest" "cannot write the manifest or marker in ${snap}" "$((was_running && !pre))"; return 1; }
+  t_down_end="$(date +%s)"
 
   if [ "${was_running}" = "1" ] && [ "${pre}" = "0" ]; then
-    cmd_up || { err "the ${SERVICES_VM} VM did not start again; run bin/services up"; restart_failed=1; }
+    t_phase="$(date +%s)"
+    cmd_up || up_rc=$?
+    t_down_end="$(date +%s)"
+    _phase_log "${stamp}" restart "${t_phase}"
+    if [ "${up_rc}" != "0" ]; then
+      err "the ${SERVICES_VM} VM did not start again; run bin/services up"
+      restart_failed=1
+    fi
   fi
 
-  copy_hash="$(_sha256 "${snap}/${SNAPSHOT_IMAGE}")" || { _backup_abort "${snap}" "failed: cannot hash the copy" "the copy could not be hashed" 0; return 1; }
+  # With the VM up again (or, for a pre-upgrade backup, still stopped as it was): the copy is
+  # hashed independently and compared with the source's hash.
+  t_phase="$(date +%s)"
+  copy_hash="$(_sparse_hash "${snap}/${SNAPSHOT_IMAGE}")"
+  hash_rc=$?
+  _phase_log "${stamp}" copy-hash "${t_phase}"
+  if [ "${hash_rc}" != "0" ]; then _backup_abort "${snap}" "failed: cannot hash the copy" "the copy could not be hashed" 0; return 1; fi
   if [ "${copy_hash}" != "${src_hash}" ]; then
-    _backup_abort "${snap}" "discarded: the copy's hash differs" "the copy's sha256 (${copy_hash}) differs from the source image's (${src_hash}), so the snapshot ${stamp} was discarded" 0
+    _backup_abort "${snap}" "discarded: the copy's hash differs" "the copy's sparse sha256 (${copy_hash}) differs from the source image's (${src_hash}), so the snapshot ${stamp} was discarded" 0
     return 1
   fi
   copy_kib="$(_du_kib "${snap}/${SNAPSHOT_IMAGE}")" || { _backup_abort "${snap}" "failed: cannot size the copy" "the copy could not be sized" 0; return 1; }
@@ -378,11 +473,25 @@ cmd_backup() {
   fi
 
   BACKUP_SNAPSHOT="${stamp}"
-  if ! cmd_verify "${snap}"; then
+  t_phase="$(date +%s)"
+  cmd_verify "${snap}"
+  verify_rc=$?
+  _phase_log "${stamp}" verify "${t_phase}"
+  if [ "${verify_rc}" != "0" ]; then
     _snapshot_log "${stamp}" "failed: verify (kept, nothing pruned)"
     return 1
   fi
-  snapshot_prune || { err "retention could not delete every released snapshot"; rc=1; }
+  t_phase="$(date +%s)"
+  snapshot_prune
+  prune_rc=$?
+  _phase_log "${stamp}" prune "${t_phase}"
+  if [ "${prune_rc}" != "0" ]; then err "retention could not delete every released snapshot"; rc=1; fi
+  if [ "${was_running}" = "1" ]; then
+    _snapshot_log "${stamp}" "downtime $((t_down_end - t_stop))s"
+  else
+    _snapshot_log "${stamp}" "downtime 0s"
+  fi
+  _snapshot_log "${stamp}" "total $(($(date +%s) - t_total))s"
   _snapshot_log "${stamp}" ok
   echo "snapshot ${stamp}: ok"
   [ "${restart_failed}" = "0" ] && [ "${rc}" = "0" ]
