@@ -68,6 +68,7 @@ case "${1:-}" in
     [ "${1:-}" = "--" ] && shift
     case "$*" in
       "sudo "*) shift; exec vm-exec "$@" ;;
+      "curl "*) exec vm-exec "$@" ;;
       *) echo "limactl stub: unexpected shell call: $*" >&2; exit 64 ;;
     esac
     ;;
@@ -110,11 +111,15 @@ case "${1:-}" in
   *) echo "nerdctl stub: unexpected: $*" >&2; exit 64 ;;
 esac
 EOF
+# curl: the forge's /api/healthz answers with healthz.json, or the passing reply; /api/v1/version
+# answers 403, as it does with REQUIRE_SIGNIN_VIEW true, so a regression to that URL fails.
 t_vm_stub curl <<'EOF'
 echo "curl $*" >>"${T_LOG}"
 [ ! -e "${T_STATE}/curl_fail" ] || { echo "curl stub: connection refused" >&2; exit 7; }
 case "$*" in
-  *"http://127.0.0.1:3300/api/v1/version"*) echo '{"version":"17.0.2"}' ;;
+  *"http://127.0.0.1:3300/api/healthz"*)
+    if [ -e "${T_STATE}/healthz.json" ]; then cat "${T_STATE}/healthz.json"; else echo '{"status":"pass","checks":{"database:ping":[{"status":"pass"}]}}'; fi ;;
+  *"http://127.0.0.1:3300/api/v1/version"*) echo "curl: (22) The requested URL returned error: 403" >&2; exit 22 ;;
   *) echo "curl stub: unexpected: $*" >&2; exit 64 ;;
 esac
 EOF
@@ -162,7 +167,7 @@ fresh() {
   : >"${T_LOG}"
   rm -rf "${SNAPDIR}" "${LOCKDIR}" "${HOME}/.lima/_disks" "${T_VM:?}/srv" "${T_VM:?}/etc/vergil-services"
   rm -f "${ACTIVE}" "${T_STATE}"/report_forward "${T_STATE}"/curl_fail "${T_STATE}"/pg_fail \
-    "${T_STATE}"/compose_fail "${T_STATE}/excluded" "${HOME}/.config/vergil-services/config.env"
+    "${T_STATE}"/compose_fail "${T_STATE}/excluded" "${T_STATE}/healthz.json" "${HOME}/.config/vergil-services/config.env"
   : >"${DISKS}"
   t_disk services-data
   printf 'the data disk image' >"${DISKDIR}/datadisk"
@@ -298,6 +303,8 @@ touch "${T_STATE}/curl_fail"
 rt "${SNAP}"
 TVM="$(throwaway)"
 t_expect_rc 1 "a failed Forgejo check makes restore-test exit 1"
+t_expect_out "curl stub: connection refused" "...and prints the last try's message"
+t_expect_out "did not pass inside the throwaway VM" "...and says the Forgejo check did not pass"
 t_expect_log "limactl delete ${TVM}" "...and deletes the throwaway VM"
 t_expect_log "limactl disk delete ${TVM}" "...and the throwaway disk"
 t_expect_test "...the throwaway disk directory is gone" ! -e "${HOME}/.lima/_disks/${TVM}"
@@ -311,6 +318,59 @@ TVM="$(throwaway)"
 t_expect_rc 1 "a failed Postgres check makes restore-test exit 1"
 t_expect_log "limactl disk delete ${TVM}" "...and deletes the throwaway disk"
 t_expect_eq "$(grep -c '^restore-test failed ' "${SNAPDIR}/${SNAP}/status")" "1" "...and records restore-test failed"
+
+# ===== Forgejo is read on /api/healthz with no credential, and must pass the status verdict =====
+fresh
+mksnap "${SNAP}" "verified 2026-01-01T00:00:00Z"
+rt "${SNAP}"
+TVM="$(throwaway)"
+t_expect_rc 0 "restore-test passes when /api/healthz reports pass and the database check passes"
+t_expect_log "limactl shell ${TVM} -- curl -fsS --max-time 5 http://127.0.0.1:3300/api/healthz" "it reads /api/healthz on the VM's own loopback"
+t_expect_eq "$(grep -c 'api/v1/version' "${T_LOG}")" "0" "...and never calls /api/v1/version, which needs sign-in"
+t_expect_eq "$(grep -cE -- '-u |--user|-H |--header|Authorization' "${T_LOG}")" "0" "...and passes no credential to curl"
+
+fresh
+mksnap "${SNAP}" "verified 2026-01-01T00:00:00Z"
+echo '{"status":"fail","checks":{"database:ping":[{"status":"pass"}]}}' >"${T_STATE}/healthz.json"
+rt "${SNAP}"
+TVM="$(throwaway)"
+t_expect_rc 1 "restore-test exits 1 when the top-level health status is not pass"
+t_expect_out "top-level status is 'fail'" "...and names the top-level status it saw"
+t_expect_log "limactl disk delete ${TVM}" "...and still deletes the throwaway disk"
+t_expect_eq "$(grep -c '^restore-test failed ' "${SNAPDIR}/${SNAP}/status")" "1" "...and records restore-test failed"
+
+fresh
+mksnap "${SNAP}" "verified 2026-01-01T00:00:00Z"
+echo '{"status":"pass","checks":{"cache:ping":[{"status":"pass"}]}}' >"${T_STATE}/healthz.json"
+rt "${SNAP}"
+t_expect_rc 1 "restore-test exits 1 when the health reply has no database check"
+t_expect_out "no database check in the reply" "...and says so"
+t_expect_eq "$(grep -c '^restore-test failed ' "${SNAPDIR}/${SNAP}/status")" "1" "...and records restore-test failed"
+
+fresh
+mksnap "${SNAP}" "verified 2026-01-01T00:00:00Z"
+echo '{"status":"pass","checks":{"database:ping":[]}}' >"${T_STATE}/healthz.json"
+rt "${SNAP}"
+t_expect_rc 1 "restore-test exits 1 when the database check lists no entry"
+t_expect_out "database:ping reports []" "...and names the empty database check"
+
+fresh
+mksnap "${SNAP}" "verified 2026-01-01T00:00:00Z"
+echo '{"status":"pass","checks":{"database:ping":[{"status":"fail"}]}}' >"${T_STATE}/healthz.json"
+rt "${SNAP}"
+t_expect_rc 1 "restore-test exits 1 when the database check does not pass"
+t_expect_out "does not pass the database check" "...and says so"
+t_expect_eq "$(grep -c '^restore-test failed ' "${SNAPDIR}/${SNAP}/status")" "1" "...and records restore-test failed"
+
+fresh
+mksnap "${SNAP}" "verified 2026-01-01T00:00:00Z"
+echo 'the forge is starting' >"${T_STATE}/healthz.json"
+rt "${SNAP}"
+t_expect_rc 1 "restore-test exits 1 when the health reply is not JSON"
+t_expect_out "not JSON" "...and says the reply is not JSON"
+t_expect_out "the forge is starting" "...and shows what the reply said"
+t_expect_out "did not pass inside the throwaway VM" "...and says the Forgejo check did not pass"
+t_expect_out "after 1 tries" "...and says how many tries it made"
 
 # ===== the restored owners and modes are checked against apply_ownership's table =====
 fresh
