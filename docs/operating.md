@@ -148,6 +148,8 @@ modes, that Postgres opens Forgejo's database and that Forgejo answers on the VM
 deletes the throwaway VM and disk, whatever the outcome, and records `restore-test passed <time>` or
 `restore-test failed <time>` in the snapshot's `status` file. It does not need the live VM stopped.
 
+The throwaway VM is on Lima's default user-mode network, so its packet filter accepts Lima's SSH from that network's subnet (`192.168.5.0/24`) rather than from user-v2's gateway, which the live VM uses.
+
 Run it after a backup that changed the snapshots, after a change to the stack, and by hand whenever
 `status` shows that the last pass is old. A run that reports a throwaway name already in use, or one it could
 not delete, leaves those names for the owner: each holds a copy of a snapshot, so delete them by hand with
