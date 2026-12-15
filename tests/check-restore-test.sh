@@ -492,6 +492,21 @@ t_expect_no_log "limactl" "...and touches no VM or disk"
 t_expect_eq "$(grep -c 'skipped:' "${SNAPDIR}/backup.log")" "0" "...and logs no skip"
 rm -rf "${LOCKDIR}"
 
+# ===== a scheduled restore test whose backup.log cannot be written stops at its first wait line (#77) =====
+fresh
+mksnap "${SNAP}" "verified 2026-01-01T00:00:00Z"
+chmod 700 "${SNAPDIR}"
+mkdir "${SNAPDIR}/backup.log"
+make_lock up "${LIVE_PID}"
+SECONDS=0
+t_run "SERVICES_LOCK_WAIT_SECONDS=600 SERVICES_LOCK_POLL_SECONDS=1 '${SVC}' restore-test --scheduled ${SNAP}"
+t_expect_rc 1 "a scheduled restore test exits 1 when backup.log cannot be written"
+t_expect_out "cannot append to ${SNAPDIR}/backup.log" "...and names the log"
+t_expect_test "...and does not wait out the 600-second bound for a wait line it could not write" "${SECONDS}" -lt 60
+t_expect_no_log "limactl" "...and touches no VM or disk"
+t_expect_test "...and leaves the lock held by the other command as it was" -d "${LOCKDIR}"
+rm -rf "${SNAPDIR}/backup.log" "${LOCKDIR}"
+
 # ===== the scheduled flag is for the two scheduled commands only =====
 t_run "'${SVC}' up --scheduled"
 t_expect_rc 2 "--scheduled is refused on any other command"

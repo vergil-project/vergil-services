@@ -78,7 +78,7 @@ _lock_wait() {
   [[ "${wait_s}" =~ ^[0-9]+$ ]] || { err "SERVICES_LOCK_WAIT_SECONDS='${wait_s}' is not a whole number of seconds"; return 1; }
   [[ "${poll_s}" =~ ^[0-9]+$ ]] || { err "SERVICES_LOCK_POLL_SECONDS='${poll_s}' is not a whole number of seconds"; return 1; }
   _snapshot_dir_prepare || return 1
-  _snapshot_log - "waiting for the lifecycle lock held by ${holder_cmd} (PID ${holder_pid}), up to ${wait_s} seconds"
+  _snapshot_log - "waiting for the lifecycle lock held by ${holder_cmd} (PID ${holder_pid}), up to ${wait_s} seconds" || return 1
   now="$(date +%s)" || { err "cannot read the time"; return 1; }
   deadline=$((now + wait_s))
   while :; do
@@ -88,7 +88,7 @@ _lock_wait() {
     fi
     now="$(date +%s)" || { err "cannot read the time"; return 1; }
     if [ "${now}" -ge "${deadline}" ]; then
-      _snapshot_log - "waited ${wait_s} seconds without getting the lifecycle lock held by ${holder_cmd} (PID ${holder_pid})"
+      _snapshot_log - "waited ${wait_s} seconds without getting the lifecycle lock held by ${holder_cmd} (PID ${holder_pid})" || return 1
       _scheduled_skip "${holder_cmd}" "${holder_pid}" || return 1
       return 3
     fi
@@ -97,7 +97,7 @@ _lock_wait() {
     _lock_claim "${command}" || rc=$?
     case "${rc}" in
       0)
-        _snapshot_log - "took the lifecycle lock after waiting for ${holder_cmd} (PID ${holder_pid})"
+        _snapshot_log - "took the lifecycle lock after waiting for ${holder_cmd} (PID ${holder_pid})" || return 1
         return 0
         ;;
       2) ;;

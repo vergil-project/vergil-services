@@ -57,7 +57,7 @@ SNAP_LIBS="${T_LIBS}; source '${T_ROOT}/lib/forgejo.sh'; source '${T_ROOT}/lib/s
 # fresh <Running|Stopped>: a healthy host with the services VM in that state.
 fresh() {
   : >"${T_LOG}"
-  rm -f "${T_STATE}"/copy_corrupt "${T_STATE}"/copy_start_vm "${T_STATE}"/du_src "${T_STATE}"/du_copy "${T_STATE}"/tm.plist
+  rm -f "${T_STATE}"/copy_corrupt "${T_STATE}"/copy_start_vm "${T_STATE}"/start_fail "${T_STATE}"/du_src "${T_STATE}"/du_copy "${T_STATE}"/tm.plist
   rm -rf "${SNAPDIR}" "${HOME}/.config/vergil-services/lifecycle.lock" "${HOME}/.config/vergil-services/config.env" "${HOME}/.lima/_disks"
   : >"${T_STATE}/disks.json"
   t_disk services-data
@@ -671,6 +671,9 @@ t_expect_test "...and the downtime is no more than the total" "$(sed -n 's/.* do
 t_run "'${SVC}' status"
 t_expect_rc 0 "status still reads a backup.log that holds phase lines"
 t_expect_no_out "downtime" "...and prints none of the phase lines"
+t_expect_no_out "last backup" "a good backup's status prints no last backup line (#77)"
+t_expect_no_out "did not start again" "...and no restart warning"
+t_expect_eq "$(grep -c '^restart failed' "${SNAPDIR}/$(snapshots | head -n 1)/status")" "0" "a good backup's snapshot records no restart failure"
 
 fresh Stopped
 t_run "'${SVC}' backup"
@@ -702,6 +705,92 @@ t_run "'${SVC}' backup"
 t_expect_rc 1 "a backup whose VM started during the copy fails"
 t_expect_eq "$(grep -c ' phase copy ' "${SNAPDIR}/backup.log")" "1" "...and logs its copy phase"
 t_expect_eq "$(grep -c 'phase restart' "${SNAPDIR}/backup.log")" "0" "...and no restart phase, since nothing restarted"
+
+# ===== the VM did not start again after the copy (#77): the outcome is not ok, the status says so =====
+fresh Running
+touch "${T_STATE}/start_fail"
+t_run "'${SVC}' backup"
+rm -f "${T_STATE}/start_fail"
+t_expect_rc 1 "a backup whose VM did not start again exits 1"
+t_expect_out "the services VM did not start again; run bin/services up" "...and names the failed restart"
+t_expect_out ": verified, but the VM did not restart" "...and prints that outcome for the snapshot"
+t_expect_no_out ": ok" "...and prints no ok line"
+t_expect_eq "$(tail -n 1 "${SNAPDIR}/backup.log" | sed -E 's/^[^ ]+ [^ ]+ //')" "verified, but the VM did not restart" "backup.log's last line is the restart outcome"
+t_expect_eq "$(grep -c ' ok$' "${SNAPDIR}/backup.log")" "0" "...and no line of backup.log ends in ok"
+t_expect_eq "$(grep -c ' phase restart ' "${SNAPDIR}/backup.log")" "1" "...and logs the restart phase it attempted"
+SNAP="$(snapshots | head -n 1)"
+t_expect_eq "$(snapshots | wc -l | tr -d ' ')" "1" "...and keeps its snapshot"
+t_expect_eq "$(grep -c '^verified ' "${SNAPDIR}/${SNAP}/status")" "1" "...which is still verified"
+t_expect_eq "$(grep -c '^restart failed [0-9]\{4\}-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$' "${SNAPDIR}/${SNAP}/status")" "1" "...and its status records restart failed with a UTC time"
+t_run "'${SVC}' status"
+t_expect_rc 0 "status exits 0 for a restart warning: a warning never changes the exit status"
+t_expect_out "  last backup: verified, but the VM did not restart afterwards (" "status prints the last backup line"
+t_expect_out "warning: the services VM did not start again after the newest backup (${SNAP}); run bin/services up if it is still down" "...and warns, naming the snapshot and the command"
+rm -rf "${SNAPDIR}/backup.log"
+
+# ===== the VM did not start again, then the verify fails (#77): the kept snapshot's status says so =====
+fresh Running
+touch "${T_STATE}/start_fail"
+t_run "${SNAP_LIBS}; cmd_verify() { echo 'verify stubbed to fail' >&2; return 1; }; cmd_backup"
+rm -f "${T_STATE}/start_fail"
+t_expect_rc 1 "a backup whose VM did not start again and whose verify fails exits 1"
+t_expect_eq "$(snapshots | wc -l | tr -d ' ')" "1" "...and keeps its snapshot, since a failed verify deletes nothing"
+SNAP="$(snapshots | head -n 1)"
+t_expect_eq "$(grep -c '^restart failed [0-9]\{4\}-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$' "${SNAPDIR}/${SNAP}/status")" "1" "...and its status records restart failed with a UTC time"
+t_expect_eq "$(grep -c '^verified ' "${SNAPDIR}/${SNAP}/status")" "0" "...and, since it did not verify, its status has no verified line"
+t_expect_eq "$(tail -n 1 "${SNAPDIR}/backup.log" | sed -E 's/^[^ ]+ [^ ]+ //')" "failed: verify (kept, nothing pruned)" "backup.log's last line is the failed: verify outcome"
+t_expect_eq "$(grep -c ' ok$' "${SNAPDIR}/backup.log")" "0" "...and no line of backup.log ends in ok"
+rm -rf "${SNAPDIR}/backup.log"
+
+# ===== a prune that fails (#77): the outcome is not ok, and the final line names retention =====
+fresh Running
+t_run "${SNAP_LIBS}; snapshot_prune() { echo 'prune stubbed to fail' >&2; return 1; }; cmd_backup"
+t_expect_rc 1 "a backup whose prune fails exits 1"
+t_expect_out "retention could not delete every released snapshot" "...and names the failed prune"
+t_expect_out ": verified, but retention could not delete every released snapshot" "...and prints that outcome for the snapshot"
+t_expect_no_out ": ok" "...and prints no ok line"
+t_expect_eq "$(tail -n 1 "${SNAPDIR}/backup.log" | sed -E 's/^[^ ]+ [^ ]+ //')" "verified, but retention could not delete every released snapshot" "backup.log's last line is the prune outcome"
+t_expect_eq "$(grep -c ' ok$' "${SNAPDIR}/backup.log")" "0" "...and no line of backup.log ends in ok"
+t_expect_eq "$(grep -c ' phase prune ' "${SNAPDIR}/backup.log")" "1" "...and logs the prune phase it ran"
+t_expect_eq "$(grep -c '^restart failed' "${SNAPDIR}/$(snapshots | head -n 1)/status")" "0" "...and records no restart failure: the VM did start"
+rm -rf "${SNAPDIR}/backup.log"
+
+# ===== the VM did not start again and the prune fails (#77): the final line names both =====
+fresh Running
+touch "${T_STATE}/start_fail"
+t_run "${SNAP_LIBS}; snapshot_prune() { echo 'prune stubbed to fail' >&2; return 1; }; cmd_backup"
+rm -f "${T_STATE}/start_fail"
+t_expect_rc 1 "a backup whose VM did not start again and whose prune fails exits 1"
+t_expect_out ": verified, but the VM did not restart and retention could not delete every released snapshot" "...and prints an outcome that names both"
+t_expect_no_out ": ok" "...and prints no ok line"
+t_expect_eq "$(tail -n 1 "${SNAPDIR}/backup.log" | sed -E 's/^[^ ]+ [^ ]+ //')" "verified, but the VM did not restart and retention could not delete every released snapshot" "backup.log's last line names both"
+t_expect_eq "$(grep -c '^restart failed [0-9]\{4\}-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$' "${SNAPDIR}/$(snapshots | head -n 1)/status")" "1" "...and the restart-failed record is still written"
+rm -rf "${SNAPDIR}/backup.log"
+
+# ===== the VM did not start again, then the copy's hash differs (#77): the discard says so =====
+fresh Running
+touch "${T_STATE}/start_fail"
+touch "${T_STATE}/copy_corrupt"
+t_run "'${SVC}' backup"
+rm -f "${T_STATE}/start_fail" "${T_STATE}/copy_corrupt"
+t_expect_rc 1 "a backup whose VM did not start again and whose copy differs exits 1"
+t_expect_eq "$(tail -n 1 "${SNAPDIR}/backup.log" | sed -E 's/^[^ ]+ [^ ]+ //')" "discarded: the copy's hash differs; the VM did not restart" "backup.log's last line says the VM did not restart, though the snapshot is discarded"
+t_expect_eq "$(snapshots | wc -l | tr -d ' ')" "0" "...and the discarded snapshot is gone"
+rm -rf "${SNAPDIR}/backup.log"
+
+# ===== a backup.log that cannot be written (#77): the run still restarts the VM, and exits 1 =====
+fresh Running
+mkdir -p "${SNAPDIR}/backup.log"
+chmod 700 "${SNAPDIR}"
+t_run "'${SVC}' backup"
+t_expect_rc 1 "a backup whose backup.log cannot be written exits 1"
+t_expect_out "cannot append to ${SNAPDIR}/backup.log" "...and names the log it cannot append to"
+t_expect_out "${SNAPDIR}/backup.log could not be written, so the run" "...and says the run has no durable record"
+t_expect_no_out ": ok" "...and prints no ok line"
+t_expect_log "limactl start" "...and still restarts the VM: a log problem does not leave it down"
+t_expect_eq "$(grep -l '^verified ' "${SNAPDIR}"/*/status 2>/dev/null | wc -l | tr -d ' ')" "1" "...and keeps the snapshot it verified"
+t_expect_test "...and the running VM is running again" "$(grep -c '"status":"Running"' "${T_STATE}/instances.json")" -eq 1
+rm -rf "${SNAPDIR}/backup.log"
 
 # ===== static: what may erase =====
 t_run "cd '${T_ROOT}' && grep -rn 'disk delete' lib bin | grep -v -e '^[^:]*:[0-9]*:[[:space:]]*#' | grep -v '^lib/restore_test.sh:'"

@@ -16,6 +16,9 @@
 #   restore-test passed <UTC time>   the restore test (lib/restore_test.sh)
 #   restore-test failed <UTC time>   the restore test, when it did not pass
 #   upgrade-succeeded <UTC time>     cmd_upgrade, on a pre-upgrade snapshot
+#   restart failed <UTC time>        cmd_backup, when the VM did not start again after the copy and
+#                                    the snapshot directory is kept, verified or not (the verified
+#                                    line stays as it is)
 #
 # backup.log, one line per outcome: "<UTC time> <snapshot or -> <outcome>". A backup that runs
 # logs, before its final outcome, one line per phase it completed, in order:
@@ -29,9 +32,22 @@
 #   downtime <N>s           from the stop to the end of the restart, or to the manifest when the
 #                           VM is not restarted (a pre-upgrade backup); 0s when it was not running
 #   total <N>s              the whole run
-# and then the final "ok" line, which a good run always ends with. A failed run logs the phases it
-# completed and then its failure outcome. A scheduled run that finds the lifecycle lock held adds
-# "skipped: lifecycle lock held by <command> (PID n)".
+# and then the final outcome, which is never "ok" unless the run was good:
+#   ok                                    a good run
+#   verified, but the VM did not restart  the snapshot verified but the VM did not start again
+#                                         after the copy
+#   verified, but retention could not delete every released snapshot
+#                                         the snapshot verified, but a prune failed
+#   verified, but the VM did not restart and retention could not delete every released snapshot
+#                                         both of the above
+# The run exits 1 in the three non-ok cases, and the snapshot's status records "restart failed"
+# when the VM did not start again. A failed run logs the phases it completed and then its failure
+# outcome. A failure after a failed restart that discards the snapshot (the copy's hash or size is
+# wrong, or it cannot be hashed or sized) ends in its failure outcome with "; the VM did not restart"
+# appended; a failure that keeps the snapshot (verify) keeps its outcome as it was, and its status
+# records "restart failed". A run whose backup.log cannot be appended to still finishes (the VM is
+# restarted), but exits 1 and names the missing record. A scheduled run that finds the lifecycle
+# lock held adds "skipped: lifecycle lock held by <command> (PID n)".
 
 # shellcheck disable=SC2034 # BACKUP_SNAPSHOT is read by lib/upgrade.sh, which shellcheck cannot see file by file
 SNAPSHOT_KEEP=7                    # prune keeps this many verified snapshots
@@ -371,7 +387,7 @@ _phase_log() {
 cmd_backup() {
   local pre=0 arg disk ddir image status was_running=0 snap="" stamp size t_total t_stop t_down_end
   local copy_out copy_rc copy_bytes src_hash src_kib copy_hash copy_kib bound down_rc=0 up_rc=0 hash_rc=0
-  local verify_rc prune_rc t_phase restart_failed=0 rc=0
+  local verify_rc prune_rc t_phase restart_failed=0 restart_note="" rc=0 log_failed=0 outcome
   for arg in "$@"; do
     case "${arg}" in
       --pre-upgrade) pre=1 ;;
@@ -404,7 +420,7 @@ cmd_backup() {
   if [ "${was_running}" = "1" ]; then
     cmd_down || down_rc=$?
   fi
-  _phase_log "${stamp}" stop "${t_stop}"
+  _phase_log "${stamp}" stop "${t_stop}" || log_failed=1
   if [ "${down_rc}" != "0" ]; then _snapshot_log "${stamp}" "failed: the stack or VM did not stop"; return 1; fi
   size="$(limactl disk list --json | json_select "${disk}" size)" || { _backup_abort "" "failed: cannot read the disk's size" "cannot read the data disk ${disk}'s size" "$((was_running && !pre))"; return 1; }
 
@@ -418,13 +434,13 @@ cmd_backup() {
   t_phase="$(date +%s)"
   copy_out="$(_sparse_copy "${image}" "${snap}/${SNAPSHOT_IMAGE}")"
   copy_rc=$?
-  _phase_log "${stamp}" copy "${t_phase}"
+  _phase_log "${stamp}" copy "${t_phase}" || log_failed=1
   if [ "${copy_rc}" != "0" ]; then
     _backup_abort "${snap}" "failed: the copy failed" "copying ${image} into ${snap} failed" "$((was_running && !pre))"
     return 1
   fi
   read -r src_hash copy_bytes <<<"${copy_out}"
-  _snapshot_log "${stamp}" "copy read ${copy_bytes} bytes of data"
+  _snapshot_log "${stamp}" "copy read ${copy_bytes} bytes of data" || log_failed=1
   src_kib="$(_du_kib "${image}")" || { _backup_abort "${snap}" "failed: cannot size the source image" "the source image could not be sized" "$((was_running && !pre))"; return 1; }
 
   status="$(vm_status)" || { _backup_abort "${snap}" "failed: cannot read the VM's state" "cannot read the ${SERVICES_VM} VM's state after the copy" 0; return 1; }
@@ -448,10 +464,11 @@ cmd_backup() {
     t_phase="$(date +%s)"
     cmd_up || up_rc=$?
     t_down_end="$(date +%s)"
-    _phase_log "${stamp}" restart "${t_phase}"
+    _phase_log "${stamp}" restart "${t_phase}" || log_failed=1
     if [ "${up_rc}" != "0" ]; then
       err "the ${SERVICES_VM} VM did not start again; run bin/services up"
       restart_failed=1
+      restart_note="; the VM did not restart"
     fi
   fi
 
@@ -460,16 +477,16 @@ cmd_backup() {
   t_phase="$(date +%s)"
   copy_hash="$(_sparse_hash "${snap}/${SNAPSHOT_IMAGE}")"
   hash_rc=$?
-  _phase_log "${stamp}" copy-hash "${t_phase}"
-  if [ "${hash_rc}" != "0" ]; then _backup_abort "${snap}" "failed: cannot hash the copy" "the copy could not be hashed" 0; return 1; fi
+  _phase_log "${stamp}" copy-hash "${t_phase}" || log_failed=1
+  if [ "${hash_rc}" != "0" ]; then _backup_abort "${snap}" "failed: cannot hash the copy${restart_note}" "the copy could not be hashed" 0; return 1; fi
   if [ "${copy_hash}" != "${src_hash}" ]; then
-    _backup_abort "${snap}" "discarded: the copy's hash differs" "the copy's sparse sha256 (${copy_hash}) differs from the source image's (${src_hash}), so the snapshot ${stamp} was discarded" 0
+    _backup_abort "${snap}" "discarded: the copy's hash differs${restart_note}" "the copy's sparse sha256 (${copy_hash}) differs from the source image's (${src_hash}), so the snapshot ${stamp} was discarded" 0
     return 1
   fi
-  copy_kib="$(_du_kib "${snap}/${SNAPSHOT_IMAGE}")" || { _backup_abort "${snap}" "failed: cannot size the copy" "the copy could not be sized" 0; return 1; }
+  copy_kib="$(_du_kib "${snap}/${SNAPSHOT_IMAGE}")" || { _backup_abort "${snap}" "failed: cannot size the copy${restart_note}" "the copy could not be sized" 0; return 1; }
   bound=$((src_kib * 110 / 100 + SNAPSHOT_SLACK_KIB))
   if [ "${copy_kib}" -gt "${bound}" ]; then
-    _backup_abort "${snap}" "discarded: the copy is over the size bound" "the copy is ${copy_kib} KiB on disk, over the bound of ${bound} KiB (1.10 times the source's ${src_kib} KiB plus 64 MiB): it is not sparse, so the snapshot ${stamp} was discarded" 0
+    _backup_abort "${snap}" "discarded: the copy is over the size bound${restart_note}" "the copy is ${copy_kib} KiB on disk, over the bound of ${bound} KiB (1.10 times the source's ${src_kib} KiB plus 64 MiB): it is not sparse, so the snapshot ${stamp} was discarded" 0
     return 1
   fi
 
@@ -477,7 +494,13 @@ cmd_backup() {
   t_phase="$(date +%s)"
   cmd_verify "${snap}"
   verify_rc=$?
-  _phase_log "${stamp}" verify "${t_phase}"
+  _phase_log "${stamp}" verify "${t_phase}" || log_failed=1
+  # The VM is down: the status says so, whether or not the snapshot verified, since a failed
+  # verify keeps the snapshot directory. The verified line, when there is one, stays as it is.
+  if [ "${restart_failed}" = "1" ] && ! _status_set "${snap}" "restart failed" "$(_utc_iso)"; then
+    err "the restart failure could not be recorded in ${snap}/status"
+    rc=1
+  fi
   if [ "${verify_rc}" != "0" ]; then
     _snapshot_log "${stamp}" "failed: verify (kept, nothing pruned)"
     return 1
@@ -485,16 +508,29 @@ cmd_backup() {
   t_phase="$(date +%s)"
   snapshot_prune
   prune_rc=$?
-  _phase_log "${stamp}" prune "${t_phase}"
+  _phase_log "${stamp}" prune "${t_phase}" || log_failed=1
   if [ "${prune_rc}" != "0" ]; then err "retention could not delete every released snapshot"; rc=1; fi
   if [ "${was_running}" = "1" ]; then
-    _snapshot_log "${stamp}" "downtime $((t_down_end - t_stop))s"
+    _snapshot_log "${stamp}" "downtime $((t_down_end - t_stop))s" || log_failed=1
   else
-    _snapshot_log "${stamp}" "downtime 0s"
+    _snapshot_log "${stamp}" "downtime 0s" || log_failed=1
   fi
-  _snapshot_log "${stamp}" "total $(($(date +%s) - t_total))s"
-  _snapshot_log "${stamp}" ok
-  echo "snapshot ${stamp}: ok"
+  _snapshot_log "${stamp}" "total $(($(date +%s) - t_total))s" || log_failed=1
+  # The snapshot verified, so the outcome says so; a failed prune or restart is named after it.
+  outcome=ok
+  if [ "${restart_failed}" = "1" ] && [ "${prune_rc}" != "0" ]; then
+    outcome="verified, but the VM did not restart and retention could not delete every released snapshot"
+  elif [ "${restart_failed}" = "1" ]; then
+    outcome="verified, but the VM did not restart"
+  elif [ "${prune_rc}" != "0" ]; then
+    outcome="verified, but retention could not delete every released snapshot"
+  fi
+  _snapshot_log "${stamp}" "${outcome}" || log_failed=1
+  if [ "${log_failed}" = "1" ]; then
+    err "${SERVICES_SNAPSHOT_DIR}/backup.log could not be written, so the run ${stamp} has no durable record; the snapshot is ${snap}"
+    return 1
+  fi
+  echo "snapshot ${stamp}: ${outcome}"
   [ "${restart_failed}" = "0" ] && [ "${rc}" = "0" ]
 }
 
@@ -540,8 +576,9 @@ cmd_restore() {
 
 # --- status -----------------------------------------------------------------------
 
-# snapshot_status: the newest verified snapshot's age and result, when a restore test last
-# passed, and the warnings: a snapshot older than two days, no restore test passed within eight
+# snapshot_status: the newest verified snapshot's age and result, whether the VM failed to start
+# again after it (`restart failed`), when a restore test last passed, and the warnings: a
+# snapshot older than two days, no restore test passed within eight
 # days (or ever), an excluded snapshot directory and an unencrypted Time Machine destination.
 # Exit 1 only when something cannot be read.
 # _last_skip: the newest backup.log line of a scheduled run that found the lock held; nothing
@@ -554,7 +591,7 @@ _last_skip() {
 
 snapshot_status() {
   local name dir verified newest="" newest_verified="" tested="" tested_at="" failed="" failed_at=""
-  local pass_at fail_at pass_epoch="" pass_latest="" pass_unreadable=0 fail_epoch="" epoch now age skip problems=0
+  local pass_at fail_at pass_epoch="" pass_latest="" pass_unreadable=0 fail_epoch="" epoch now age skip problems=0 restart_at
   while IFS= read -r name; do
     [ -n "${name}" ] || continue
     dir="${SERVICES_SNAPSHOT_DIR}/${name}"
@@ -594,6 +631,11 @@ snapshot_status() {
   if [ -n "${newest_verified}" ]; then
     verified="$(_status_get "${SERVICES_SNAPSHOT_DIR}/${newest_verified}" verified)"
     echo "  newest snapshot: ${newest_verified} (verified ${verified})"
+    restart_at="$(_status_get "${SERVICES_SNAPSHOT_DIR}/${newest_verified}" "restart failed")"
+    if [ -n "${restart_at}" ]; then
+      echo "  last backup: verified, but the VM did not restart afterwards (${restart_at})"
+      warn "the ${SERVICES_VM} VM did not start again after the newest backup (${newest_verified}); run bin/services up if it is still down"
+    fi
     if now="$(date -u +%s)" && age="$(_iso_epoch "${verified}")"; then
       if [ "$((now - age))" -gt "${SNAPSHOT_STALE_SECONDS}" ]; then
         warn "the newest verified snapshot is older than two days (verified ${verified})"
