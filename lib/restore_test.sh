@@ -321,13 +321,12 @@ _rt_interrupted() {
   exit "$1"
 }
 
-
 # cmd_restore_test [<snapshot>]: the restore test of the newest verified snapshot by default.
 # Exits 1, creating nothing, when the snapshot fails verify or a throwaway name is in use.
 # Otherwise it runs the checks in a throwaway VM and deletes both throwaway names whatever
 # the outcome, recording restore-test passed or restore-test failed in the snapshot's status.
 cmd_restore_test() {
-  local snap="" dir run tvm rc=0 cleanup_rc=0
+  local snap="" dir run tvm rc=0 cleanup_rc=0 status_rc=0 log_rc=0
   case "$#" in
     0) ;;
     1) snap="$1" ;;
@@ -353,12 +352,21 @@ cmd_restore_test() {
   # The status file records the test's real result; a failed append to backup.log is reported
   # on its own, names the log, and never prints the pass line.
   if [ "${rc}" -eq 0 ] && [ "${cleanup_rc}" -eq 0 ]; then
+    # Both writes are attempted, each failure is reported on its own, and the pass line
+    # prints only when both succeed.
     if ! _status_set "${dir}" "restore-test passed" "$(_utc_iso)"; then
+      status_rc=1
       err "cannot record restore-test passed in ${dir}/status"
-      return 1
     fi
     if ! _snapshot_log "$(basename "${dir}")" "restore-test passed"; then
-      err "restore test result for snapshot $(basename "${dir}") is recorded in status but could not be logged to ${SERVICES_SNAPSHOT_DIR}/backup.log"
+      log_rc=1
+      if [ "${status_rc}" -eq 0 ]; then
+        err "restore test result for snapshot $(basename "${dir}") is recorded in status but could not be logged to ${SERVICES_SNAPSHOT_DIR}/backup.log"
+      else
+        err "the restore test result for snapshot $(basename "${dir}") could not be logged to ${SERVICES_SNAPSHOT_DIR}/backup.log either"
+      fi
+    fi
+    if [ "${status_rc}" -ne 0 ] || [ "${log_rc}" -ne 0 ]; then
       return 1
     fi
     echo "restore test passed for snapshot $(basename "${dir}"): ${tvm} and its disk are deleted"
