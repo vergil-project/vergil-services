@@ -60,10 +60,10 @@ and the managed Python that `vrg-host` installs with `uv`.
 | `bin/services status` | Shows the VM, its address and the guest's `eth0` MAC (read in the VM), the data disk (name, size, use, Time Machine exclusion), the lifecycle lock, the forward and, once the stack runs, each container network's subnet and each container's address; a forge network on a subnet other than its defined one is wrong. Once the stack runs it also shows one state line each for Forgejo (running, database check `pass`), Postgres (running), the runner unit (`forgejo-runner.service` active), the runner's stored name (`runner name: services-runner`, read back from the forge's `action_runner` table once Postgres runs), the runner's stored labels (`runner labels: ["debian"]`, read back from the same table's `agent_labels` column) and the hosts line (`forge.home.arpa` resolves to `127.0.0.1`); a service that is down is named and makes it exit 1, and so does a stored runner name other than `services-runner` or stored labels other than `["debian"]`. It takes no lock and exits 1 when anything is wrong. |
 | `bin/services rebuild` | `down`, recreate the VM from its template with the active disk attached, then `up`. It never changes a disk's contents. |
 | `bin/services exclude-disk [<disk>]` | Excludes the data disk's directory from Time Machine (the active disk when none is named), then checks it. |
-| `bin/services backup [--pre-upgrade]` | A verified snapshot of the stopped data disk, then retention. See [Snapshots, restore and upgrade](#snapshots-restore-and-upgrade). |
+| `bin/services backup [--pre-upgrade]` | A verified snapshot of the stopped data disk, then retention. A failed restart, prune or log append is reported as such and exits 1, never as `ok`. See [Snapshots, restore and upgrade](#snapshots-restore-and-upgrade). |
 | `bin/services verify <snapshot>` | Recomputes a snapshot's image checksum against its manifest. |
 | `bin/services restore <snapshot> <new disk>` | Writes a verified snapshot into a new data disk, makes it the active disk and recreates the VM with it attached, leaving the VM stopped. It never changes the earlier disk. |
-| `bin/services restore-test [<snapshot>]` | Restores the newest verified snapshot (or the one named) into a throwaway VM and checks it; deletes the throwaway VM and disk and records the result in the snapshot. See [The restore test and the schedule](#the-restore-test-and-the-schedule). |
+| `bin/services restore-test [<snapshot>]` | Restores the newest verified snapshot (or the one named) into a throwaway VM and checks it; deletes the throwaway VM and disk and records the result in the snapshot. A result that `backup.log` cannot take is an error naming the log: no pass is printed and it exits 1. See [The restore test and the schedule](#the-restore-test-and-the-schedule). |
 | `bin/services schedule install\|remove\|status` | Installs, removes or reports the two per-user launchd agents: the daily `backup --scheduled` and the weekly `restore-test --scheduled`. See [The restore test and the schedule](#the-restore-test-and-the-schedule). |
 | `bin/services upgrade` | Backs up, starts whatever `versions.env` pins, and checks the running version and image digests against the pins. |
 | `bin/services setup-accounts` | Creates the forge's accounts, the private organization `FORGE_ORG`, its `release` and `agents` teams, the agent's limits and the agent's token, and checks the agent's limits. Idempotent. See [The forge's accounts, protection and the agent token](#the-forges-accounts-protection-and-the-agent-token). |
@@ -211,6 +211,10 @@ After the registration, `up` reads the stored name back from the forge's `action
 holds exactly one row and that row is `services-runner`; `status` runs the same check. Each registration
 rewrites the stored name, so an `up` also corrects a runner that an earlier `up` stored under another name.
 
+The stored name was once wrong: V1 (#8) found the forge storing the runner as `runner`, not `services-runner`. The
+fix is in the registration, not the docs: #60 passes `--name=services-runner` in `--flag=value` form, and `up` and
+`status` check the stored name. The name in these docs is `services-runner`, and it is unchanged.
+
 The stored labels are read back the same way, from the `agent_labels` column (`select agent_labels from action_runner
 order by id`), a JSON array of names such as `["debian"]`. `up` checks them after it has installed and started the
 runner, and exits 1 unless the table holds exactly one row and that row is exactly the array of the names in
@@ -243,14 +247,39 @@ by its owner (`meta skuid` 2000) in `output`, not by interface in `forward`, and
 So a job reaches `forge.home.arpa:<FORGE_PORT>` and nothing else of the VM or the network. What a job can
 reach is shown from a trial job at D1 and again at V2.
 
+**Job DNS.** Jobs take DNS only through the systemd-resolved stub on `127.0.0.53`. PR #74 (#72) removed the
+`job_out` accept to `192.168.104.2`, which was only a slow fallback. At V3 (#10), with a real workflow job on the
+playground, the job's `resolv.conf` held one nameserver, `10.89.0.1`, the DNS of the job's own per-job Podman
+network. With the `192.168.104.2` accept removed, everything still worked: the image pull, lookups of
+`example.com` and `forge.home.arpa` in about 1 to 4 ms, and both fetches. With the `127.0.0.53` accept removed,
+the image pull failed at once; with the image cached, each lookup took about 5 s, and `example.com` did not
+resolve. So a real job needs the `127.0.0.53` accept, both for the runtime's image pull (uid 2000) and for the
+job's own lookups.
+
+**What a workflow must do.** These are the facts a workflow works from, as the V1 and V2 trials recorded them.
+
+- The job image is `docker.io/library/debian:bookworm`, which has neither `curl` nor `git`. A workflow that calls
+  the forge installs them first.
+- The forge requires sign-in: an unauthenticated `/api/v1/version` returns 403 (`REQUIRE_SIGNIN_VIEW`). A check
+  by name from a job therefore uses the job token.
+- The job token's refusals, as recorded at V2 (run 28): a `git push` to `main` and a tag push, both declined by
+  the pre-receive hook; a contents write to `main`, HTTP 403; an API merge of a pull request into `main`, HTTP
+  405 (`User not allowed to merge PR`); and an API tag creation, HTTP 422 (`user not allowed to create protected
+  tag`).
+- `agent-user` reads Actions runs, jobs and logs and re-runs jobs: the `agents` team has write on the actions
+  unit since #62, and the runs list, job list and log return 200 and the re-run 204. It cannot list runners
+  through the API (HTTP 403). No evidence establishes which account may list runners, and no other account's
+  access to the runner list has been tested. `up` and `status` need no such access: they read the stored name and
+  labels from the `action_runner` table in Postgres, not through the API.
+
 ## The forge's accounts, protection and the agent token
 
 `bin/services setup-accounts`, `update-agents-units`, `protect-repo`, `rotate-agent-token` and `revoke-agent-token` call the forge
 through its admin CLI in the Forgejo container and through its API. This section first records the facts those
 calls rest on, copied from the decision record's `FORGE_CAPABILITIES` section in
 [`docs/decisions/0001-bootstrap-spike.md`](docs/decisions/0001-bootstrap-spike.md). It then describes what the
-CLI does with them. Nothing here goes beyond the record. The parts the record does not test are listed at the
-end, in the list headed "Not yet confirmed live".
+CLI does with them. Nothing here goes beyond the record. The parts the record does not test, and what the live
+forge has confirmed since, are listed at the end, under "Confirmed live, and what is not".
 
 ### The spike's facts
 
@@ -306,7 +335,8 @@ limits as these four checks, each printed as one line:
 Each 403 is accepted only with its own message: a 403 for another reason fails the check that names it. A 201 for
 any of the three calls fails the setup, and names the `vrg-limit-check` that the call may have left. The former live
 check, `POST /user/repos` at its limit returns 500, cannot occur with this token's scopes, since the token lacks
-`write:user`. The limit is proved by check 1 instead.
+`write:user`. The limit is proved by check 1 instead. The 500 that the limit returns was seen at V1 (#8), with a
+short-lived token that held `write:user`; this token never reaches the limit.
 
 **Tokens.**
 
@@ -470,8 +500,8 @@ The required check contexts are the `--require-check` values, exactly, and at le
 **The agent's token.** The token has these properties.
 
 - Scopes: `write:repository,write:issue,read:user`, the narrowest of v17's scopes that the CLI judges to cover
-  clone, push, pull requests, issues, merge, commit status and Actions runs. Whether they are enough for `fj`
-  and the agent's work is not yet confirmed.
+  clone, push, pull requests, issues, merge, commit status and Actions runs. They are enough for `fj` and the
+  agent's work, as confirmed below.
 - Reach: the agent's reach is set by its team memberships and by having no repositories of its own. The agents
   team holds write on the actions, code, issues and pulls units of every repository of the organization, so the token
   reaches those units at write level and no others. v17 cannot narrow a token per organization or per operation. That is an accepted constraint and is not
@@ -504,27 +534,34 @@ file as it was. `revoke-agent-token` removes the file only after the forge's tok
 Both print one line saying what they did. The revoke's line says the agent VMs now hold a token the forge refuses
 until `rotate-agent-token` runs.
 
-**Not yet confirmed live.** Each item is one that D1 must confirm on the live forge. Until then the commands carry
-these as the record's untested assumptions:
+**Confirmed live, and what is not.** The record left these as untested assumptions. The live forge has since
+confirmed them (D1 is #7, V1 is #8):
 
-- the flags `--random-password-length` and `--must-change-password=false`, and the output the CLI reads from
-  `forgejo admin user create --random-password`: exactly two lines, the generated password line
-  (`generated random password is '...'`), then the `New user '<name>' has been successfully created!` line. This
-  is the output of Forgejo 17.0.2's source; the live forge printed something else, and a rerun is the check;
-- the `forgejo admin user list` table, with the header `ID Username Email IsActive IsAdmin 2FA`, which the leftover
-  sweep reads (also from Forgejo 17.0.2's source);
-- that `DELETE /users/agent-user/tokens/{id}` returns 204 with a throwaway administrator's generated password as
-  basic auth plus `Sudo: agent-user` (the record tested the password path with `forge-admin` only);
-- that the agent's `PATCH /admin/users/agent-user` body, with `admin: false` and no `login_name` or `source_id`,
-  is accepted;
-- that the limit read-back reads the `user` columns `max_repo_creation`, `allow_create_organization` and `is_admin`
-  (the names are from Forgejo 17.0.2's source), and that the three refusals carry the messages above: the scope
-  refusal for `POST /user/repos` and `POST /orgs/home/repos`, and the agent's name for `POST /orgs`;
-- that the scopes `write:repository,write:issue,read:user` are enough for `fj` and the agent's work;
-- that the protection bodies' extra empty `push_whitelist_usernames`, `merge_whitelist_usernames` and
-  `whitelist_usernames` fields, and `required_approvals: 0`, are accepted as sent; the record's bodies omit them;
-- that `develop`'s protection (no direct push, and agents merging through pull requests) behaves as intended; the
-  record tested `main` only.
+- the `forgejo admin user create` flags `--random-password-length` and `--must-change-password=false`, and the
+  output setup reads (parsing fixed in #36 and #43), with basic-auth calls working afterwards; the
+  `forgejo admin user list` header `ID Username Email IsActive IsAdmin 2FA` (D1);
+- the agent's `PATCH /admin/users/agent-user` body is accepted, and the limits read back from the `user` columns
+  `max_repo_creation`, `allow_create_organization` and `is_admin` (D1, #48);
+- `DELETE /users/agent-user/tokens/{id}` returns 204 with a throwaway administrator's generated password as basic
+  auth plus `Sudo: agent-user`: `rotate-agent-token` deleted the token at V1, the old token went from 200 to 401
+  and the new one works;
+- the three refusals at V1: 403 for `POST /user/repos`, `POST /orgs/home/repos` and `POST /orgs`, each with the
+  message above;
+- the protection bodies, with their extra empty fields and `required_approvals: 0`, are accepted (D1 and V1
+  protected the playground with them);
+- the scopes `write:repository,write:issue,read:user` are enough for `fj` and the agent's work: at V1, clone, push,
+  pull requests, merge through the API with `merge_when_checks_succeed`, commit status, and `fj` issue and comment
+  creation; since #62, Actions runs, jobs and logs (the `agents` team holds write on the actions unit);
+- at V1, agents cannot push to `main`, and a pull request merged into `develop` through the API on a green check
+  with no approval.
+
+Not yet confirmed: that a direct push to `develop` is refused. V1 did not try one, and the record tested `main`
+only.
+
+**Using `fj`.** `fj` defaults to HTTPS, and this forge serves plain HTTP. Run it with
+`-H http://forge.home.arpa:<FORGE_PORT>` (3300 by default), or inside a clone that has a forge remote. The
+repository-limit refusal is an HTTP 500 with an empty body. The forge's log records
+`CreateRepository: user has reached maximum limit of repositories [limit: 0]`, so look for that line.
 
 ## Data-disk ownership
 
@@ -560,6 +597,11 @@ Forgejo refuses to render a Mermaid source longer than `[markup] MERMAID_MAX_SOU
 5000 characters). The fleet's docs carry generated task graphs (epic
 [vergil-project/.github#2053](https://github.com/vergil-project/.github/issues/2053)), so `app.ini` sets it to
 100000. Raise it when a generated graph needs more; `-1` would disable the check and is not used.
+
+The setting is not the whole limit. The Mermaid library has its own text-size limit, about 50000 characters, which
+the forge does not raise. At V1 (host check 4), a generated source of 21705 characters rendered, and one of 87000
+characters failed with `Maximum text size in diagram exceeded`. So a source over about 50000 characters will not
+render on this forge, whatever `MERMAID_MAX_SOURCE_CHARACTERS` says.
 
 ## Accepted constraint: the local socket
 
@@ -609,8 +651,13 @@ still check those with it. A run appends one `phase` line per phase to `backup.l
 lines, and its `ok` line last. Each line reads `<UTC time> <snapshot> phase <name> <N>s`, with `<name>` one of
 `stop`, `copy`, `restart`, `copy-hash`, `verify` and `prune`. The `downtime` line is the time the VM was stopped.
 The step-3 run on 2026-12-14 took 35 m 43 s before this change, and the forge was down for about 19 minutes. The
-280 s the spike estimated did not hold on the live Mac. The downtime after this change is not yet measured: the next
-live backup's `downtime` line in `backup.log` gives it.
+280 s the spike estimated did not hold on the live Mac. Since #69 the copy reads and writes only the allocated
+extents. One live backup after that change, on 2026-12-15, took 18 s in total, with 16 s of downtime. That is one
+measurement, not a guarantee: each run's `downtime` line in `backup.log` gives that run's figure.
+
+A run that fails a check, or whose restart, prune or log append fails, exits 1 with its outcome and never prints
+`ok` (#83). When `backup.log` cannot be written, the run still restarts the VM and finishes the snapshot, but it
+prints an error naming the log and exits 1, since it has no durable record.
 
 `restore` imports a verified snapshot with `limactl disk import` into a disk whose name does not exist yet,
 excludes that disk from Time Machine (`tmutil addexclusion`), records it as the active disk and recreates the
@@ -650,6 +697,9 @@ snapshot that fails it, creating nothing. Then it:
    failure and the newest scheduled skip, and warns when no restore test has passed in the last eight days
    (or none ever has).
 
+A restore test whose result cannot be appended to `backup.log` prints an error naming that log, prints no pass and
+exits 1. The snapshot's `status` file still records the real result, and `status` reports it (#84).
+
 Both throwaway names start with `vrg-restore-test-` and carry a per-run suffix. The test never names the live
 VM or the live disk, and it does not stop the live VM. It exits 1, and reuses and deletes nothing, when a name
 with that prefix already exists; the owner removes the leftover by hand. Its delete is the only
@@ -688,8 +738,9 @@ that falls due while the Mac sleeps runs at the next wake, not at the scheduled 
 
 Each day the scheduled backup stops the VM while the disk is copied sparsely, and the copy's hash, verify and
 prune run after the VM is up again (`SNAPSHOT_COPY` in [docs/decisions/0001-bootstrap-spike.md](docs/decisions/0001-bootstrap-spike.md),
-with its note on #69). The step-3 run took 35 m 43 s before this change, with the forge down for about 19 minutes;
-the downtime after it is not yet measured, and the next live backup's `downtime` line in `backup.log` gives it.
+with its note on #69). The step-3 run took 35 m 43 s before this change, with the forge down for about 19 minutes.
+Since #69, one live backup (2026-12-15) took 18 s with 16 s of downtime: one measurement, and each run's `downtime`
+line in `backup.log` gives its own.
 [docs/operating.md](docs/operating.md) covers when to run these by hand.
 
 ## The VM's sizes
@@ -728,7 +779,8 @@ shared interface into a container subnet except a connection DNATed to Forgejo's
 `forward` drops every new connection arriving on the shared interface, so a container network the ruleset does not
 name is covered by default. The forge has no egress, by decision: `forward` drops every new connection from a container
 network out to the shared interface (Forgejo runs with `OFFLINE_MODE = true`; see `docs/operating.md`).
-`bin/services status` fails if `nerdctl` lists a network besides the stack's three.
+`bin/services status` fails if `nerdctl` lists a network besides these five: `bridge`, `forgejo_forge-front`,
+`forgejo_forge-internal`, `host` and `none`.
 
 The forge networks' subnets come from one definition in `lib/config.sh`: `FORGE_INTERNAL_NET` (`10.4.1.0/24`),
 `FORGE_FRONT_NET` (`10.4.2.0/24`) and `SERVICES_NETS` (`10.4.0.0/16`, nerdctl's pool). `compose.yaml` pins each
@@ -740,7 +792,12 @@ Container addresses are dynamic. nerdctl assigns each container its address from
 an address can change on any restart: Forgejo and Postgres have already swapped their forge-internal addresses. Nothing
 may depend on an address. Everything connects by name, and the checks and probes read addresses live, from
 `bin/services status`, or test whole subnets; no address is pinned anywhere, and the forge networks pin only their
-subnets.
+subnets. The V1 and V2 trials follow the same rule: D1 handed them the subnets only, and they read container
+addresses live.
+
+Runner labels are registered as names only (`debian`, not `debian:docker://...`). The runner's config keeps the
+full `name:docker://image` mapping, and `up` and `status` check the labels the forge stores. The details are in
+[The runner and its job runtime](#the-runner-and-its-job-runtime).
 
 The `forward` chain also keeps the stack's internal container network (`forgejo_forge-internal`, Forgejo and
 Postgres only, `10.4.1.0/24`, defined once as `FORGE_INTERNAL_NET`) to itself: a new connection from it to any
@@ -780,6 +837,11 @@ back to the Mac; `bin/services up` brings it back with its data.
 `vrg-container-run -- vrg-validate` runs every `tests/check-*.sh` through `scripts/bin/validate-custom`. The
 checks run in a Linux container, with BSD-only stubs of `stat`, `shasum`, `readlink`, `realpath` and `sed` first on
 `PATH` (`tests/lib/macos-stubs.sh`), so a GNU-only call in the CLI fails a check instead of failing on the Mac.
+
+The gate's markdown lint covers `README.md` only, of this repository's prose. `docs/operating.md` and
+`docs/decisions/` are outside its scope: the scope is set by vergil-tooling's `vrg-validate`, not by this
+repository, and it is not configurable here. `vrg-validate --markdown` reports those files as skipped. They are
+kept to the same wrapping and style by hand.
 
 ## License
 
