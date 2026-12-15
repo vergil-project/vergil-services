@@ -86,8 +86,9 @@ snapshot and, only when that passes, retention.
 
 The VM is stopped only for the stop, the copy and the manifest. The step-3 run on 2026-12-14, before this change,
 took 35 m 43 s, and the forge was down for about 19 minutes. The spike's estimate of about 280 seconds did not hold
-on the live Mac. The downtime after this change is not yet measured. The next live backup's `downtime` line in
-`backup.log` gives it, as described under the snapshot table below.
+on the live Mac. Since #69 the copy reads and writes only the allocated extents. One live backup after that change,
+on 2026-12-15, took 18 s in total, with 16 s of downtime. That is one measurement, not a guarantee: each run's
+`downtime` line in `backup.log` gives that run's figure, as described under the snapshot table below.
 
 A snapshot that fails any check is deleted by the backup that made it, and the command exits 1: a VM that
 did not stay stopped, a copy whose hash differs, or a copy over the size bound (1.10 times the source's
@@ -124,7 +125,7 @@ again records `restart failed <time>` in the snapshot's `status`. A failed verif
 start again. A copy that is discarded after a failed restart logs its failure outcome with `; the VM did not
 restart` appended, since the snapshot is deleted. A failed run never ends in `ok`. When `backup.log` cannot be
 written, the run still restarts the VM and finishes the snapshot, but it prints an error naming the log, prints
-no `ok`, and exits 1: it has no durable record. The `downtime` line is the figure to read after the next live backup.
+no `ok`, and exits 1: it has no durable record. The `downtime` line is the figure for that run.
 
 `bin/services status` shows the newest verified snapshot and its age, and when a restore test last passed.
 When that snapshot's `status` holds `restart failed`, it also prints `last backup: verified, but the VM did
@@ -147,14 +148,16 @@ snapshot the owner no longer wants is deleted by hand.
 
 Each snapshot holds the instance secrets, which is why the set is bounded. The bound covers the copies on
 the Mac only. Time Machine backs the snapshot directory up and keeps its own history of it, so a snapshot
-that retention deleted can still sit in Time Machine's history. Two controls cover that:
+that retention deleted can still sit in Time Machine's history. The controls for those older copies are:
 
 - The Time Machine destination must be encrypted. The CLI can only warn, from the last known state macOS
   reports; the owner's attestation at D1 is the control.
-- Rotating the instance secrets is the control for older copies. No command regenerates them (they are made
-  once, on the first `bootstrap`), so a rotation is a deliberate manual step on the data disk with the VM
-  stopped, followed by [rotate-agent-token](#after-a-restore-or-a-manual-data-reset). Read Forgejo's
-  documentation for what each secret protects before changing one.
+- The bound on the snapshots, as above, which limits how many copies exist.
+
+No command rotates the instance secrets, and this repository has no tested procedure for doing so. The secrets
+are made once, on the first `bootstrap`. Changing one by hand on the data disk is not supported here, so it is not
+a control for older copies. [rotate-agent-token](#after-a-restore-or-a-manual-data-reset) rotates the agent token
+only, and that is the only rotation the CLI offers.
 
 ## Restore
 
@@ -196,7 +199,8 @@ Lima's own command.
 
 Their output goes to `backup.log` in the snapshot directory. The daily backup stops the VM for the copy, so Forgejo
 is unreachable for the `downtime` the run logs each day (the step-3 run before #69 took 35 m 43 s in total, and the
-forge was down for about 19 minutes; the post-#69 figure is not yet measured); the weekly restore test does not stop
+forge was down for about 19 minutes; since #69, one live backup on 2026-12-15 took 18 s with 16 s of downtime, one
+measurement); the weekly restore test does not stop
 the live VM. A Mac that is asleep at a scheduled time runs the job at its next wake. A scheduled backup that
 finds the lifecycle lock held (an `up`, `rebuild` or `upgrade` is running, say) skips at once and writes a
 `skipped: lifecycle lock held by ...` line to `backup.log`; `bin/services status` shows the newest one, so
@@ -246,17 +250,18 @@ the change; only this command does.
 
 ## Erasing the data disk
 
-Erasing the data disk is a manual step and never a command: the CLI has no reset, erase or disk-delete
-command, and the template never lets Lima format the disk. With the VM stopped, the owner runs Lima's own
+Erasing the data disk is a manual step and never a command: the CLI has no reset or erase command for it, and the
+template never lets Lima format the disk. The only `limactl disk delete` the CLI runs is the restore test's, on its
+own throwaway disk. With the VM stopped, the owner runs Lima's own
 command by hand (see [Starting over](../README.md#starting-over)). It destroys the disk's data and its
 secrets, so take a verified snapshot first, and remember that Time Machine may hold older copies.
 
 ## Growing the disk
 
 Growing is deliberate and run by hand, with the VM stopped. See
-[Growing the data disk](../README.md#growing-the-data-disk). Take a snapshot first, and expect it to
-verify at the new size: hashing reads the full logical size, so the VM stays stopped longer as the disk
-grows.
+[Growing the data disk](../README.md#growing-the-data-disk). Take a snapshot first. The copy and its hash read only
+the allocated extents, so growing the disk does not by itself lengthen the time the VM stays stopped: that time
+follows the data on the disk, not its logical size. Expect the snapshot to verify at the new size.
 
 ## The patch routine
 
@@ -600,8 +605,9 @@ VM there. V1 (vergil-project/vergil-services#8) tests that once an agent VM has 
 
 ### Checking the internal network live
 
-The internal-network part of the script above is this check. After a rebuild, the services host session runs the
-whole script on the Mac, not only this part, and expects these results from the internal network:
+This section lists the expected results of the internal-network part of the script above, and of its bridge and
+listener parts, which are not repeated under their own headings. After a rebuild, the services host session runs
+the whole script on the Mac, not only this part, and expects these results:
 
 - the subnet: `ok:` for `the internal network is 10.4.1.0/24`;
 - the rule shapes: the `ok:` lines for the `input` and `forward` rules under `== the services ruleset`, including
@@ -612,19 +618,26 @@ whole script on the Mac, not only this part, and expects these results from the 
 - the rule shapes also include the forward drop of new outbound connections from the forge networks
   (`ip saddr @svc_nets oifname`), which the internet probe from forge-front exercises;
 - the counters: `ok:` for the forward drop into the internal network and for the forward drop of the forge networks'
-  outbound connections, each with a packet count above 0, and the database still reporting `pass` after the probes.
+  outbound connections, each with a packet count above 0, and the database still reporting `pass` after the probes;
+- the bridges part: `ok: control: a container on forge-front reaches forgejo:3300`; `ok: blocked, timed out
+  (exit 124)` for the internet probe from forge-front and for the four probes of the VM itself (from forge-front
+  and from the default bridge, on the bridge gateway and the shared address); and `ok: input: the drop for every
+  bridge has N packets counted`, with N above 0;
+- the listeners part: `ok: every TCP listener is an expected one`, and `ok: SSH listens`.
 
-The six probes from the internal network reach the Lima DNS and gateway (`192.168.104.2:53`), `host.lima.internal`
+The six probes from the internal network target the Lima DNS and gateway (`192.168.104.2:53`), `host.lima.internal`
 on port 22, a public address (`1.1.1.1:443`), the VM itself on its shared address (ports 22 and 3300) and the
 internal bridge gateway (`10.4.1.1:22`). Each must time out.
 
 ### Checking the container networks live
 
 `bin/services status` exits 1 and names any network `nerdctl` lists besides `bridge`, `forgejo_forge-front`,
-`forgejo_forge-internal`, `host` and `none`. The template removes the podman package's default root network config, which the
-rootless job runtime does not use, and `forward` ends in a default drop of every new connection arriving on the
-shared interface, after the forge port's DNAT exception. After a rebuild, the services host session runs this
-on the Mac; it is also part of the after-restart check above.
+`forgejo_forge-internal`, `host` and `none`. The template removes the podman package's default root network
+config, which the rootless job runtime does not use, and `forward` ends in a default drop of every new connection
+arriving on the shared interface, after the forge port's DNAT exception. After a rebuild, the services host
+session runs this on the Mac; it is also part of the after-restart check above. The probes from the container
+bridges to the VM itself are in that script, under `== the other container bridges`, and their expected results
+are listed under [Checking the internal network live](#checking-the-internal-network-live).
 
 ```sh
 VM=services

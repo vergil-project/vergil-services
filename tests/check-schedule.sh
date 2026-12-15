@@ -211,7 +211,7 @@ t_expect_test "the README says a Mac asleep at the scheduled time runs the job a
 t_expect_test "docs/operating.md documents bin/services restore-test" -n "$(grep -F 'bin/services restore-test' "${T_ROOT}/docs/operating.md")"
 t_expect_test "docs/operating.md documents bin/services schedule install" -n "$(grep -F 'bin/services schedule install' "${T_ROOT}/docs/operating.md")"
 t_expect_test "docs/operating.md records the step-3 run's 35 m 43 s, before the sparse copy (#69)" -n "$(grep -F '35 m 43 s' "${T_ROOT}/docs/operating.md")"
-t_expect_test "docs/operating.md says the downtime after #69 is not yet measured" -n "$(grep -F 'not yet measured' "${T_ROOT}/docs/operating.md")"
+t_expect_test "docs/operating.md records the live backup after #69 at 18 s with 16 s of downtime" -n "$(grep -F '18 s in total, with 16 s of downtime' "${T_ROOT}/docs/operating.md")"
 t_expect_eq "$(grep -cE 'VM for about 280|about 280 seconds at 256 GiB' "${T_ROOT}/docs/operating.md" "${T_ROOT}/README.md" | awk -F: '{ n += $2 } END { print n + 0 }')" "0" "neither docs/operating.md nor the README still claims the 280-second downtime"
 t_expect_test "docs/operating.md says the schedule is a per-user launchd agent" -n "$(grep -F 'per-user launchd agent' "${T_ROOT}/docs/operating.md")"
 t_expect_test "docs/operating.md says schedule install refuses to run as root" -n "$(grep -F 'refuses to run as root' "${T_ROOT}/docs/operating.md")"
