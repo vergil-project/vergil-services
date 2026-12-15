@@ -174,7 +174,7 @@ with no shared network and no port forwarded to the Mac. Inside it, the test che
 modes, that Postgres opens Forgejo's database and that Forgejo's `/api/healthz` passes on the VM's own loopback,
 read as `status` reads it (with no sign-in). It then
 deletes the throwaway VM and disk, whatever the outcome, and records `restore-test passed <time>` or
-`restore-test failed <time>` in the snapshot's `status` file. It does not need the live VM stopped.
+`restore-test failed <time>` in the snapshot's `status` file. It does not need the live VM stopped. The result is also appended to `backup.log`; a restore test whose result cannot be logged prints an error naming that log, prints no pass, and exits 1, while `status` still records the real result.
 
 The throwaway VM's packet filter accepts Lima's SSH from the user-mode network's subnet (`192.168.5.0/24`), not from user-v2's gateway as the live VM's does; nothing else about its ruleset changes.
 
