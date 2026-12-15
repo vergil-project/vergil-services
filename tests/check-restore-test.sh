@@ -507,6 +507,40 @@ t_expect_no_log "limactl" "...and touches no VM or disk"
 t_expect_test "...and leaves the lock held by the other command as it was" -d "${LOCKDIR}"
 rm -rf "${SNAPDIR}/backup.log" "${LOCKDIR}"
 
+# ===== a restore test whose result cannot be logged to backup.log exits 1, names the log, and never passes (#82) =====
+fresh
+mksnap "${SNAP}" "verified 2026-01-01T00:00:00Z"
+mkdir "${SNAPDIR}/backup.log"
+rt "${SNAP}"
+TVM="$(throwaway)"
+t_expect_rc 1 "a passing restore test whose backup.log cannot be written exits 1 (#82)"
+t_expect_out "${SNAPDIR}/backup.log" "...and names the log"
+t_expect_no_out "restore test passed" "...and prints no restore test passed line"
+t_expect_log "limactl delete ${TVM}" "...and deletes the throwaway VM"
+t_expect_log "limactl disk delete ${TVM}" "...and deletes the throwaway disk"
+t_expect_test "...the throwaway disk directory is gone" ! -e "${HOME}/.lima/_disks/${TVM}"
+t_expect_eq "$(grep -c "\"name\":\"${TVM}\"" "${RECS}")" "0" "...and the throwaway VM is gone from Lima's list"
+t_expect_eq "$(grep -c '^restore-test passed ' "${SNAPDIR}/${SNAP}/status")" "1" "...and the status still records restore-test passed once"
+
+fresh
+mksnap "${SNAP}" "verified 2026-01-01T00:00:00Z"
+touch "${T_STATE}/report_forward"
+mkdir "${SNAPDIR}/backup.log"
+rt "${SNAP}"
+TVM="$(throwaway)"
+t_expect_rc 1 "a failing restore test whose backup.log cannot be written exits 1 (#82)"
+t_expect_out "${SNAPDIR}/backup.log" "...and names the log"
+t_expect_out "restore test failed for snapshot ${SNAP}" "...and still prints restore test failed"
+t_expect_no_out "cannot record restore-test failed" "...and does not blame the status file"
+t_expect_no_out "restore test passed" "...and prints no pass"
+t_expect_log "limactl delete ${TVM}" "...and deletes the throwaway VM"
+t_expect_log "limactl disk delete ${TVM}" "...and deletes the throwaway disk"
+t_expect_test "...the throwaway disk directory is gone" ! -e "${HOME}/.lima/_disks/${TVM}"
+t_expect_eq "$(grep -c '^restore-test failed ' "${SNAPDIR}/${SNAP}/status")" "1" "...and the status still records restore-test failed"
+
+# A status file that cannot be written is not simple to stage with the stubs: cmd_verify writes
+# the same file before the run, so that refusal comes first. The status-failure message is covered by code review only.
+
 # ===== the scheduled flag is for the two scheduled commands only =====
 t_run "'${SVC}' up --scheduled"
 t_expect_rc 2 "--scheduled is refused on any other command"
