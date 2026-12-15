@@ -1,0 +1,89 @@
+# The services host: Forgejo and Postgres in a dedicated VM, with their data on a disk of its own.
+# Published for vergil-project/vergil-services#55.
+
+classes: {
+  host: {
+    style.fill: "#f4f1ea"
+  }
+  vm: {
+    style.fill: "#e6eef8"
+  }
+  containers: {
+    style.fill: "#eaf5ea"
+  }
+  forge: {
+    style.fill: "#fbeaea"
+  }
+  boundary: {
+    style.stroke: "#b03a2e"
+    style.stroke-dash: 4
+    style.fill: "#ffffff"
+  }
+}
+
+direction: right
+
+mac: Mac (macOS) {
+  class: host
+
+  you: Owner {shape: person}
+  loopback: "127.0.0.1:3300\nforge.home.arpa" {shape: oval}
+  launchd: "launchd agents\ndaily backup, weekly restore test"
+  services_cli: "bin/services\nup, down, backup, restore,\nrebuild, upgrade" {shape: step}
+
+  storage: Storage {
+    grid-columns: 1
+    disk: "Data disk\n(excluded from Time Machine)" {shape: cylinder}
+    snaps: "Snapshots\n(included in Time Machine)" {shape: cylinder}
+  }
+
+  agents: "Agent VMs\n(user-v2)" {
+    class: vm
+    agent: Agent {shape: hexagon}
+  }
+
+  services: "services VM (Lima vz, user-v2, 192.168.104.1)" {
+    class: vm
+
+    fw: "services_fw ruleset (loaded at boot, before containerd)\nshared interface: default drop, except the forge port's DNAT\ncontainer bridges: no route to the VM's own services\njob_out: jobs reach the forge and the internet only" {class: boundary}
+
+    stack: "containerd (rootful) compose stack" {
+      class: containers
+      front: "forge-front" {
+        forgejo: Forgejo {class: forge}
+      }
+      internal: "forge-internal\n(kept to itself)" {
+        postgres: Postgres {shape: cylinder}
+      }
+    }
+
+    runner: "forgejo-runner\n(systemd, uid 2000)" {
+      jobs: "Jobs\n(rootless Podman)" {class: containers}
+    }
+
+    data: "/srv/services\n(the data disk, ext4)\nforgejo/: uid 1000, postgres/: uid 999, mode 0700" {shape: cylinder}
+
+    stack.front.forgejo -> stack.internal.postgres: "database, over forge-internal\n(Forgejo is on both networks)"
+    stack.front.forgejo -> data: repos, config
+    stack.internal.postgres -> data: database files
+    runner -> stack.front.forgejo: "polls for jobs\n(forge port, by name)"
+  }
+
+  you -> services_cli
+  services_cli -> services: starts, stops, rebuilds
+  launchd -> services_cli: runs on a schedule
+  you -> loopback: browser, git
+  loopback -> services.stack.front.forgejo: "port forward\n(the one way in from the Mac)"
+  agents.agent -> services.stack.front.forgejo: "forge.home.arpa:3300\n(resolves to 192.168.104.1; the forge port only)"
+  storage.disk -> services.data: attached {style.stroke-dash: 3}
+  services_cli -> storage.snaps: "backup: copy the disk's data"
+  storage.snaps -> storage.disk: "restore: into a new disk"
+}
+
+internet: Internet {class: host}
+
+mac.services.runner.jobs -> internet: "jobs: DNS through the VM's stub,\nthe forge and the internet only"
+mac.services.stack.front.forgejo -> internet: "no egress (offline by decision)" {
+  style.stroke: "#b03a2e"
+  style.stroke-dash: 4
+}
