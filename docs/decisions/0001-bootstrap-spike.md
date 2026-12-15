@@ -177,10 +177,17 @@ database password) and by `openssl rand -hex 20` (the runner secret), and are ne
    on Lima's derivation or on which Mac runs it (ruling 8). The address rests on that MAC and on
    `leases.json`. If `leases.json` is lost, the first VM to start gets .1, so the services VM must
    start first after such a loss.
+   Note, 2026-12-15: the pinned MAC in this item is not applied under `user-v2`, and the template no longer pins
+   a MAC (vergil-services#24). See the note under the Summary table.
 5. The Mac reboot trial is deferred to a planned restart, in D1 or V3 (ruling 9).
 6. Whether `user-v2` counts as a path to another Mac is left to the follow-on move,
    vergil-project/.github#2060: `user-v2` is local to one Mac, and a second Mac's services would be
    reached through its NAT (the trial, open question 4).
+
+Note, 2026-12-15: plan step 2 of vergil-services#7 (install any root-installed helper the record names) was
+replaced by plan PR vergil-project/.github#2090, because the network is `user-v2` and needs no root-installed
+helper. The plan's own evolution log lives in the vergil-project/.github epic, which this repository cannot edit,
+so this note stands in this record.
 
 **What the trial did not establish.**
 
@@ -203,6 +210,9 @@ networks:
 The services template adds the pinned MAC to its entry, for the value task 2 picks (a
 locally administered unicast address, `macAddress:` in the `networks` entry). `SERVICES_ADDRESS`
 default: `192.168.104.1`. The address does not depend on the Mac once the MAC is pinned (ruling 8).
+
+Note, 2026-12-15: the pinned MAC described above is not applied under `user-v2`, and the template no longer pins a
+MAC (vergil-services#24). See the note under the Summary table.
 
 ## RESOLUTION
 
@@ -370,6 +380,10 @@ Restart=on-failure
   this replaces. `nftables.service` runs before `network-pre.target`. The ruleset was not loaded
   after the forced stop of `DATA_DISK`, because the boot load was not installed yet; it was enabled
   afterwards.
+  Note, 2026-12-15: the boot load is not by `nftables.service`. The template's own `services-firewall.service`
+  loads the ruleset (`nft -f /etc/services.nft`, replacing only `table inet services_fw`), ordered before
+  `network-pre.target` and `containerd`; Ubuntu's `nftables.service` is masked (#33). See
+  [How the ruleset is loaded at boot](../operating.md#how-the-ruleset-is-loaded-at-boot).
 - **Lima's management path**: SSH arrives on `eth0` from 192.168.104.2, the `user-v2` gateway, as
   `ss` shows. SSH over vsock reported "not running, using usernet forwarder". `limactl shell` kept
   working with the ruleset loaded.
@@ -405,6 +419,11 @@ dropped for that uid.
 come in on `eth0` into the container subnet and would be dropped. Forgejo runs with
 `OFFLINE_MODE=true`. Task 2's template check and V1 are where this surfaces; a service that needs
 outbound access is a new decision, not a loosened rule.
+
+Note, 2026-12-15: the ruleset is not loaded at boot by `nftables.service`. The template's own
+`services-firewall.service` loads it (`nft -f /etc/services.nft`, replacing only `table inet services_fw`), ordered
+before `network-pre.target` and `containerd`. Ubuntu's `nftables.service` is masked (#33). See
+[How the ruleset is loaded at boot](../operating.md#how-the-ruleset-is-loaded-at-boot).
 
 **Configuration later tasks copy.** `/etc/services.nft`, loaded at boot by `nftables.service`
 (with `/etc/nftables.conf` containing `include "/etc/services.nft"`):
@@ -664,6 +683,13 @@ nerdctl exec <forgejo> forgejo admin user generate-access-token -u <throwaway> -
 nerdctl exec <forgejo> forgejo admin user delete --username <throwaway>   # on every exit
 ```
 
+Note, 2026-12-15: the forge's Mermaid source limit, `[markup] MERMAID_MAX_SOURCE_CHARACTERS`, is set to 100000 in
+`app.ini` for the fleet's generated task graphs (epic vergil-project/.github#2053; the default is 5000). The
+Mermaid library has its own text-size limit, about 50000 characters, which the setting does not raise. At V1 (host
+check 4), a 21705-character source rendered and an 87000-character one failed with
+`Maximum text size in diagram exceeded`. So a source over about 50000 characters will not render on this forge,
+whatever the setting says.
+
 ## FOOTPRINT
 
 **Trials** (the trial, `FOOTPRINT`), on the `spike-svc` VM (4 CPUs, 8 GiB) with Forgejo, Postgres
@@ -885,12 +911,16 @@ forge down for about 19 minutes, against the 280 s estimated above. The copy and
 source's hash, and the manifest; the copy's hash, verify and prune run after the restart. The size bound, the sparse copy and the restore by
 `limactl disk import` stand as recorded above. The downtime after #69 is not yet measured.
 
+Note, 2026-12-15: the live backup after #69 took 18 s in total, with 16 s of downtime. That is one measurement, not a
+guarantee; each run's `downtime` line in `backup.log` gives its own figure. The sentence above is the position at
+#69 and is kept as written.
+
 ## Not established, and where each is settled
 
 | Item | Settled in |
 |---|---|
 | The Mac reboot trial (the address after a restart) | A planned restart, in D1 or V3 (ruling 9) |
-| The pinned `macAddress:` with `user-v2` | Task 2's template check, and D1's first start |
+| The pinned `macAddress:` with `user-v2` | Task 2's template check, and D1's first start. Note, 2026-12-15: not applied under `user-v2`; the template no longer pins a MAC (vergil-services#24), see the note under the Summary table |
 | Whether `user-v2` counts as a path to another Mac | The follow-on move, vergil-project/.github#2060 |
 | The services VM at 2 CPUs, 4 GiB and 20 GiB | Task 2's first start, and D1 |
 | Service containers' outbound connections under the ruleset | Task 2's check and V1 |
