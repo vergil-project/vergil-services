@@ -28,6 +28,8 @@ done
 SVC="${T_ROOT}/bin/services"
 RUNNER_LIBS="${T_LIBS}; source '${T_ROOT}/lib/forgejo.sh'; source '${T_ROOT}/lib/runner.sh'"
 VM="${T_VM}"
+PIN_DEBIAN="$(sed -n 's/^JOB_IMAGE_DEBIAN=//p' "${T_ROOT}/services/forgejo/versions.env")"
+PIN_NODE="$(sed -n 's/^JOB_IMAGE_NODE=//p' "${T_ROOT}/services/forgejo/versions.env")"
 SECRET_FILE="${VM}/srv/services/forgejo/secrets/runner_secret"
 SECRET="0123456789abcdef0123456789abcdef01234567"
 UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
@@ -74,6 +76,44 @@ t_expect_eq "$(printf '%s\n' "${T_OUT}" | yq -r '.container.options')" "--add-ho
 t_write_config "FORGE_PORT=3300"
 t_run "${RUNNER_LIBS}; runner_render_config not-a-uuid"
 t_expect_rc 1 "a value that is not a UUID is refused"
+
+# --- the job images: pinned by digest, loaded from versions.env, the labels built from the pins ---
+t_expect_eq "$(printf '%s\n' "${PIN_DEBIAN}" | grep -cE '^docker\.io/library/debian:bookworm-[0-9]{8}@sha256:[0-9a-f]{64}$')" "1" "JOB_IMAGE_DEBIAN is a dated bookworm tag with its digest"
+t_expect_eq "$(printf '%s\n' "${PIN_NODE}" | grep -cE '^docker\.io/library/node:22\.[0-9]+\.[0-9]+-bookworm@sha256:[0-9a-f]{64}$')" "1" "JOB_IMAGE_NODE is a Node 22 bookworm tag with its digest"
+t_run "${RUNNER_LIBS}; forgejo_versions_load && printf '%s\n%s\n' \"\${JOB_IMAGE_DEBIAN}\" \"\${JOB_IMAGE_NODE}\""
+t_expect_rc 0 "forgejo_versions_load accepts and sets JOB_IMAGE_DEBIAN and JOB_IMAGE_NODE"
+t_expect_eq "${T_OUT}" "${PIN_DEBIAN}"$'\n'"${PIN_NODE}" "forgejo_versions_load sets both job images from versions.env"
+mkdir -p "${T_TMP}/pins/services/forgejo"
+mkpins() {  # <sed expression>: a versions.env copy altered by the expression, in a stand-in SERVICES_ROOT
+  sed "$1" "${T_ROOT}/services/forgejo/versions.env" >"${T_TMP}/pins/services/forgejo/versions.env"
+}
+pins_run() { t_run "${RUNNER_LIBS}; SERVICES_ROOT='${T_TMP}/pins' forgejo_versions_load"; }
+mkpins 's/^\(JOB_IMAGE_DEBIAN=.*\)@sha256:[0-9a-f]*$/\1/'
+pins_run
+t_expect_rc 1 "a JOB_IMAGE_DEBIAN that is a tag alone is refused"
+t_expect_out "JOB_IMAGE_DEBIAN must be <image>:<tag>@sha256:<digest>" "the refusal names the key and the pin rule"
+mkpins 's/^\(JOB_IMAGE_NODE=.*\)@sha256:[0-9a-f]*$/\1/'
+pins_run
+t_expect_rc 1 "a JOB_IMAGE_NODE that is a tag alone is refused"
+t_expect_out "JOB_IMAGE_NODE must be <image>:<tag>@sha256:<digest>" "the refusal names the key and the pin rule"
+mkpins '/^JOB_IMAGE_NODE=/d'
+pins_run
+t_expect_rc 1 "a versions.env without JOB_IMAGE_NODE is refused"
+t_expect_out "JOB_IMAGE_NODE" "the refusal names the missing pin"
+mkpins '/^JOB_IMAGE_DEBIAN=/d'
+pins_run
+t_expect_rc 1 "a versions.env without JOB_IMAGE_DEBIAN is refused"
+t_expect_out "JOB_IMAGE_DEBIAN" "the refusal names the missing pin"
+mkpins '$a\
+OTHER_IMAGE=docker.io/library/debian:bookworm@sha256:0000000000000000000000000000000000000000000000000000000000000000'
+pins_run
+t_expect_rc 1 "an unknown key is still refused"
+t_expect_out "unknown key 'OTHER_IMAGE'" "the refusal names the unknown key"
+t_run "${RUNNER_LIBS}; forgejo_versions_load && runner_label_names"
+t_expect_eq "${T_OUT}" "debian,node" "runner_label_names, run after the pins are loaded, yields debian,node"
+t_run "${RUNNER_LIBS}; forgejo_versions_load && runner_render_config ${UUID_IN} | yq -r '.runner.labels | length'"
+t_expect_eq "${T_OUT}" "2" "the rendered runner.labels is a two-element array"
+t_expect_eq "$(grep -c 'library/debian' "${LIB}")" "0" "lib/runner.sh names no job image: versions.env is the one place"
 
 # --- the unit ---
 t_expect_eq "$(grep -c '^User=runner$' "${UNIT}")" "1" "the unit runs as runner"
@@ -157,15 +197,16 @@ t_run "${RUNNER_LIBS}; runner_register"
 t_expect_rc 0 "runner_register succeeds"
 if [[ "${T_OUT}" =~ ${UUID_RE} ]]; then t_pass "runner_register prints the runner's UUID"; else t_fail "runner_register prints the runner's UUID" "${T_OUT}"; fi
 FIRST="${T_OUT}"
-t_expect_log "nerdctl exec -i forgejo forgejo forgejo-cli actions register --name=services-runner --labels=debian --secret-stdin=stdin" "the registration is the fixed command: value flags in = form, the fixed name and the label names only"
+t_expect_log "nerdctl exec -i forgejo forgejo forgejo-cli actions register --name=services-runner --labels=debian,node --secret-stdin=stdin" "the registration is the fixed command: value flags in = form, the fixed name and the label names only"
 t_expect_no_log "--labels=debian:docker://" "the registration never gets the image form of the label: the runner declares names only"
 t_expect_eq "$(cat "${T_STATE}/runner_name" 2>/dev/null)" "services-runner" "the forge stores the runner under RUNNER_NAME after the registration"
-t_expect_eq "$(cat "${T_STATE}/runner_labels" 2>/dev/null)" "debian" "the forge stores the runner's labels as the declared names"
+t_expect_eq "$(cat "${T_STATE}/runner_labels" 2>/dev/null)" "debian,node" "the forge stores the runner's labels as the declared names"
 t_run "${RUNNER_LIBS}; runner_render_config ${FIRST}"
 t_expect_rc 0 "runner_render_config renders the config"
-t_expect_eq "$(printf '%s\n' "${T_OUT}" | yq -r '.runner.labels[0]')" "debian:docker://docker.io/library/debian:bookworm" "the rendered config keeps the full name:docker://image mapping"
+t_expect_eq "$(printf '%s\n' "${T_OUT}" | yq -r '.runner.labels[0]')" "debian:docker://${PIN_DEBIAN}" "the rendered config maps debian to the pinned JOB_IMAGE_DEBIAN"
+t_expect_eq "$(printf '%s\n' "${T_OUT}" | yq -r '.runner.labels[1]')" "node:docker://${PIN_NODE}" "the rendered config maps node to the pinned JOB_IMAGE_NODE"
 t_run "${RUNNER_LIBS}; runner_label_names"
-t_expect_eq "${T_OUT}" "debian" "runner_label_names prints the declared name, cut at the first colon"
+t_expect_eq "${T_OUT}" "debian,node" "runner_label_names prints the declared names, cut at the first colon"
 t_run "${RUNNER_LIBS}; RUNNER_LABELS='debian:docker://a,alpine:host' runner_label_names"
 t_expect_eq "${T_OUT}" "debian,alpine" "runner_label_names comma-joins the names of several labels"
 # The cause of the mismatch: with --secret-stdin before --name, the parser takes --name as the value
@@ -268,23 +309,23 @@ t_expect_rc 0 "runner_register registers the runner for the labels check"
 : >"${T_LOG}"
 t_run "${RUNNER_LIBS}; runner_check_labels"
 t_expect_rc 0 "runner_check_labels passes when the forge stores [\"debian\"]"
-t_expect_out 'runner labels: ["debian"]' "runner_check_labels prints the labels it checked"
+t_expect_out 'runner labels: ["debian","node"]' "runner_check_labels prints the labels it checked"
 t_expect_log "nerdctl psql stdin: select agent_labels from action_runner order by id;" "runner_check_labels reads the agent_labels column of action_runner"
 printf '%s\n' '["debian:docker://docker.io/library/debian:bookworm"]' >"${T_STATE}/runner_label_rows"
 t_run "${RUNNER_LIBS}; runner_check_labels"
 t_expect_rc 1 "runner_check_labels fails when the forge stores the image form (the 2026-12-11 fault)"
-t_expect_out 'not ["debian"]' "the failure names the expected labels"
+t_expect_out 'not ["debian","node"]' "the failure names the expected labels"
 t_expect_out 'debian:docker://docker.io/library/debian:bookworm' "the failure names the labels the forge stores"
 : >"${T_STATE}/runner_label_rows"
 t_run "${RUNNER_LIBS}; runner_check_labels"
 t_expect_rc 1 "runner_check_labels fails when the table has no rows"
 t_expect_out "action_runner has no rows" "the failure says the table has no rows"
-t_expect_out 'labels must be ["debian"]' "the no-rows failure names the expected labels"
-printf '%s\n%s\n' '["debian"]' '["alpine"]' >"${T_STATE}/runner_label_rows"
+t_expect_out 'labels must be ["debian","node"]' "the no-rows failure names the expected labels"
+printf '%s\n%s\n' '["debian","node"]' '["alpine"]' >"${T_STATE}/runner_label_rows"
 t_run "${RUNNER_LIBS}; runner_check_labels"
 t_expect_rc 1 "runner_check_labels fails when the table has two rows"
-t_expect_out 'stores 2 runners (labels ["debian"], ["alpine"])' "the failure names both rows"
-printf '%s\n\n' '["debian"]' >"${T_STATE}/runner_label_rows"
+t_expect_out 'stores 2 runners (labels ["debian","node"], ["alpine"])' "the failure names both rows"
+printf '%s\n\n' '["debian","node"]' >"${T_STATE}/runner_label_rows"
 t_run "${RUNNER_LIBS}; runner_check_labels"
 t_expect_rc 1 "a blank second labels row is a second row, not an empty result"
 rm -f "${T_STATE}/runner_label_rows"
@@ -312,7 +353,8 @@ t_expect_test "the unit is installed" -f "${RUNIT}"
 t_expect_test "the runner binary is installed" -x "${VM}/usr/local/bin/forgejo-runner"
 t_expect_eq "$(yq -r '.server.connections.services.uuid' "${RCONF}")" "${FIRST}" "the installed config carries the registered UUID"
 t_expect_eq "$(grep -c "${SECRET}" "${RCONF}")" "0" "the installed config carries no secret"
-t_expect_eq "$(yq -r '.runner.labels[0]' "${RCONF}")" "debian:docker://docker.io/library/debian:bookworm" "the installed config keeps the full name:docker://image mapping"
+t_expect_eq "$(yq -r '.runner.labels[0]' "${RCONF}")" "debian:docker://${PIN_DEBIAN}" "the installed config keeps the full name:docker://image mapping, the digest included"
+t_expect_eq "$(yq -r '.runner.labels[1]' "${RCONF}")" "node:docker://${PIN_NODE}" "the installed config maps node to its pinned image"
 t_expect_eq "$(cmp -s "${UNIT}" "${RUNIT}" && echo same)" "same" "the installed unit is the committed unit"
 t_expect_log "chown root:runner ${VM}/etc/forgejo-runner/config.yaml" "the config is owned root:runner"
 t_expect_log "chmod 0640 ${VM}/etc/forgejo-runner/config.yaml" "the config is mode 0640"
@@ -345,12 +387,12 @@ t_expect_no_log "nerdctl create" "runner_up copies no binary when the stored nam
 rm -f "${T_STATE}/runner_rows"
 t_run "${RUNNER_LIBS}; runner_up"
 t_expect_rc 0 "runner_up passes once the forge stores services-runner"
-t_expect_out 'runner labels: ["debian"]' "runner_up prints the labels the forge stores"
+t_expect_out 'runner labels: ["debian","node"]' "runner_up prints the labels the forge stores"
 # stored labels other than the declared names fail runner_up after the install, naming both
 printf '%s\n' '["debian:docker://docker.io/library/debian:bookworm"]' >"${T_STATE}/runner_label_rows"
 t_run "${RUNNER_LIBS}; runner_up"
 t_expect_rc 1 "runner_up fails when the forge stores the image form of the labels"
-t_expect_out 'not ["debian"]' "runner_up names the expected labels"
+t_expect_out 'not ["debian","node"]' "runner_up names the expected labels"
 t_expect_out 'debian:docker://docker.io/library/debian:bookworm' "runner_up names the labels the forge stores"
 rm -f "${T_STATE}/runner_label_rows"
 t_run "${RUNNER_LIBS}; runner_up"
@@ -426,7 +468,7 @@ t_expect_eq "$(cat "${LIB}" "${FORGEJO_LIB}" | grep -cE 'printf .%s\\n.*>.*secre
 t_expect_eq "$(grep -cF "%\$'\\n'}" "${LIB}")" "1" "runner_register's script strips one trailing newline from the secret"
 t_expect_eq "$(grep -cF 'printf '"'"'%s'"'"' "${value}" | nerdctl' "${LIB}")" "1" "the secret goes to the register command with printf, no newline added"
 README="${T_ROOT}/README.md"
-for needle in "forgejo-runner.service" "services-runner" "--secret-stdin=stdin" "action_runner" "agent_labels" "RUNNER_IMAGE" "job_out" "rootless Podman" "host.lima.internal"; do
+for needle in "forgejo-runner.service" "services-runner" "--secret-stdin=stdin" "action_runner" "agent_labels" "RUNNER_IMAGE" "JOB_IMAGE_DEBIAN" "JOB_IMAGE_NODE" "job_out" "rootless Podman" "host.lima.internal"; do
   if grep -qF -- "${needle}" "${README}"; then t_pass "the README documents '${needle}'"; else t_fail "the README documents '${needle}'"; fi
 done
 t_expect_eq "$(grep -cF -- '--secret-stdin --name' "${README}")" "0" "the README shows no register command with a value flag left bare"

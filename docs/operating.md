@@ -70,9 +70,9 @@ template's pin does not apply there, so `bin/services` does not use that value. 
 When the VM runs and its data disk holds the stack, `bin/services status` also prints one state line per service: `service forgejo: running, database
 pass` (the container runs, and the health endpoint's database check passes), `service postgres: running`, `service runner: active
 (forgejo-runner.service)`, `runner name: services-runner` (the name the forge stores for the runner, read back from its `action_runner` table once
-Postgres runs), `runner labels: ["debian"]` (the labels the forge stores, read back from the same table's `agent_labels` column) and `hosts: forge.home.arpa
+Postgres runs), `runner labels: ["debian","node"]` (the labels the forge stores, read back from the same table's `agent_labels` column) and `hosts: forge.home.arpa
 resolves to 127.0.0.1`. A service that is down, a hosts check that fails, a stored runner name other than `services-runner`, or stored labels other than
-`["debian"]` makes `status` exit 1 and names it on stderr (for example `services: forgejo is not running`); a service that is down gets no `running` line.
+`["debian","node"]` makes `status` exit 1 and names it on stderr (for example `services: forgejo is not running`); a service that is down gets no `running` line.
 
 ## Backups
 

@@ -55,9 +55,9 @@ and the managed Python that `vrg-host` installs with `uv`.
 | Command | What it does |
 |---|---|
 | `bin/services bootstrap` | The first run on a data disk: creates and excludes the disk (or checks an existing one), starts the VM, formats and mounts the disk, generates the instance secrets and `app.ini` inside the VM and sets every owner and mode. It refuses a disk that carries a file system. See [Bootstrap](#bootstrap). |
-| `bin/services up` | Checks the data disk, starts the VM, checks its shared-network address, writes `~/.config/vergil/services-hosts` and `services-forge-origin`, checks the Mac's `/etc/hosts`, then checks the forge networks' live subnets against their defined ones (a mismatch stops it before the stack starts, see [The network](#the-network)), then starts the stack once its data exists, checks the forge's port, then registers the runner, checks the name the forge stores for it (it must be `services-runner`, or `up` stops before the runner starts), starts the runner and checks the labels the forge stores for it (they must be `["debian"]`, the names the runner declares, or `up` exits 1; see [The runner and its job runtime](#the-runner-and-its-job-runtime)). With no `forgejo/conf/app.ini` on the disk it starts the VM only and says `bootstrap` comes next. |
+| `bin/services up` | Checks the data disk, starts the VM, checks its shared-network address, writes `~/.config/vergil/services-hosts` and `services-forge-origin`, checks the Mac's `/etc/hosts`, then checks the forge networks' live subnets against their defined ones (a mismatch stops it before the stack starts, see [The network](#the-network)), then starts the stack once its data exists, checks the forge's port, then registers the runner, checks the name the forge stores for it (it must be `services-runner`, or `up` stops before the runner starts), starts the runner and checks the labels the forge stores for it (they must be `["debian","node"]`, the names the runner declares, or `up` exits 1; see [The runner and its job runtime](#the-runner-and-its-job-runtime)). With no `forgejo/conf/app.ini` on the disk it starts the VM only and says `bootstrap` comes next. |
 | `bin/services down` | Stops the runner, then the stack cleanly, so Postgres shuts down first, then the VM. |
-| `bin/services status` | Shows the VM, its address and the guest's `eth0` MAC (read in the VM), the data disk (name, size, use, Time Machine exclusion), the lifecycle lock, the forward and, once the stack runs, each container network's subnet and each container's address; a forge network on a subnet other than its defined one is wrong. Once the stack runs it also shows one state line each for Forgejo (running, database check `pass`), Postgres (running), the runner unit (`forgejo-runner.service` active), the runner's stored name (`runner name: services-runner`, read back from the forge's `action_runner` table once Postgres runs), the runner's stored labels (`runner labels: ["debian"]`, read back from the same table's `agent_labels` column) and the hosts line (`forge.home.arpa` resolves to `127.0.0.1`); a service that is down is named and makes it exit 1, and so does a stored runner name other than `services-runner` or stored labels other than `["debian"]`. It takes no lock and exits 1 when anything is wrong. |
+| `bin/services status` | Shows the VM, its address and the guest's `eth0` MAC (read in the VM), the data disk (name, size, use, Time Machine exclusion), the lifecycle lock, the forward and, once the stack runs, each container network's subnet and each container's address; a forge network on a subnet other than its defined one is wrong. Once the stack runs it also shows one state line each for Forgejo (running, database check `pass`), Postgres (running), the runner unit (`forgejo-runner.service` active), the runner's stored name (`runner name: services-runner`, read back from the forge's `action_runner` table once Postgres runs), the runner's stored labels (`runner labels: ["debian","node"]`, read back from the same table's `agent_labels` column) and the hosts line (`forge.home.arpa` resolves to `127.0.0.1`); a service that is down is named and makes it exit 1, and so does a stored runner name other than `services-runner` or stored labels other than `["debian","node"]`. It takes no lock and exits 1 when anything is wrong. |
 | `bin/services rebuild` | `down`, recreate the VM from its template with the active disk attached, then `up`. It never changes a disk's contents. |
 | `bin/services exclude-disk [<disk>]` | Excludes the data disk's directory from Time Machine (the active disk when none is named), then checks it. |
 | `bin/services backup [--pre-upgrade]` | A verified snapshot of the stopped data disk, then retention. A failed restart, prune or log append is reported as such and exits 1, never as `ok`. See [Snapshots, restore and upgrade](#snapshots-restore-and-upgrade). |
@@ -190,11 +190,18 @@ with its own socket and storage and no root, apart from the rootful containerd t
 The runner's version is `RUNNER_IMAGE` in `services/forgejo/versions.env`; `up` copies the binary out of that
 image into `/usr/local/bin/forgejo-runner` in the VM, once per image.
 
+**The job images.** The runner has two labels, `debian` and `node`, and each maps to a job image pinned in
+`services/forgejo/versions.env`: `JOB_IMAGE_DEBIAN` (a dated `bookworm` tag) and `JOB_IMAGE_NODE` (a Node 22 LTS
+`-bookworm` tag). Both follow the file's pin rule, `<image>:<tag>@sha256:<digest>`, never a tag alone: `forgejo_versions_load`
+refuses either as a tag alone, and requires both. `lib/runner.sh` builds `RUNNER_LABELS` from the loaded pins
+(`debian:docker://${JOB_IMAGE_DEBIAN},node:docker://${JOB_IMAGE_NODE}`), and the rendered `runner.labels` holds one array
+element per label. A new job image is a new line in `versions.env`, with its tag and digest read from the registry.
+
 **The fixed registration.** `up` runs `lib/runner.sh`'s `runner_register` every time, before it starts the
 runner. Both halves come from the one `runner_secret` on the data disk, so a rebuild or a restore gets the same
 runner:
 
-- The forge side: `forgejo forgejo-cli actions register --name=services-runner --labels=debian --secret-stdin=stdin`,
+- The forge side: `forgejo forgejo-cli actions register --name=services-runner --labels=debian,node --secret-stdin=stdin`,
   in the Forgejo container, with the secret file on stdin, so the secret is never in an argument and never
   reaches the Mac. It prints the runner's UUID, the same one on every run. Every value flag is written in
   `--flag=value` form, because urfave/cli gives a bare flag the next argument as its value: `--secret-stdin
@@ -216,10 +223,10 @@ fix is in the registration, not the docs: #60 passes `--name=services-runner` in
 `status` check the stored name. The name in these docs is `services-runner`, and it is unchanged.
 
 The stored labels are read back the same way, from the `agent_labels` column (`select agent_labels from action_runner
-order by id`), a JSON array of names such as `["debian"]`. `up` checks them after it has installed and started the
+order by id`), a JSON array of names such as `["debian","node"]`. `up` checks them after it has installed and started the
 runner, and exits 1 unless the table holds exactly one row and that row is exactly the array of the names in
-`RUNNER_LABELS`; `status` runs the same check and prints `runner labels: ["debian"]`. A stored `debian:docker://...`
-form, which no `runs-on: debian` job matches, is refused by name.
+`RUNNER_LABELS`; `status` runs the same check and prints `runner labels: ["debian","node"]`. A stored `debian:docker://...`
+form, which no `runs-on: debian` or `runs-on: node` job matches, is refused by name.
 
 No restart is needed after the registration. The registration and the runner's own declaration now write the same
 names, so the forge holds what the runner declares, and the runner's config keeps the full `name:docker://image`
@@ -258,7 +265,7 @@ job's own lookups.
 
 **What a workflow must do.** These are the facts a workflow works from, as the V1 and V2 trials recorded them.
 
-- The job image is `docker.io/library/debian:bookworm`, which has neither `curl` nor `git`. A workflow that calls
+- The `debian` job image has neither `curl` nor `git`. A workflow that calls
   the forge installs them first.
 - The forge requires sign-in: an unauthenticated `/api/v1/version` returns 403 (`REQUIRE_SIGNIN_VIEW`). A check
   by name from a job therefore uses the job token.
@@ -795,7 +802,7 @@ may depend on an address. Everything connects by name, and the checks and probes
 subnets. The V1 and V2 trials follow the same rule: D1 handed them the subnets only, and they read container
 addresses live.
 
-Runner labels are registered as names only (`debian`, not `debian:docker://...`). The runner's config keeps the
+Runner labels are registered as names only (`debian` and `node`, not `debian:docker://...`). The runner's config keeps the
 full `name:docker://image` mapping, and `up` and `status` check the labels the forge stores. The details are in
 [The runner and its job runtime](#the-runner-and-its-job-runtime).
 

@@ -133,7 +133,7 @@ t_vm_stub() {
 #                  the forge's psql query prints it, or services-runner when the file is absent
 #   runner_labels  the --labels value the last successful registration stored, verbatim (`[]` when
 #                  the registration gave no --labels); the forge's agent_labels query prints it as a
-#                  JSON array of the comma-separated values, or ["debian"] when the file is absent
+#                  JSON array of the comma-separated values, or ["debian","node"] when the file is absent
 #   runner_rows    present: the forge's psql query prints this file verbatim instead (empty: no rows)
 #   runner_label_rows  present: the forge's agent_labels query prints this file verbatim instead
 #   psql_fail      present: the forge's psql query exits 1
@@ -273,7 +273,7 @@ case "${1:-}" in
                 for l in "${labels[@]}"; do json="${json:+${json},}\"${l}\""; done
                 echo "[${json}]"
               fi
-            else echo '["debian"]'; fi
+            else echo '["debian","node"]'; fi
             ;;
           *)
             if [ -e "${T_STATE}/runner_rows" ]; then cat "${T_STATE}/runner_rows"

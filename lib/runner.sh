@@ -11,9 +11,10 @@
 # `output` and `job_out` chains of the ruleset in lima/services.yaml.
 
 RUNNER_NAME="services-runner"
-# The one place the runner's labels are written: the forge-side registration and the config's
-# runner.labels both read it.
-RUNNER_LABELS="debian:docker://docker.io/library/debian:bookworm"
+# RUNNER_LABELS: the one place the runner's labels are written (the forge-side registration and the
+# config's runner.labels both read it). Never a constant: runner_labels builds it from the pinned
+# job images, and forgejo_versions_load clears it, so the next use builds it from the new pins.
+RUNNER_LABELS=""
 RUNNER_UNIT="forgejo-runner.service"
 RUNNER_BIN="/usr/local/bin/forgejo-runner"
 RUNNER_CONFIG_DIR="/etc/forgejo-runner"
@@ -46,21 +47,33 @@ _runner_transient_re() {
   printf '%s\n' "${RUNNER_TRANSIENT_ERRORS[*]}"
 }
 
+# runner_labels: print RUNNER_LABELS, building it first from the pinned job images when it is empty:
+# `debian:docker://<JOB_IMAGE_DEBIAN>,node:docker://<JOB_IMAGE_NODE>`. The pins are loaded from
+# versions.env first when they are not loaded yet; a tag alone is refused there.
+runner_labels() {
+  if [ -z "${RUNNER_LABELS}" ]; then
+    if [ -z "${JOB_IMAGE_DEBIAN:-}" ] || [ -z "${JOB_IMAGE_NODE:-}" ]; then forgejo_versions_load || return 1; fi
+    RUNNER_LABELS="debian:docker://${JOB_IMAGE_DEBIAN},node:docker://${JOB_IMAGE_NODE}"
+  fi
+  printf '%s\n' "${RUNNER_LABELS}"
+}
+
 # runner_label_names: the label names RUNNER_LABELS declares, comma-joined: each entry cut at its
 # first ':', so `debian:docker://...` gives `debian`. The runner declares only the names when it
 # starts (forgejo-runner's daemon calls Declare with Names(), the part before the first ':'), so
 # the forge-side registration must store the same names, or the two writers disagree and the
 # forge stops matching jobs to the runner. The full image mapping stays in the runner's config.
 runner_label_names() {
-  local entry name out="" entries=()
+  local entry name out="" entries=() labels
+  labels="$(runner_labels)" || return 1
   local IFS=','
-  read -r -a entries <<<"${RUNNER_LABELS}"
+  read -r -a entries <<<"${labels}"
   for entry in "${entries[@]}"; do
     name="${entry%%:*}"
-    if [ -z "${name}" ]; then err "RUNNER_LABELS '${RUNNER_LABELS}' has an entry with no name"; return 1; fi
+    if [ -z "${name}" ]; then err "RUNNER_LABELS '${labels}' has an entry with no name"; return 1; fi
     out="${out:+${out},}${name}"
   done
-  if [ -z "${out}" ]; then err "RUNNER_LABELS '${RUNNER_LABELS}' names no label"; return 1; fi
+  if [ -z "${out}" ]; then err "RUNNER_LABELS '${labels}' names no label"; return 1; fi
   printf '%s\n' "${out}"
 }
 
@@ -137,14 +150,20 @@ VM_SCRIPT
 }
 
 # runner_render_config <uuid>: services/forgejo/runner/config.yaml with its placeholders
-# filled in from the configuration, the labels and the registration's UUID.
+# filled in from the configuration, the labels (one array element each) and the registration's UUID.
 runner_render_config() {
-  local uuid="$1" file content
+  local uuid="$1" file content labels entry elements="" entries=()
   file="$(_runner_dir)/config.yaml"
   [[ "${uuid}" =~ ${RUNNER_UUID_RE} ]] || { err "'${uuid}' is not a runner UUID"; return 1; }
   [ -f "${file}" ] || { err "${file} does not exist"; return 1; }
   content="$(cat "${file}")" || { err "cannot read ${file}"; return 1; }
-  content="${content//@@RUNNER_LABELS@@/${RUNNER_LABELS}}"
+  labels="$(runner_labels)" || return 1
+  case "${labels}" in
+    *\"* | *\\*) err "the runner labels hold a double quote or a backslash; no YAML array can be built from them"; return 1 ;;
+  esac
+  IFS="," read -r -a entries <<<"${labels}"
+  for entry in "${entries[@]}"; do elements="${elements:+${elements}, }\"${entry}\""; done
+  content="${content//\"@@RUNNER_LABELS@@\"/${elements}}"
   content="${content//@@SERVICES_ADDRESS@@/${SERVICES_ADDRESS}}"
   content="${content//@@FORGE_PORT@@/${FORGE_PORT}}"
   content="${content//@@RUNNER_UUID@@/${uuid}}"
