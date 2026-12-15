@@ -19,6 +19,7 @@ the `services` VM, its stack, runner and data disk, and the boundaries between t
 - [The schedule](#the-schedule)
 - [What a snapshot does not carry](#what-a-snapshot-does-not-carry)
 - [After a restore or a manual data reset](#after-a-restore-or-a-manual-data-reset)
+- [Orgs and visibility](#orgs-and-visibility)
 - [Changing the agents team's units](#changing-the-agents-teams-units)
 - [Erasing the data disk](#erasing-the-data-disk)
 - [Growing the disk](#growing-the-disk)
@@ -231,19 +232,41 @@ reset forge may not know the agent token the Mac holds, and the Mac's token file
 `setup-accounts` refuses on a mismatch and names this command. Rotation deletes every `agent-user` token
 first and then mints one.
 
+## Orgs and visibility
+
+Every organization and every repository on the forge is public inside the sealed instance; none is private.
+Sign-in is still required for every view. This replaces the private-org rule of epic
+[vergil-project/.github#1996](https://github.com/vergil-project/.github/issues/1996) section 5.1: the change is
+epic [vergil-project/.github#2172](https://github.com/vergil-project/.github/issues/2172) section 7.4. Only the
+fleet's accounts exist on the forge, so nothing beyond them is exposed. `home` stays the public scratch org for
+ad-hoc repositories Vergil does not manage; nothing managed lives there.
+
+No command assumes an org. Each takes it by `--org` and exits naming the flag when it is missing: `setup-accounts`
+and `update-agents-units` take `--org` once for each org they act on, and `protect-repo` takes one `--org` for the
+repository's org. To set up orgs, the owner runs:
+
+```sh
+bin/services setup-accounts --org vergil-project
+```
+
+The command creates each org public, or switches a private one to public, and gives it its `release` and `agents`
+teams. It then switches every private repository of each org to public, one line each, and reads each back. A rerun
+changes nothing it has already changed. An org with any other visibility is refused, naming it.
+
 ## Changing the agents team's units
 
 The units of the `agents` team are the constant `FORGE_AGENTS_UNITS` in `services/forgejo/setup-accounts.sh`.
 `bin/services setup-accounts` creates the team with those units. On a forge that already holds the team, setup
 only checks them, and it refuses a team whose units differ. So when that constant changes on a live forge, the
-owner runs this once, on the Mac, after the change is on the checkout:
+owner runs this once, on the Mac, after the change is on the checkout, with one `--org` for each org whose team
+holds the old units:
 
 ```sh
-bin/services update-agents-units
+bin/services update-agents-units --org vergil-project
 ```
 
-The command brings the existing team's units to the constant, through the run's throwaway administrator, and
-reads the team back. It is safe to re-run: when the units already match, it sends nothing and says so. It takes
+The command brings each named org's existing team's units to the constant, through the run's throwaway
+administrator, and reads each team back. It is safe to re-run: when the units already match, it sends nothing and says so. It takes
 the lifecycle lock, so it does not run while another command holds it. It changes no member, no repository and
 no `can_create_org_repo`, creates no account, and prints no password or token. `bin/services up` does not apply
 the change; only this command does.
