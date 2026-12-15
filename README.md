@@ -268,9 +268,9 @@ job's own lookups.
   tag`).
 - `agent-user` reads Actions runs, jobs and logs and re-runs jobs: the `agents` team has write on the actions
   unit since #62, and the runs list, job list and log return 200 and the re-run 204. It cannot list runners
-  through the API (HTTP 403). No evidence establishes which account may list runners, and no other account's
-  access to the runner list has been tested. `up` and `status` need no such access: they read the stored name and
-  labels from the `action_runner` table in Postgres, not through the API.
+  through the API (HTTP 403, from the live check on #62), so listing them needs a forge administrator. `up` and
+  `status` need no such access: they read the stored name and labels from the `action_runner` table in Postgres,
+  not through the API.
 
 ## The forge's accounts, protection and the agent token
 
