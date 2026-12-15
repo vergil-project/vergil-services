@@ -89,7 +89,8 @@ t_expect_eq "$(ini server START_SSH_SERVER)" "false" "[server] START_SSH_SERVER 
 t_expect_eq "$(ini server OFFLINE_MODE)" "true" "[server] OFFLINE_MODE is true"
 t_expect_eq "$(ini service DISABLE_REGISTRATION)" "true" "[service] DISABLE_REGISTRATION is true"
 t_expect_eq "$(ini service REQUIRE_SIGNIN_VIEW)" "true" "[service] REQUIRE_SIGNIN_VIEW is true"
-t_expect_eq "$(ini repository FORCE_PRIVATE)" "true" "[repository] FORCE_PRIVATE is true"
+t_expect_eq "$(ini repository FORCE_PRIVATE)" "false" "[repository] FORCE_PRIVATE is false: every repository is public inside the sealed instance (epic #2172 §7.4)"
+t_expect_eq "$(ini repository DEFAULT_PRIVATE)" "public" "[repository] DEFAULT_PRIVATE is public: a repository created later starts public"
 t_expect_eq "$(ini database DB_TYPE)" "postgres" "[database] DB_TYPE is postgres"
 t_expect_eq "$(ini database PASSWD)" "@@DB_PASSWD@@" "[database] PASSWD is the placeholder bootstrap fills from db_password"
 t_expect_eq "$(ini security INSTALL_LOCK)" "true" "[security] INSTALL_LOCK is true"
@@ -117,7 +118,7 @@ done
 # --- the README documents the task ---
 README="${T_ROOT}/README.md"
 for needle in "bin/services bootstrap" "already carries a file system" "limactl disk delete" \
-  "REQUIRE_SIGNIN_VIEW" "FORCE_PRIVATE" "local socket" "MERMAID_MAX_SOURCE_CHARACTERS" "1000:1000"; do
+  "REQUIRE_SIGNIN_VIEW" "DEFAULT_PRIVATE" "local socket" "MERMAID_MAX_SOURCE_CHARACTERS" "1000:1000"; do
   if grep -qF -- "${needle}" "${README}"; then t_pass "the README documents '${needle}'"; else t_fail "the README documents '${needle}'"; fi
 done
 

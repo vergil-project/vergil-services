@@ -2,8 +2,9 @@
 # services/forgejo/setup-accounts.sh - the forge's accounts, organization, teams, the agent's
 # limits and the agent's token (plan task 4; spec §3.2 and §5.3; the record's
 # FORGE_CAPABILITIES). A library: bin/services sources it, and it runs no code of its own.
-# Every account, team and organization name comes from config_load, never from a literal here.
-# Setup is idempotent: it creates nothing that exists. Every API call goes through forge_api,
+# Every account and team name comes from config_load, never from a literal here; each organization is
+# an input, named by --org (epic vergil-project/.github#2172 task 1a). Setup is idempotent: it creates
+# nothing that exists. Every API call goes through forge_api,
 # under the one throwaway administrator of the run (lib/forge_api.sh), which is deleted on every
 # exit.
 
@@ -37,22 +38,28 @@ FORGE_TEAM_ID=""
 # The agent token as the run holds it, in memory: the file's, or the one minted. Empty otherwise.
 FORGE_AGENT_TOKEN=""
 
-# setup_accounts_run: the whole setup, in order. The leftover sweep comes first: it deletes the
+# setup_accounts_run <org>...: the whole setup, in order. The leftover sweep comes first: it deletes the
 # earlier throwaway administrators when another administrator exists, and defers the last one.
 # forge-admin is then made by the server-side command, so a deferred leftover can be deleted once
-# it exists. Only then is the run's own throwaway administrator opened, for the API calls. Any
-# failure stops it; the throwaway is deleted on the way out whether it stops or ends.
+# it exists. Only then is the run's own throwaway administrator opened, for the API calls. Each org
+# is then set up in turn (its organization, its repositories' visibility, its teams); the agent's
+# limits, token and refusal probes are the run's, probed once for each org. Any failure stops it; the
+# throwaway is deleted on the way out whether it stops or ends.
 setup_accounts_run() {
+  local org
   forge_api_leftovers_remove || return 1
   _setup_admin_ensure || return 1
   forge_api_leftovers_delete_deferred || return 1
   forge_api_session || return 1
   _setup_users || return 1
-  _setup_org || return 1
-  _setup_teams || return 1
+  for org in "$@"; do
+    _setup_org "${org}" || return 1
+    _setup_org_repos "${org}" || return 1
+    _setup_teams "${org}" || return 1
+  done
   _setup_agent_limit || return 1
   _setup_agent_token || return 1
-  _setup_limit_checks || return 1
+  _setup_limit_checks "$@" || return 1
   FORGE_AGENT_TOKEN=""
   forge_api_end
 }
@@ -115,21 +122,103 @@ _setup_users() {
   _setup_user_ensure "${FORGE_AGENT_USER}" hide --must-change-password=false || return 1
 }
 
-# _setup_org: the organization, owned by the human account, private. An organization that exists
-# must already be private; setup does not change it.
+# _setup_org <org>: the organization, owned by the human account, public (epic vergil-project/.github#2172
+# section 7.4: every org is public inside the sealed instance). A missing one is created public. An
+# existing private one is switched to public, with its own line, and an existing public one is kept.
+# Any other visibility is refused, naming it. A created or switched organization is read back.
 _setup_org() {
-  local visibility
-  forge_api --ok 200,404 GET "/orgs/${FORGE_ORG}" >/dev/null || return 1
-  if [ "${FORGE_API_STATUS}" = 200 ]; then
-    visibility="$(printf '%s' "${FORGE_API_BODY}" | _forge_json_value visibility)" || return 1
-    [ "${visibility}" = private ] \
-      || { err "the organization ${FORGE_ORG} exists and is ${visibility}, not private; setup does not change it"; return 1; }
-    echo "the organization ${FORGE_ORG} exists"
+  local org="$1" visibility
+  forge_api --ok 200,404 GET "/orgs/${org}" >/dev/null || return 1
+  if [ "${FORGE_API_STATUS}" = 404 ]; then
+    forge_api --ok 201 POST "/admin/users/${FORGE_HUMAN_USER}/orgs" \
+      "$(printf '{"username":%s,"visibility":"public"}' "$(_json_str "${org}")")" >/dev/null || return 1
+    _setup_org_check "${org}" || return 1
+    echo "created the organization ${org}"
     return 0
   fi
-  forge_api --ok 201 POST "/admin/users/${FORGE_HUMAN_USER}/orgs" \
-    "$(printf '{"username":%s,"visibility":"private"}' "$(_json_str "${FORGE_ORG}")")" >/dev/null || return 1
-  echo "created the organization ${FORGE_ORG}"
+  visibility="$(printf '%s' "${FORGE_API_BODY}" | _forge_json_value visibility)" || return 1
+  case "${visibility}" in
+    public)
+      echo "the organization ${org} exists"
+      ;;
+    private)
+      forge_api --ok 200 PATCH "/orgs/${org}" '{"visibility":"public"}' >/dev/null || return 1
+      _setup_org_check "${org}" || return 1
+      echo "changed the organization ${org} from private to public"
+      ;;
+    *)
+      err "the organization ${org} is ${visibility}: setup switches a private organization to public and refuses any other visibility"
+      return 1
+      ;;
+  esac
+}
+
+# _setup_org_check <org>: read the organization back, and it must be public.
+_setup_org_check() {
+  local org="$1" visibility
+  forge_api --ok 200 GET "/orgs/${org}" >/dev/null || return 1
+  visibility="$(printf '%s' "${FORGE_API_BODY}" | _forge_json_value visibility)" || return 1
+  [ "${visibility}" = public ] \
+    || { err "the organization ${org} reads back as ${visibility}, not public"; return 1; }
+}
+
+# _setup_org_repo_list <org>: one line per repository of the organization, "<full name> <true|false>"
+# (its private flag). It pages through GET /orgs/<org>/repos fifty at a time, until an empty page. A
+# reply that is not a list, or an element with no full_name or no boolean private, is an error.
+_setup_org_repo_list() {
+  local org="$1" page=1 got all=""
+  while :; do
+    [ "${page}" -le 1000 ] || { err "the repositories of ${org} do not end after 1000 pages"; return 1; }
+    got="$(forge_api --ok 200 GET "/orgs/${org}/repos?limit=50&page=${page}")" || return 1
+    got="$(printf '%s' "${got}" | _forge_py '
+import json, sys
+data = json.load(sys.stdin)
+if not isinstance(data, list):
+    sys.exit("services: the forge replied with JSON that is not a list")
+for item in data:
+    if not isinstance(item, dict) or not isinstance(item.get("full_name"), str) or item["full_name"] == "":
+        sys.exit("services: the forge replied with a repository that has no full_name")
+    if not isinstance(item.get("private"), bool):
+        sys.exit("services: the forge replied with a repository that has no boolean private")
+    print(item["full_name"] + " " + ("true" if item["private"] else "false"))
+')" || return 1
+    [ -n "${got}" ] || break
+    all="${all:+${all}$'\n'}${got}"
+    page=$((page + 1))
+  done
+  [ -z "${all}" ] || printf '%s\n' "${all}"
+}
+
+# _setup_org_repos <org>: every repository of the organization that is private is switched to public,
+# one line each, and read back, so no repository of the organization is private afterwards. A
+# repository that is public is left alone, unnamed, and a rerun changes nothing.
+_setup_org_repos() {
+  local org="$1" list line name priv
+  local -a lines=()
+  list="$(_setup_org_repo_list "${org}")" || return 1
+  [ -z "${list}" ] || mapfile -t lines <<<"${list}"
+  for line in "${lines[@]}"; do
+    name="${line% *}"
+    priv="${line##* }"
+    [ "${priv}" = true ] || continue
+    forge_api --ok 200 PATCH "/repos/${name}" '{"private":false}' >/dev/null || return 1
+    forge_api --ok 200 GET "/repos/${name}" >/dev/null || return 1
+    priv="$(printf '%s' "${FORGE_API_BODY}" | _setup_repo_private)" || return 1
+    [ "${priv}" = false ] || { err "the repository ${name} reads back as private, not public"; return 1; }
+    echo "changed the repository ${name} from private to public"
+  done
+}
+
+# _setup_repo_private: on stdin, a repository object; print "true" or "false" for its private flag. A
+# reply with no boolean private is an error.
+_setup_repo_private() {
+  _forge_py '
+import json, sys
+data = json.load(sys.stdin)
+if not isinstance(data, dict) or not isinstance(data.get("private"), bool):
+    sys.exit("services: the forge replied with a repository that has no boolean private")
+print("true" if data["private"] else "false")
+'
 }
 
 # _setup_units_list: on stdin, a team's reply; print the names of its units, sorted, comma separated.
@@ -143,48 +232,48 @@ print(", ".join(sorted(data["units_map"])))
 '
 }
 
-# _setup_team <team> <units JSON> <can_create_org_repo true|false>: the team's id, in FORGE_TEAM_ID.
+# _setup_team <org> <team> <units JSON> <can_create_org_repo true|false>: the team's id, in FORGE_TEAM_ID.
 # The team is created, with write on every repository of the organization and the given units, when
 # it does not exist. Either way it is read back and compared with what setup asks. A difference is an
 # error naming the team and the fields, and the team is not changed.
 _setup_team() {
-  local team="$1" units="$2" can="$3" reply id expected fields list
+  local org="$1" team="$2" units="$3" can="$4" reply id expected fields list
   FORGE_TEAM_ID=""
-  reply="$(forge_api --ok 200 GET "/orgs/${FORGE_ORG}/teams")" || return 1
+  reply="$(forge_api --ok 200 GET "/orgs/${org}/teams")" || return 1
   id="$(printf '%s' "${reply}" | _forge_json_find name "${team}")" || return 1
   if [ -n "${id}" ]; then
-    echo "the team ${team} exists"
+    echo "the team ${team} exists in ${org}"
   else
-    reply="$(forge_api --ok 201 POST "/orgs/${FORGE_ORG}/teams" \
+    reply="$(forge_api --ok 201 POST "/orgs/${org}/teams" \
       "$(printf '{"name":%s,"permission":"write","includes_all_repositories":true,"can_create_org_repo":%s,"units_map":%s}' \
         "$(_json_str "${team}")" "${can}" "${units}")")" || return 1
     id="$(printf '%s' "${reply}" | _forge_json_value id)" || return 1
-    echo "created the team ${team}"
+    echo "created the team ${team} in ${org}"
   fi
   FORGE_TEAM_ID="${id}"
   expected="$(printf '{"permission":"write","includes_all_repositories":true,"can_create_org_repo":%s,"units_map":%s}' \
     "${can}" "${units}")"
   reply="$(forge_api --ok 200 GET "/teams/${id}")" || return 1
   if ! fields="$(printf '%s' "${reply}" | _forge_json_compare "${expected}")"; then
-    err "the team ${team} differs from what setup asks, in: ${fields//$'\n'/, }"
+    err "the team ${team} in ${org} differs from what setup asks, in: ${fields//$'\n'/, }"
     return 1
   fi
   list="$(printf '%s' "${reply}" | _setup_units_list)" || return 1
-  echo "the team ${team} holds write on the units ${list}"
+  echo "the team ${team} in ${org} holds write on the units ${list}"
 }
 
-# _setup_teams: the team FORGE_RELEASE_TEAM names holds the human account; the team FORGE_AGENTS_TEAM
+# _setup_teams <org>: the team FORGE_RELEASE_TEAM names holds the human account; the team FORGE_AGENTS_TEAM
 # names holds the agent account and may not create repositories. Each team is set up and read back,
 # each with the units its role needs (the constants above). Each membership is set, and no other account is added.
 _setup_teams() {
-  local release_id agents_id
-  _setup_team "${FORGE_RELEASE_TEAM}" "${FORGE_RELEASE_UNITS}" false || return 1
+  local org="$1" release_id agents_id
+  _setup_team "${org}" "${FORGE_RELEASE_TEAM}" "${FORGE_RELEASE_UNITS}" false || return 1
   release_id="${FORGE_TEAM_ID}"
-  _setup_team "${FORGE_AGENTS_TEAM}" "${FORGE_AGENTS_UNITS}" false || return 1
+  _setup_team "${org}" "${FORGE_AGENTS_TEAM}" "${FORGE_AGENTS_UNITS}" false || return 1
   agents_id="${FORGE_TEAM_ID}"
   forge_api --ok 204 PUT "/teams/${release_id}/members/${FORGE_HUMAN_USER}" >/dev/null || return 1
   forge_api --ok 204 PUT "/teams/${agents_id}/members/${FORGE_AGENT_USER}" >/dev/null || return 1
-  echo "the teams ${FORGE_RELEASE_TEAM} and ${FORGE_AGENTS_TEAM} hold their members"
+  echo "the teams ${FORGE_RELEASE_TEAM} and ${FORGE_AGENTS_TEAM} in ${org} hold their members"
 }
 
 # _setup_team_list <team id> <members|repos>: the team's members (their logins) or repositories (their
@@ -222,34 +311,42 @@ for item in data:
   fi
 }
 
-# setup_agents_units_update: bring an existing agents team's units to FORGE_AGENTS_UNITS, the one
-# change the owner makes on a live forge when the constant changes; setup-accounts refuses a team whose
-# units differ. It creates nothing: no account, token, organization or team, and it prints no password
-# or token. The run's throwaway administrator makes the calls and is deleted on every exit. The team
-# must exist and must already hold write, all repositories and no repository creation, else nothing is
-# sent. The PATCH carries the team's name and the full units_map only: PATCH /teams/{id} replaces the
-# units wholesale, and no other field is sent, so the members, the repositories and can_create_org_repo
-# are not touched. The team is read back, and its members and repositories must be the ones before.
-# A second run finds the units in place and sends nothing.
+# setup_agents_units_update <org>...: bring each org's existing agents team's units to FORGE_AGENTS_UNITS,
+# the one change the owner makes on a live forge when the constant changes; setup-accounts refuses a team
+# whose units differ. It creates nothing: no account, token, organization or team, and it prints no password
+# or token. The run's throwaway administrator makes the calls for every org and is deleted on every exit.
+# Each team must exist and must already hold write, all repositories and no repository creation, else
+# nothing is sent for it. The PATCH carries the team's name and the full units_map only: PATCH /teams/{id}
+# replaces the units wholesale, and no other field is sent, so the members, the repositories and
+# can_create_org_repo are not touched. The team is read back, and its members and repositories must be the
+# ones before. A second run finds the units in place and sends nothing.
 setup_agents_units_update() {
-  local team="${FORGE_AGENTS_TEAM}" reply id fixed expected fields list members repos after body
+  local org
+  forge_api_session || return 1
+  for org in "$@"; do
+    _setup_agents_units_one "${org}" || return 1
+  done
+  forge_api_end
+}
+
+# _setup_agents_units_one <org>: the update of one org's agents team, as setup_agents_units_update describes.
+_setup_agents_units_one() {
+  local org="$1" team="${FORGE_AGENTS_TEAM}" reply id fixed expected fields list members repos after body
   fixed='{"permission":"write","includes_all_repositories":true,"can_create_org_repo":false}'
   expected="$(printf '{"permission":"write","includes_all_repositories":true,"can_create_org_repo":false,"units_map":%s}' \
     "${FORGE_AGENTS_UNITS}")"
-  forge_api_session || return 1
-  reply="$(forge_api --ok 200 GET "/orgs/${FORGE_ORG}/teams")" || return 1
+  reply="$(forge_api --ok 200 GET "/orgs/${org}/teams")" || return 1
   id="$(printf '%s' "${reply}" | _forge_json_find name "${team}")" || return 1
-  [ -n "${id}" ] || { err "the team ${team} does not exist; run bin/services setup-accounts first"; return 1; }
+  [ -n "${id}" ] || { err "the team ${team} does not exist in ${org}; run bin/services setup-accounts --org ${org} first"; return 1; }
   reply="$(forge_api --ok 200 GET "/teams/${id}")" || return 1
   if ! fields="$(printf '%s' "${reply}" | _forge_json_compare "${fixed}")"; then
-    err "the team ${team} differs from what setup asks, in: ${fields//$'\n'/, }, apart from its units; nothing was changed"
+    err "the team ${team} in ${org} differs from what setup asks, in: ${fields//$'\n'/, }, apart from its units; nothing was changed"
     return 1
   fi
   if printf '%s' "${reply}" | _forge_json_compare "${expected}" >/dev/null; then
     list="$(printf '%s' "${reply}" | _setup_units_list)" || return 1
-    echo "the team ${team} already holds write on the units ${list}; nothing sent"
-    forge_api_end
-    return
+    echo "the team ${team} in ${org} already holds write on the units ${list}; nothing sent"
+    return 0
   fi
   members="$(_setup_team_list "${id}" members)" || return 1
   repos="$(_setup_team_list "${id}" repos)" || return 1
@@ -257,18 +354,17 @@ setup_agents_units_update() {
   forge_api --ok 200 PATCH "/teams/${id}" "${body}" >/dev/null || return 1
   reply="$(forge_api --ok 200 GET "/teams/${id}")" || return 1
   if ! fields="$(printf '%s' "${reply}" | _forge_json_compare "${expected}")"; then
-    err "the team ${team} differs from what update-agents-units sent, in: ${fields//$'\n'/, }; its units are not as sent"
+    err "the team ${team} in ${org} differs from what update-agents-units sent, in: ${fields//$'\n'/, }; its units are not as sent"
     return 1
   fi
   after="$(_setup_team_list "${id}" members)" || return 1
   [ "${after}" = "${members}" ] \
-    || { err "the members of the team ${team} changed during the update; they must not be changed by it"; return 1; }
+    || { err "the members of the team ${team} in ${org} changed during the update; they must not be changed by it"; return 1; }
   after="$(_setup_team_list "${id}" repos)" || return 1
   [ "${after}" = "${repos}" ] \
-    || { err "the repositories of the team ${team} changed during the update; they must not be changed by it"; return 1; }
+    || { err "the repositories of the team ${team} in ${org} changed during the update; they must not be changed by it"; return 1; }
   list="$(printf '%s' "${reply}" | _setup_units_list)" || return 1
-  echo "updated the team ${team}: it now holds write on the units ${list}"
-  forge_api_end
+  echo "updated the team ${team} in ${org}: it now holds write on the units ${list}"
 }
 
 # _setup_agent_row: the agent's limits as the forge's database holds them, one line
@@ -431,7 +527,7 @@ _setup_probe() {
 #    (routers/api/v1/repo/repo.go:306-314) -> CreateUserRepo (repo.go:257) ->
 #    services/repository/create.go:201-205 (ErrReachLimitOfRepo, answered as 500 at repo.go:285-290)
 #    would run only after the scope check, and it does not run.
-#  - POST /orgs/home/repos: inside the /orgs/{org} group (api.go:1282-1347), whose group check is the
+#  - POST /orgs/<org>/repos, once for each org: inside the /orgs/{org} group (api.go:1282-1347), whose group check is the
 #    organization scope (api.go:1347). The agent token has no organization scope, so the same scope
 #    refusal. The handler's team check (repo.go:553-559, "Given user is not allowed to create
 #    repository in organization.") is never reached; the team's can_create_org_repo=false is read back
@@ -440,16 +536,19 @@ _setup_probe() {
 #    permissions/doer_can_create_organization.go:10-14 refuses with the doer's name as the message,
 #    when models/user/user.go:305-308 says the doer cannot create an organization (IsAdmin or
 #    AllowCreateOrganization). The cause is allow_create_organization, read back by _setup_agent_limit.
+# _setup_limit_checks <org>...: the probes run once, and the organization-repository probe once for each org.
 _setup_limit_checks() {
-  local probe org_probe name
+  local probe org_probe name org
   probe="$(printf '{"name":%s}' "$(_json_str "${FORGE_LIMIT_PROBE}")")"
   org_probe="$(printf '{"username":%s}' "$(_json_str "${FORGE_LIMIT_PROBE}")")"
   name="scope check: the agent token cannot create a personal repository (POST /user/repos, 403: the token lacks write:user; the repository limit is proved by the read-back)"
   _setup_probe "${name}" POST /user/repos "${probe}" prefix "${FORGE_SCOPE_REFUSAL}" || return 1
   echo "passed: ${name}"
-  name="scope check: the agent token cannot create a repository in the organization ${FORGE_ORG} (POST /orgs/${FORGE_ORG}/repos, 403: the token lacks the organization scope; the team's can_create_org_repo=false is proved by the team read-back)"
-  _setup_probe "${name}" POST "/orgs/${FORGE_ORG}/repos" "${probe}" prefix "${FORGE_SCOPE_REFUSAL}" || return 1
-  echo "passed: ${name}"
+  for org in "$@"; do
+    name="scope check: the agent token cannot create a repository in the organization ${org} (POST /orgs/${org}/repos, 403: the token lacks the organization scope; the team's can_create_org_repo=false is proved by the team read-back)"
+    _setup_probe "${name}" POST "/orgs/${org}/repos" "${probe}" prefix "${FORGE_SCOPE_REFUSAL}" || return 1
+    echo "passed: ${name}"
+  done
   name="limit check: the agent cannot create an organization (POST /orgs, 403: allow_create_organization is false)"
   _setup_probe "${name}" POST /orgs "${org_probe}" exact "${FORGE_AGENT_USER}" || return 1
   echo "passed: ${name}"
