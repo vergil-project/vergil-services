@@ -447,7 +447,7 @@ _setup_limit_checks() {
   name="scope check: the agent token cannot create a personal repository (POST /user/repos, 403: the token lacks write:user; the repository limit is proved by the read-back)"
   _setup_probe "${name}" POST /user/repos "${probe}" prefix "${FORGE_SCOPE_REFUSAL}" || return 1
   echo "passed: ${name}"
-  name="scope check: the agent token cannot create a repository in the organization ${FORGE_ORG} (POST /orgs/${FORGE_ORG}/repos,403: the token lacks the organization scope; the team's can_create_org_repo=false is proved by the team read-back)"
+  name="scope check: the agent token cannot create a repository in the organization ${FORGE_ORG} (POST /orgs/${FORGE_ORG}/repos, 403: the token lacks the organization scope; the team's can_create_org_repo=false is proved by the team read-back)"
   _setup_probe "${name}" POST "/orgs/${FORGE_ORG}/repos" "${probe}" prefix "${FORGE_SCOPE_REFUSAL}" || return 1
   echo "passed: ${name}"
   name="limit check: the agent cannot create an organization (POST /orgs, 403: allow_create_organization is false)"
