@@ -42,6 +42,10 @@ It mounts nothing of the Mac. All durable state lives on a dedicated Lima data d
 so the VM is disposable: `bin/services rebuild` recreates it and re-attaches the disk as it is.
 The design decisions are in [`docs/decisions/0001-bootstrap-spike.md`](docs/decisions/0001-bootstrap-spike.md).
 
+The architecture diagram ([`docs/diagrams/services-host.svg`](docs/diagrams/services-host.svg), source
+[`services-host.d2`](docs/diagrams/services-host.d2)) shows the host as built: the Mac, the `services` VM,
+the forge's stack, runner and data disk, and the packet filter's boundaries.
+
 `bin/services` runs on the Mac, by the human or by the host session the human runs within its
 limits. It needs Bash 5 or newer (Homebrew's; the system Bash is 3.2 and the CLI exits 1 under it)
 and the managed Python that `vrg-host` installs with `uv`.

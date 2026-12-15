@@ -5,6 +5,9 @@ growing the disk, erasure and the patch routine. [README.md](../README.md) descr
 page says when to use them. Every `bin/services` command runs on the Mac, by the owner or by the host
 session the owner runs within its limits.
 
+The [architecture diagram](diagrams/services-host.svg) shows the host these procedures act on: the Mac,
+the `services` VM, its stack, runner and data disk, and the boundaries between them.
+
 ## Table of Contents
 
 - [One Mac](#one-mac)
