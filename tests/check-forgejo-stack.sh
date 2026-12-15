@@ -23,8 +23,8 @@ done
 q() { yq -r "$1" "${C}"; }
 
 # --- versions.env: full tags with digests, never latest (GHSA-j9q8-j7hv-g8ch) ---
-images="$(grep -E '^[A-Z_]+_IMAGE=' "${V}")"
-t_expect_eq "$(printf '%s\n' "${images}" | wc -l | tr -d ' ')" "3" "versions.env pins three images"
+images="$(grep -E '^[A-Z_]+_IMAGE(_[A-Z]+)?=' "${V}")"
+t_expect_eq "$(printf '%s\n' "${images}" | wc -l | tr -d ' ')" "5" "versions.env pins five images"
 t_expect_eq "$(grep -vcE '^(#.*|[A-Z_]+=[^[:space:]]+)$' "${V}")" "0" "versions.env holds only comments and KEY=VALUE lines"
 t_expect_eq "$(grep -cE '^FORGEJO_IMAGE=[^@]*:17\.[0-9]+\.[0-9]+-rootless@sha256:[0-9a-f]{64}$' "${V}")" "1" "FORGEJO_IMAGE is a v17 -rootless tag with its digest"
 t_expect_eq "$(grep -cE '^POSTGRES_IMAGE=[^@]*:[0-9][^@:]*@sha256:[0-9a-f]{64}$' "${V}")" "1" "POSTGRES_IMAGE is a tag with its digest"

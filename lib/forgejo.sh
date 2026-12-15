@@ -35,13 +35,15 @@ OWNERSHIP_TABLE=(
 
 # --- the pins ---------------------------------------------------------------------
 
-# forgejo_versions_load: set FORGEJO_IMAGE, POSTGRES_IMAGE and RUNNER_IMAGE from
-# services/forgejo/versions.env (KEY=VALUE lines; read, never sourced). Each must be
-# <image>:<tag>@sha256:<64 hex>: a tag alone, or latest, is refused.
+# forgejo_versions_load: set FORGEJO_IMAGE, POSTGRES_IMAGE, RUNNER_IMAGE and the runner's job
+# images JOB_IMAGE_DEBIAN and JOB_IMAGE_NODE from services/forgejo/versions.env (KEY=VALUE lines;
+# read, never sourced). Each must be <image>:<tag>@sha256:<64 hex>: a tag alone, or latest, is
+# refused. It also clears RUNNER_LABELS, which lib/runner.sh builds from the job images, so labels
+# built from earlier pins never outlive a reload.
 forgejo_versions_load() {
-  # shellcheck disable=SC2034 # RUNNER_IMAGE is read by the runner task
   local file="${SERVICES_ROOT}/services/forgejo/versions.env" line key value
-  FORGEJO_IMAGE="" POSTGRES_IMAGE="" RUNNER_IMAGE=""
+  # shellcheck disable=SC2034 # RUNNER_IMAGE, the job images and RUNNER_LABELS are read by lib/runner.sh
+  FORGEJO_IMAGE="" POSTGRES_IMAGE="" RUNNER_IMAGE="" JOB_IMAGE_DEBIAN="" JOB_IMAGE_NODE="" RUNNER_LABELS=""
   [ -f "${file}" ] || { err "${file} does not exist"; return 1; }
   while IFS= read -r line || [ -n "${line}" ]; do
     case "${line}" in "" | "#"*) continue ;; esac
@@ -51,12 +53,13 @@ forgejo_versions_load() {
     [[ "${value}" =~ ^[a-z0-9][a-z0-9./_-]*:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$ ]] \
       || { err "${file}: ${key} must be <image>:<tag>@sha256:<digest>, got '${value}'"; return 1; }
     case "${key}" in
-      FORGEJO_IMAGE | POSTGRES_IMAGE | RUNNER_IMAGE) printf -v "${key}" '%s' "${value}" ;;
+      FORGEJO_IMAGE | POSTGRES_IMAGE | RUNNER_IMAGE | JOB_IMAGE_DEBIAN | JOB_IMAGE_NODE) printf -v "${key}" '%s' "${value}" ;;
       *) err "${file}: unknown key '${key}'"; return 1 ;;
     esac
   done <"${file}"
   [ -n "${FORGEJO_IMAGE}" ] && [ -n "${POSTGRES_IMAGE}" ] && [ -n "${RUNNER_IMAGE}" ] \
-    || { err "${file} must pin FORGEJO_IMAGE, POSTGRES_IMAGE and RUNNER_IMAGE"; return 1; }
+    && [ -n "${JOB_IMAGE_DEBIAN}" ] && [ -n "${JOB_IMAGE_NODE}" ] \
+    || { err "${file} must pin FORGEJO_IMAGE, POSTGRES_IMAGE, RUNNER_IMAGE, JOB_IMAGE_DEBIAN and JOB_IMAGE_NODE"; return 1; }
 }
 
 # --- running things inside the VM -------------------------------------------------
