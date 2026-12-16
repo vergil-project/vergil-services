@@ -130,11 +130,16 @@ _protect_usage() {
 }
 
 # _protect_readback <label> <sent body>: the read-back reply in FORGE_API_BODY must hold every
-# field the sent body names. A field that differs is named, and the call fails.
+# field the sent body names. A field that differs is named, and the call fails. A differing merge
+# whitelist field (the whitelist off, or naming anyone but the release team) is called out as the
+# merge whitelist too: it is what keeps every merge into develop and main the human's alone.
 _protect_readback() {
-  local label="$1" body="$2" fields
+  local label="$1" body="$2" fields note=""
   if ! fields="$(printf '%s' "${FORGE_API_BODY}" | _forge_json_compare "${body}")"; then
-    err "the read-back of ${label} differs from what was sent, in: ${fields//$'\n'/, }"
+    case "${fields}" in
+      *merge_whitelist*) note="the merge whitelist is not the release team alone; " ;;
+    esac
+    err "the read-back of ${label} differs from what was sent, ${note}in: ${fields//$'\n'/, }"
     return 1
   fi
 }
@@ -170,8 +175,9 @@ _protect_tags() {
 }
 
 # _protect_repo_run <org> <repo> <contexts>...: the rules for develop and main, and the tag rule.
-# develop takes changes only by pull request, with no user or team named; main is pushed and
-# merged only by the team FORGE_RELEASE_TEAM names; both need the named checks and no approval.
+# develop takes changes only by pull request and main is pushed by the team FORGE_RELEASE_TEAM names;
+# both are merged only by that team (no user, and no agent), until the merge identity exists
+# (epic vergil-project/.github#2172, F4); both need the named checks and no approval.
 _protect_repo_run() {
   local org="$1" repo="$2" contexts team
   shift 2
@@ -179,8 +185,8 @@ _protect_repo_run() {
   team="$(_json_list "${FORGE_RELEASE_TEAM}")" || return 1
   _protect_branch "${org}" "${repo}" main "$(printf '{"rule_name":"main","enable_push":true,"enable_push_whitelist":true,"push_whitelist_usernames":[],"push_whitelist_teams":%s,"enable_merge_whitelist":true,"merge_whitelist_usernames":[],"merge_whitelist_teams":%s,"apply_to_admins":true,"enable_status_check":true,"status_check_contexts":%s,"required_approvals":0}' \
     "${team}" "${team}" "${contexts}")" || return 1
-  _protect_branch "${org}" "${repo}" develop "$(printf '{"rule_name":"develop","enable_push":false,"enable_push_whitelist":false,"push_whitelist_usernames":[],"push_whitelist_teams":[],"enable_merge_whitelist":false,"merge_whitelist_usernames":[],"merge_whitelist_teams":[],"apply_to_admins":true,"enable_status_check":true,"status_check_contexts":%s,"required_approvals":0}' \
-    "${contexts}")" || return 1
+  _protect_branch "${org}" "${repo}" develop "$(printf '{"rule_name":"develop","enable_push":false,"enable_push_whitelist":false,"push_whitelist_usernames":[],"push_whitelist_teams":[],"enable_merge_whitelist":true,"merge_whitelist_usernames":[],"merge_whitelist_teams":%s,"apply_to_admins":true,"enable_status_check":true,"status_check_contexts":%s,"required_approvals":0}' \
+    "${team}" "${contexts}")" || return 1
   _protect_tags "${org}" "${repo}" "$(printf '{"name_pattern":"*","whitelist_usernames":[],"whitelist_teams":%s}' "${team}")" || return 1
   echo "protected ${org}/${repo}: develop, main and every tag"
 }

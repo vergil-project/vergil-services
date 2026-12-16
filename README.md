@@ -495,10 +495,13 @@ fails the command:
   {"rule_name":"main","enable_push":true,"enable_push_whitelist":true,"push_whitelist_usernames":[],"push_whitelist_teams":["release"],"enable_merge_whitelist":true,"merge_whitelist_usernames":[],"merge_whitelist_teams":["release"],"apply_to_admins":true,"enable_status_check":true,"status_check_contexts":["..."],"required_approvals":0}
   ```
 
-- `develop`: changes only by pull request, with no user or team named, with the same required checks:
+- `develop`: changes only by pull request, merged only by the team `FORGE_RELEASE_TEAM` names (the merge whitelist is
+  on, naming that team alone and no user), with the same required checks. Until the merge identity exists, no agent
+  account can merge into `develop` or `main`, whatever check is required. The read-back fails, naming the merge
+  whitelist, when it is off on either branch or names anyone but the release team:
 
   ```json
-  {"rule_name":"develop","enable_push":false,"enable_push_whitelist":false,"push_whitelist_usernames":[],"push_whitelist_teams":[],"enable_merge_whitelist":false,"merge_whitelist_usernames":[],"merge_whitelist_teams":[],"apply_to_admins":true,"enable_status_check":true,"status_check_contexts":["..."],"required_approvals":0}
+  {"rule_name":"develop","enable_push":false,"enable_push_whitelist":false,"push_whitelist_usernames":[],"push_whitelist_teams":[],"enable_merge_whitelist":true,"merge_whitelist_usernames":[],"merge_whitelist_teams":["release"],"apply_to_admins":true,"enable_status_check":true,"status_check_contexts":["..."],"required_approvals":0}
   ```
 
 - Every tag (`name_pattern` `*`), so that only the team `FORGE_RELEASE_TEAM` can create, move or delete one:
