@@ -2,7 +2,7 @@
 # tests/check-operating-docs.sh - the live checks in docs/operating.md (issue #37). Their ```sh
 # blocks run on the Mac against the services VM, so this check extracts them and pins what they
 # must say: no `nft -n` (it prints numbers, not the names the patterns expect), no `nerdctl exec`
-# (its exit status is 1 whatever the probe's inner code), no address of a VM that is not there,
+# (its exit status is 1 whatever the probe's inner code; database reads through `psql -U forgejo` are exempt, as they are not probes), no address of a VM that is not there,
 # every block parses, and the checking section probes from a `nerdctl run --rm` container.
 set -uo pipefail
 # shellcheck source=/dev/null
@@ -50,8 +50,18 @@ t_expect_grep() {
 t_expect_grep none "no sh block runs nft with -n or -nn (it prints numbers, not names)" "${ALL}" \
   -E '(^|[^[:alnum:]_.-])nft( [^|;&]*)? -[[:alpha:]]*n( |$)'
 # (b) the probe's exit status must come from a container run, not from nerdctl exec
-t_expect_grep none "no sh block runs nerdctl exec (its status hides the probe's inner exit code)" "${ALL}" \
+# Database reads through psql are exempt: they are data reads, not probes, so no exit status is taken.
+NO_DB="${T_TMP}/no-db-reads.sh"
+grep -v -F 'psql -U forgejo' "${ALL}" > "${NO_DB}"
+rc=$?
+if [[ ${rc} -gt 1 ]]; then
+  echo "grep failed filtering database reads (exit ${rc})" >&2
+  exit 1
+fi
+t_expect_grep none "no sh block but a database read runs nerdctl exec (its status hides the probe's inner exit code)" "${NO_DB}" \
   -F 'nerdctl exec'
+t_expect_grep match "the database read-back block runs psql -U forgejo -d forgejo -At" "${ALL}" \
+  -F 'psql -U forgejo -d forgejo -At'
 # (c) no VM is behind 192.168.104.3 on user-v2; V1 tests reaching another VM
 t_expect_grep none "no sh block probes 192.168.104.3 (no VM is behind it)" "${ALL}" \
   -F '192.168.104.3'
