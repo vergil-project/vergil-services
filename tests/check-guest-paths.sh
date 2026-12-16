@@ -112,6 +112,13 @@ for entry in "${CREATED[@]}"; do
   esac
   covered+=("${path}")
 done
+# READ: runtime files of the stock image the CLI only reads (lib/migrate.sh: the upstream resolver for the
+# migration's outbound window). systemd-resolved writes it at boot, so no package lists it; nothing is created.
+READ=(/run/systemd/resolve/resolv.conf)
+for path in "${READ[@]}"; do
+  if grep -qF -- "${path}" "${T_ROOT}/lib/migrate.sh"; then t_pass "${path} is read by the CLI and created by nothing"; else t_fail "${path} is not read by lib/migrate.sh; the table here is stale"; fi
+  covered+=("${path}")
+done
 for path in "${CHANGED[@]}"; do
   if [ "${STOCK[${path}]:-}" = "f" ]; then t_pass "${path}, which the template edits, is a stock file"; else t_fail "${path}, which the template edits, is not a stock file in the manifest"; fi
   covered+=("${path}")

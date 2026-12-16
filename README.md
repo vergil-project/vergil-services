@@ -13,6 +13,7 @@ Vergil's portable services host: a Lima VM, its services (Forgejo first) and the
 - [The stack](#the-stack)
 - [The runner and its job runtime](#the-runner-and-its-job-runtime)
 - [The forge's accounts, protection and the agent token](#the-forges-accounts-protection-and-the-agent-token)
+- [Migrating an org](#migrating-an-org)
 - [Data-disk ownership](#data-disk-ownership)
 - [Sign-in and visibility](#sign-in-and-visibility)
 - [Mermaid diagrams](#mermaid-diagrams)
@@ -71,8 +72,12 @@ and the managed Python that `vrg-host` installs with `uv`.
 | `bin/services protect-repo --org <org> <repo> --require-check <context>...` | Protects `develop` and `main` of `<org>/<repo>`, and every tag, then reads each rule back. `--org` is required, with no default, and at least one `--require-check` is required; a missing `--org` exits 2 naming it. |
 | `bin/services rotate-agent-token` | Deletes every `agent-user` token on the forge, mints a new one and writes its file. The control for a token that must stop working, and the remedy after a data reset or a restore. It also works with no token file, or with the forge holding none. |
 | `bin/services revoke-agent-token` | Deletes every `agent-user` token on the forge and removes the token file, minting nothing. The response to a suspected exposure: the agent VMs then hold a token the forge refuses until `rotate-agent-token` runs. |
+| `bin/services migration-account create\|lock\|status` | The admin account `migrator`, which runs the migrations and nothing else. `create` makes it from absent, re-activates it from locked (clears `prohibit_login`, mints a new token), and refuses from active, naming `lock`; its token goes to `~/.config/vergil-services/migrator-token` (mode `0600`). `lock` deletes its tokens and the file and sets `prohibit_login`. `status` prints `absent`, `active` or `locked`. See [Migrating an org](#migrating-an-org). |
+| `bin/services egress open\|close\|status` | The migration's outbound window: three runtime nftables rules, inserted at the top of `services_fw forward`, that let the Forgejo container alone reach the outside on TCP 443 and DNS. `close` deletes them by handle and logs the destinations reached; a VM restart drops them. `up` refuses while a window is open. See [Migrating an org](#migrating-an-org). |
+| `bin/services migrate --org <forge-org> --from <github-org> --token-file <file> --repo <name>...` | Migrates exactly the repositories named (at least one `--repo`; nothing lists the GitHub org) as `migrator`, then deletes each finished migration's task row and runs `migrate-token-check`. It refuses an existing repository, a closed window and a token file that is not mode `0600`. |
+| `bin/services migrate-token-check --token-file <file>` | Exits 1 if a migration row is left in Forgejo's `task` table, if the token's text is anywhere in the database, or if a repository's stored clone URL holds a credential. It never prints the token. |
 
-All five forge commands take the lifecycle lock, so none runs while another command holds it. They are described in [The forge's accounts, protection and the agent token](#the-forges-accounts-protection-and-the-agent-token).
+All five forge commands take the lifecycle lock, so none runs while another command holds it. They are described in [The forge's accounts, protection and the agent token](#the-forges-accounts-protection-and-the-agent-token). The four migration commands take it too.
 
 An unknown command exits 2 with the usage line.
 
@@ -577,6 +582,29 @@ only.
 `-H http://forge.home.arpa:<FORGE_PORT>` (3300 by default), or inside a clone that has a forge remote. The
 repository-limit refusal is an HTTP 500 with an empty body. The forge's log records
 `CreateRepository: user has reached maximum limit of repositories [limit: 0]`, so look for that line.
+
+## Migrating an org
+
+Epic [vergil-project/.github#2172](https://github.com/vergil-project/.github/issues/2172) moves an org from
+GitHub onto the forge. These four commands are its mechanism, run once per org; the owner's procedure is in
+[docs/operating.md](docs/operating.md#migrating-an-org).
+
+- **The account.** `migrator` is an administrator that runs the migrations, so that content whose author has no
+  forge account is attributed to it and is easy to find. Its token lives in `~/.config/vergil-services/migrator-token`,
+  mode `0600`, and `lock` removes it. `migrator` is never a fleet account.
+- **The window.** The forge has no route out by decision. `egress open` opens one for the migration only: three
+  nftables rules, inserted ahead of the chain's drops, that match the Forgejo container's current address on
+  `forgejo_forge-front` and nothing else (HTTPS to anywhere, DNS to the VM's upstream resolver, and the replies).
+  The window is a runtime change, written nowhere, so any VM restart drops it. The rules and how they fit the
+  offline decision are in [docs/decisions/0004-migration-egress.md](docs/decisions/0004-migration-egress.md).
+- **The GitHub token.** Each org's migration uses a fine-grained, org-limited, read-only, short-lived token that
+  the owner makes and passes as a file (mode `0600`) outside every repository. No command prints or logs it, and
+  `migrate` sends it to the forge in curl's request on stdin. Where Forgejo keeps it after a migration, and so
+  what `migrate-token-check` must look at, is the subject of
+  [docs/decisions/0003-migration-credential.md](docs/decisions/0003-migration-credential.md), which the trial
+  migration completes.
+- **`[migrations]`.** `app.ini` limits what the migrator may fetch to GitHub's hosts
+  (`ALLOWED_DOMAINS`) and refuses local networks (`ALLOW_LOCALNETWORKS = false`).
 
 ## Data-disk ownership
 

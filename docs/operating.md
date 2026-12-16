@@ -20,6 +20,7 @@ the `services` VM, its stack, runner and data disk, and the boundaries between t
 - [What a snapshot does not carry](#what-a-snapshot-does-not-carry)
 - [After a restore or a manual data reset](#after-a-restore-or-a-manual-data-reset)
 - [Orgs and visibility](#orgs-and-visibility)
+- [Migrating an org](#migrating-an-org)
 - [Changing the agents team's units](#changing-the-agents-teams-units)
 - [Erasing the data disk](#erasing-the-data-disk)
 - [Growing the disk](#growing-the-disk)
@@ -252,6 +253,79 @@ bin/services setup-accounts --org vergil-project
 The command creates each org public, or switches a private one to public, and gives it its `release` and `agents`
 teams. It then switches every private repository of each org to public, one line each, and reads each back. A rerun
 changes nothing it has already changed. An org with any other visibility is refused, naming it.
+
+## Migrating an org
+
+The procedure for moving one org's repositories from GitHub onto the forge, as epic
+[vergil-project/.github#2172](https://github.com/vergil-project/.github/issues/2172) section 7.4 sets it. It is
+repeated for each org: the trial's org first, then the real one. Every step is a `bin/services` command run on the
+Mac by the owner; [README.md](../README.md#migrating-an-org) describes the commands.
+
+1. **The token.** The owner makes a fine-grained GitHub token limited to the org, read-only and short-lived, and
+   saves it to a file outside every repository, mode `0600`.
+2. **The schedule off.** The scheduled backup and restore test assume a forge in steady state, so remove them for
+   the migration:
+
+   ```sh
+   bin/services schedule remove
+   ```
+
+3. **A backup**, by hand, of the forge as it is before the migration:
+
+   ```sh
+   bin/services backup
+   ```
+
+4. **The account.** `migrator` runs every migration:
+
+   ```sh
+   bin/services migration-account create
+   ```
+
+5. **The window.** Open the outbound window and keep the log it names:
+
+   ```sh
+   bin/services egress open
+   ```
+
+6. **Migrate**, naming each repository, from the fixed list of the org (nothing is listed from GitHub):
+
+   ```sh
+   bin/services migrate --org <forge-org> --from <github-org> --token-file <token file> --repo <name> --repo <name>
+   ```
+
+   For each repository it prints the start, the end and the seconds, deletes the finished migration's row from the
+   forge's task table and runs the token check. It stops on a migration that is still running.
+7. **The window closed**, as soon as the last repository has migrated; `close` lists the destinations the migration
+   reached, and `up` refuses to start the stack while a window is open:
+
+   ```sh
+   bin/services egress close
+   ```
+
+8. **The token check**, once more, on its own:
+
+   ```sh
+   bin/services migrate-token-check --token-file <token file>
+   ```
+
+9. **Protect and verify.** `bin/services protect-repo` for each repository, then the cutover's verify. These are
+   the cutover tools' steps, not this page's.
+10. **Once verify is clean:** lock the account, revoke the GitHub token on GitHub, take a backup, restore-test that
+    backup by hand (it must pass), and put the schedule back:
+
+    ```sh
+    bin/services migration-account lock
+    bin/services backup
+    bin/services restore-test
+    bin/services schedule install
+    ```
+
+If the VM restarts while the window is open, the rules are gone, and the log still reads open: run
+`bin/services egress close`, which says the rules are gone and ends the window. To migrate a repository again,
+open the window again and close it afterwards. The reasons for the window's form are in
+[docs/decisions/0004-migration-egress.md](decisions/0004-migration-egress.md), and where the token can land in
+[docs/decisions/0003-migration-credential.md](decisions/0003-migration-credential.md).
 
 ## Changing the agents team's units
 

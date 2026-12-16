@@ -91,6 +91,7 @@ while IFS= read -r line; do
       ;;
     user) basic="$(unq "${val}")" ;;
     max-time) ;;
+    data-binary) body="$(unq "${val}")" ;;
     *) echo "curl stub: unexpected config key ${key}" >&2; exit 64 ;;
   esac
 done
@@ -106,7 +107,8 @@ if [ -n "${basic}" ]; then
 elif [ -n "${token}" ] && [ -e "${S}/tokens/${token}" ]; then
   user="$(cut -d'|' -f1 "${S}/tokens/${token}")"
 fi
-echo "curl ${method} ${path} as=${user:-none} auth=${mode} sudo=${sudo:-none} headers=${headers# } body=${body}" >>"${T_LOG}"
+logbody="$(printf '%s' "${body}" | sed 's/"auth_token":"[^"]*"/"auth_token":"<redacted>"/')"
+echo "curl ${method} ${path} as=${user:-none} auth=${mode} sudo=${sudo:-none} headers=${headers# } body=${logbody}" >>"${T_LOG}"
 respond() { printf '%s\n%s' "$1" "$2"; exit 0; }
 [ -n "${user}" ] || respond '{"message":"invalid token"}' 401
 [ "${mode}" = token ] && [ -n "${sudo}" ] && respond '{"message":"auth method not allowed"}' 401
@@ -133,7 +135,11 @@ case "${method} ${path}" in
     ;;
   "GET /users/"*)
     n="${path#/users/}"
-    if [ -e "${S}/users/${n}" ]; then respond "{\"login\":\"${n}\"}" 200; fi
+    if [ -e "${S}/users/${n}" ]; then
+      pl=false
+      [ -e "${S}/prohibit/${n}" ] && pl=true
+      respond "{\"login\":\"${n}\",\"prohibit_login\":${pl}}" 200
+    fi
     respond '{"message":"user does not exist"}' 404
     ;;
   "POST /admin/users/"*"/orgs")
@@ -281,6 +287,10 @@ case "${method} ${path}" in
       mkdir -p "${S}/limits" "${S}/org-create"
       m="$(printf '%s' "${body}" | sed -n 's/.*"max_repo_creation":\([0-9]*\).*/\1/p')"
       [ -z "${m}" ] || echo "${m}" >"${S}/limits/${n}"
+      pl="$(printf '%s' "${body}" | sed -n 's/.*"prohibit_login":\([a-z]*\).*/\1/p')"
+      mkdir -p "${S}/prohibit"
+      [ "${pl}" != true ] || : >"${S}/prohibit/${n}"
+      [ "${pl}" != false ] || rm -f "${S}/prohibit/${n}"
       a="$(printf '%s' "${body}" | sed -n 's/.*"allow_create_organization":\([a-z]*\).*/\1/p')"
       [ -z "${a}" ] || echo "${a}" >"${S}/org-create/${n}"
     fi
@@ -311,6 +321,23 @@ case "${method} ${path}" in
       respond "{\"message\":\"${user}\"}" 403
     fi
     respond '{"username":"org"}' 201
+    ;;
+  # POST /repos/migrate: only migrator may run it. The repository is created (repo-vis/<org>/<repo>); the
+  # token it was sent is kept in $S/migrate-token for a check to compare (the log redacts it). The task
+  # row Forgejo may leave (task-after-migrate: the row's status) goes to $S/db/task as
+  # "<id>|0|<status>|<owner>|<repo>". The migrate-fail switch answers 500.
+  "POST /repos/migrate")
+    [ "${user}" = migrator ] || respond '{"message":"only migrator runs a migration"}' 403
+    [ ! -e "${S}/migrate-fail" ] || respond '{"message":"the migration failed"}' 500
+    mo="$(jstr repo_owner)"; mn="$(jstr repo_name)"
+    [ ! -e "${S}/repo-vis/${mo}/${mn}" ] || respond '{"message":"repository exists"}' 409
+    mkdir -p "${S}/repo-vis/${mo}" "${S}/db"
+    printf 'private=false\n' >"${S}/repo-vis/${mo}/${mn}"
+    printf '%s' "$(jstr auth_token)" >"${S}/migrate-token"
+    if [ -e "${S}/task-after-migrate" ]; then
+      printf '%s|0|%s|%s|%s\n' "$(next_id)" "$(cat "${S}/task-after-migrate")" "${mo}" "${mn}" >>"${S}/db/task"
+    fi
+    respond "{\"full_name\":\"${mo}/${mn}\"}" 201
     ;;
   "POST /repos/"*"/branch_protections")
     repo="${path#/repos/}"; repo="${repo%%/branch_protections}"; repo="${repo#*/}"

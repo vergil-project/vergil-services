@@ -46,6 +46,14 @@ DEFAULT_PRIVATE = public
 [actions]
 ENABLED = true
 
+; The migration (epic vergil-project/.github#2172, plan task 2; docs/decisions/0004-migration-egress.md):
+; the migrator may fetch only from GitHub's hosts, and never from a local network. The list is the one
+; the plan fixes. The forge has no route out except while the owner's outbound window is open
+; (bin/services egress), and these two keys are the forge's own limit on what the migrator fetches.
+[migrations]
+ALLOWED_DOMAINS = github.com,api.github.com,codeload.github.com,objects.githubusercontent.com,*.githubusercontent.com
+ALLOW_LOCALNETWORKS = false
+
 ; Epic vergil-project/.github#2053 (epic-visuals) renders Mermaid diagrams in the fleet's
 ; docs, and Forgejo refuses a source longer than this many characters (default 5000). The
 ; value is a ceiling set above the largest generated task graph the fleet expects; it is
