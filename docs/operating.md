@@ -20,6 +20,7 @@ the `services` VM, its stack, runner and data disk, and the boundaries between t
 - [What a snapshot does not carry](#what-a-snapshot-does-not-carry)
 - [After a restore or a manual data reset](#after-a-restore-or-a-manual-data-reset)
 - [Orgs and visibility](#orgs-and-visibility)
+- [Reading the forge's state as the administrator](#reading-the-forges-state-as-the-administrator)
 - [Migrating an org](#migrating-an-org)
 - [Changing the agents team's units](#changing-the-agents-teams-units)
 - [Erasing the data disk](#erasing-the-data-disk)
@@ -253,6 +254,54 @@ bin/services setup-accounts --org vergil-project
 The command creates each org public, or switches a private one to public, and gives it its `release` and `agents`
 teams. It then switches every private repository of each org to public, one line each, and reads each back. A rerun
 changes nothing it has already changed. An org with any other visibility is refused, naming it.
+
+## Reading the forge's state as the administrator
+
+A live-change task sometimes checks forge state that only an administrator can see: an org's visibility, its
+teams, its private repositories, or its registered runners and their labels. The forge keeps no long-lived admin
+token. Each setup run creates a throwaway site administrator and deletes it on the way out, and `forge-admin` is
+for the web UI only, so no admin API call is available to a task. The standard admin-level read-back is the
+forge's database instead. It runs as a host check with no credential:
+
+```sh
+printf '%s\n' "<sql>" | limactl shell services sudo nerdctl exec -i postgres psql -U forgejo -d forgejo -At
+```
+
+The SQL goes on standard input. `-At` prints unaligned rows with no header, so a check can compare the output
+directly. The read is select only and changes nothing on the forge. Keep every query in this form.
+
+Org visibility, where `0` is public and any other value is not:
+
+```sh
+printf '%s\n' "select 'org', lower_name, visibility from \"user\" where type = 1;" \
+  | limactl shell services sudo nerdctl exec -i postgres psql -U forgejo -d forgejo -At
+```
+
+Teams per org:
+
+```sh
+printf '%s\n' 'select u.lower_name, t.lower_name from "user" u join team t on t.org_id = u.id where u.type = 1 order by 1, 2;' \
+  | limactl shell services sudo nerdctl exec -i postgres psql -U forgejo -d forgejo -At
+```
+
+Private repositories:
+
+```sh
+printf '%s\n' 'select owner_name, lower_name from repository where is_private;' \
+  | limactl shell services sudo nerdctl exec -i postgres psql -U forgejo -d forgejo -At
+```
+
+Registered runners and their labels:
+
+```sh
+printf '%s\n' 'select name, agent_labels, deleted from action_runner;' \
+  | limactl shell services sudo nerdctl exec -i postgres psql -U forgejo -d forgejo -At
+```
+
+A live-change task's step names this database read when it checks forge state. It does not name an admin API call
+such as `/api/v1/repos/search` or `/api/v1/admin/runners`, which the forge no longer offers an administrator
+token for. The owner ruled this read the standard admin-level read-back, and it answered both checks in
+[vergil-project/vergil-services#108](https://github.com/vergil-project/vergil-services/issues/108).
 
 ## Migrating an org
 
