@@ -309,7 +309,7 @@ _app_ini_sync_vm() {
     _vm_var mode "${mode}"
     cat <<'VM_SCRIPT'
 work="$(mktemp -d)" || { echo "services: cannot make a temporary directory inside the VM" >&2; exit 1; }
-trap 'rm -rf -- "${work}"' EXIT
+trap 'rm -f -- "${work}/template" "${work}/diff.awk" "${work}/secret-values" "${work}/rendered"; rmdir -- "${work}"' EXIT
 cat >"${work}/template" <<'APP_INI_TEMPLATE'
 VM_SCRIPT
     printf '%s\n' "${app_ini}"
