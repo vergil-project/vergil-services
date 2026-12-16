@@ -367,7 +367,9 @@ t_expect_eq "$(sed -e 's/@@FORGE_PORT@@/3300/g' -e "s/@@DB_PASSWD@@/${DBPW}/" -e
 t_expect_eq "$(secrets_snapshot)" "${SECRETS_BEFORE}" "every file under forgejo/secrets is byte-for-byte unchanged"
 t_expect_eq "$(stat -f %Lp "${INI}")" "600" "app.ini is still mode 0600"
 t_expect_log "chown 1000:1000 ${ROOT}/forgejo/conf/app.ini.new." "the new file is handed to 1000:1000 before it replaces app.ini"
-t_expect_eq "$(ls "${ROOT}/forgejo/conf" | grep -c 'app.ini.new')" "0" "no temporary file is left beside app.ini"
+leftover=0
+for tmp_ini in "${ROOT}"/forgejo/conf/app.ini.new.*; do [ -e "${tmp_ini}" ] && leftover=$((leftover + 1)); done
+t_expect_eq "${leftover}" "0" "no temporary file is left beside app.ini"
 leak=0
 [[ "${T_OUT}" == *"${DBPW}"* ]] && leak=1
 grep -qF -- "${DBPW}" "${T_LOG}" && leak=1
