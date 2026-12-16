@@ -59,7 +59,8 @@ window's rules remain. `up` refuses while any log holds an `open` line with no `
 Both outbound rules log each new connection (`log prefix "vrg-egress "`). `close` reads the VM's kernel log
 for the window's lines and appends each distinct destination, address and protocol and port, to the
 window's log. The kernel log carries addresses, not names: an SNI or a Host header is not readable there,
-so none is logged. The trial migration (T1) is where the list of destinations the migration actually
+so none is logged. With the VM stopped, `close` does not read the log at all, since a stopped VM cannot be
+asked; it says the log was not read and exits 0. The trial migration (T1) is where the list of destinations the migration actually
 reaches is read, and the cutover's window may be narrowed to them where that is simple to express.
 
 ## How this fits "offline by decision" and `OFFLINE_MODE`

@@ -322,7 +322,8 @@ Mac by the owner; [README.md](../README.md#migrating-an-org) describes the comma
     ```
 
 If the VM restarts while the window is open, the rules are gone, and the log still reads open: run
-`bin/services egress close`, which says the rules are gone and ends the window. To migrate a repository again,
+`bin/services egress close`, which says the rules are gone and ends the window. If the VM is stopped when you close,
+`close` does not read the kernel log, says so, lists no destinations and still exits 0. To migrate a repository again,
 open the window again and close it afterwards. The reasons for the window's form are in
 [docs/decisions/0004-migration-egress.md](decisions/0004-migration-egress.md), and where the token can land in
 [docs/decisions/0003-migration-credential.md](decisions/0003-migration-credential.md).

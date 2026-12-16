@@ -346,8 +346,9 @@ for item in seen:
 # _egress_close: delete the window's rules by their handles, then end the log with the destinations the
 # window logged. The rules go first, and the close line is written whatever the log read does, so a failed
 # read never leaves the window marked open. A rule that is already gone (a VM restart drops them all) is said so.
+# With the VM not running, nothing is deleted and the kernel log is not read: close exits 0 and says so.
 _egress_close() {
-  local log first opened handles dests rc=0 closed_at since vmstate
+  local log first opened handles dests="" rc=0 closed_at since vmstate kernel_read=1
   local -a hs=()
   log="$(_egress_open_logs | head -n 1)"
   [ -n "${log}" ] || { err "no outbound window is open; nothing to close"; return 1; }
@@ -364,21 +365,30 @@ _egress_close() {
       echo "the rule(s) with handle ${EGRESS_GONE} are gone already (a VM restart drops them)"
     fi
     [ -z "$(_egress_chain_rules)" ] || { err "the chain still holds a rule of the window after the delete; look at 'bin/services egress status'"; return 1; }
+    since="${opened%Z}"
+    dests="$(_egress_destinations "${since/T/ } UTC")" || rc=1
   else
     # The rules live in the VM's kernel, so a VM that is not running holds none: nothing to delete, and nothing
-    # can be listed. Close still ends the window, which is what lets up start the VM again.
+    # can be listed. The kernel log is not read either, since it cannot be asked of a stopped VM. Close still
+    # ends the window, which is what lets up start the VM again.
     EGRESS_GONE="${handles}"
+    kernel_read=0
     echo "the ${SERVICES_VM} VM is ${vmstate:-absent}, so the rule(s) with handle ${handles} are gone already (a stopped VM drops them)"
+    echo "the kernel log was not read, because the ${SERVICES_VM} VM is ${vmstate:-absent}"
   fi
-  since="${opened%Z}"
-  dests="$(_egress_destinations "${since/T/ } UTC")" || rc=1
   closed_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   {
     if [ -n "${dests}" ]; then printf '%s\n' "${dests}"; fi
     printf 'close %s deleted=%s gone=%s\n' "${closed_at}" "${handles}" "${EGRESS_GONE:-none}"
   } >>"${log}" || { err "cannot append to ${log}; the rules are deleted but the window still reads as open"; return 1; }
   echo "the outbound window is closed; ${log} lists its destinations:"
-  if [ -n "${dests}" ]; then printf '%s\n' "${dests}"; else echo "(none logged)"; fi
+  if [ -n "${dests}" ]; then
+    printf '%s\n' "${dests}"
+  elif [ "${kernel_read}" = 1 ]; then
+    echo "(none logged)"
+  else
+    echo "(not read: the kernel log was not read)"
+  fi
   return "${rc}"
 }
 

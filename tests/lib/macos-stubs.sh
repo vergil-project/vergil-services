@@ -450,6 +450,11 @@ case "${1:-}" in
   shell)
     shift 2   # shell <vm>
     [ "${1:-}" = "--" ] && shift
+    # a stopped VM has no guest to run commands in: limactl shell fails, as the real one does
+    if [ -e "${T_STATE}/instances.json" ] && grep -q '"status":"Stopped"' "${T_STATE}/instances.json"; then
+      echo "limactl: instance is not running" >&2
+      exit 1
+    fi
     case "$*" in
       "ip -j -4 addr show dev eth0")
         echo "[{\"ifname\":\"eth0\",\"addr_info\":[{\"family\":\"inet\",\"local\":\"$(cat "${T_STATE}/vm_address")\"}]}]"
