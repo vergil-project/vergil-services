@@ -81,8 +81,12 @@ t_expect_test "main is pushable through the whitelist" -n "$(grep -F '"enable_pu
 t_expect_test "the protection applies to admins on main" -n "$(grep -F '"apply_to_admins":true' <<<"${main_body}" || true)"
 t_expect_test "main carries the status-check fields" -n "$(grep -F '"enable_status_check":true,"status_check_contexts":["spike / check (pull_request)"]' <<<"${main_body}" || true)"
 t_expect_test "develop takes no direct push" -n "$(grep -F '"enable_push":false' <<<"${dev_body}" || true)"
-t_expect_test "develop names no team" -z "$(grep -F 'release' <<<"${dev_body}" || true)"
-t_expect_test "develop names no user" -z "$(grep -F 'pmoore' <<<"${dev_body}" || true)"
+t_expect_test "develop's merge whitelist is on" -n "$(grep -F '"enable_merge_whitelist":true' <<<"${dev_body}" || true)"
+t_expect_test "develop's merge is the release team's" -n "$(grep -F '"merge_whitelist_teams":["release"]' <<<"${dev_body}" || true)"
+t_expect_test "develop names no merge user" -n "$(grep -F '"merge_whitelist_usernames":[]' <<<"${dev_body}" || true)"
+t_expect_test "develop names no push team" -n "$(grep -F '"push_whitelist_teams":[]' <<<"${dev_body}" || true)"
+t_expect_test "develop names no push user" -n "$(grep -F '"push_whitelist_usernames":[]' <<<"${dev_body}" || true)"
+t_expect_test "develop's push whitelist stays off" -n "$(grep -F '"enable_push_whitelist":false' <<<"${dev_body}" || true)"
 t_expect_test "develop applies to admins" -n "$(grep -F '"apply_to_admins":true' <<<"${dev_body}" || true)"
 t_expect_test "develop carries the same contexts" -n "$(grep -F '"status_check_contexts":["spike / check (pull_request)"]' <<<"${dev_body}" || true)"
 t_expect_eq "$(grep -o '"required_approvals":0' <<<"${main_body}${dev_body}" | wc -l | tr -d ' ')" "2" "required approvals are 0 on both branches"
@@ -125,6 +129,34 @@ t_expect_rc 1 "a branch read-back that differs exits 1"
 t_expect_out "develop" "the failure names the branch"
 t_expect_out "enable_push" "the failure names the field"
 rm -f "${S}/tamper"
+
+# the merge whitelist: off, or naming anyone but the release team, fails the read-back naming it, on
+# each branch (a sed expression tampers with the one rule named, so the other stays as sent)
+for branch in develop main; do
+  forge_fake_reset
+  echo "/\"rule_name\":\"${branch}\"/s/\"enable_merge_whitelist\":true/\"enable_merge_whitelist\":false/" >"${S}/tamper"
+  protect "--org home playground --require-check '${CTX}'"
+  t_expect_rc 1 "a read-back with the merge whitelist off exits 1 (${branch})"
+  t_expect_out "merge whitelist" "the failure names the merge whitelist (off, ${branch})"
+  t_expect_out "enable_merge_whitelist" "the failure names the field (off, ${branch})"
+  rm -f "${S}/tamper"
+
+  forge_fake_reset
+  echo "/\"rule_name\":\"${branch}\"/s/\"merge_whitelist_usernames\":\[\]/\"merge_whitelist_usernames\":[\"agent-user\"]/" >"${S}/tamper"
+  protect "--org home playground --require-check '${CTX}'"
+  t_expect_rc 1 "a read-back with an extra merge user exits 1 (${branch})"
+  t_expect_out "merge whitelist" "the failure names the merge whitelist (extra user, ${branch})"
+  t_expect_out "merge_whitelist_usernames" "the failure names the field (extra user, ${branch})"
+  rm -f "${S}/tamper"
+
+  forge_fake_reset
+  echo "/\"rule_name\":\"${branch}\"/s/\"merge_whitelist_teams\":\[[^]]*\]/\"merge_whitelist_teams\":[\"release\",\"agents\"]/" >"${S}/tamper"
+  protect "--org home playground --require-check '${CTX}'"
+  t_expect_rc 1 "a read-back with an extra merge team exits 1 (${branch})"
+  t_expect_out "merge whitelist" "the failure names the merge whitelist (extra team, ${branch})"
+  t_expect_out "merge_whitelist_teams" "the failure names the field (extra team, ${branch})"
+  rm -f "${S}/tamper"
+done
 
 forge_fake_reset
 echo 's/"whitelist_teams":\["release"\]/"whitelist_teams":[]/' >"${S}/tamper"
