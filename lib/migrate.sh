@@ -347,7 +347,7 @@ for item in seen:
 # window logged. The rules go first, and the close line is written whatever the log read does, so a failed
 # read never leaves the window marked open. A rule that is already gone (a VM restart drops them all) is said so.
 _egress_close() {
-  local log first opened handles dests rc=0 closed_at since
+  local log first opened handles dests rc=0 closed_at since vmstate
   local -a hs=()
   log="$(_egress_open_logs | head -n 1)"
   [ -n "${log}" ] || { err "no outbound window is open; nothing to close"; return 1; }
@@ -357,11 +357,19 @@ _egress_close() {
   [[ "${first}" =~ handles=([0-9,]+) ]] || { err "${log} has no rule handles"; return 1; }
   handles="${BASH_REMATCH[1]}"
   IFS=',' read -r -a hs <<<"${handles}"
-  _egress_delete "${hs[@]}" || return 1
-  if [ -n "${EGRESS_GONE}" ]; then
-    echo "the rule(s) with handle ${EGRESS_GONE} are gone already (a VM restart drops them)"
+  vmstate="$(vm_status)" || return 1
+  if [ "${vmstate}" = "Running" ]; then
+    _egress_delete "${hs[@]}" || return 1
+    if [ -n "${EGRESS_GONE}" ]; then
+      echo "the rule(s) with handle ${EGRESS_GONE} are gone already (a VM restart drops them)"
+    fi
+    [ -z "$(_egress_chain_rules)" ] || { err "the chain still holds a rule of the window after the delete; look at 'bin/services egress status'"; return 1; }
+  else
+    # The rules live in the VM's kernel, so a VM that is not running holds none: nothing to delete, and nothing
+    # can be listed. Close still ends the window, which is what lets up start the VM again.
+    EGRESS_GONE="${handles}"
+    echo "the ${SERVICES_VM} VM is ${vmstate:-absent}, so the rule(s) with handle ${handles} are gone already (a stopped VM drops them)"
   fi
-  [ -z "$(_egress_chain_rules)" ] || { err "the chain still holds a rule of the window after the delete; look at 'bin/services egress status'"; return 1; }
   since="${opened%Z}"
   dests="$(_egress_destinations "${since/T/ } UTC")" || rc=1
   closed_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -377,8 +385,13 @@ _egress_close() {
 # _egress_status: whether the window is open, its log and its rules with their handles and matches. A log that
 # says open while the chain holds no rule, or the reverse, is named: both are states for the owner to resolve.
 _egress_status() {
-  local open rules
+  local open rules vmstate
   open="$(_egress_open_logs | head -n 1)"
+  vmstate="$(vm_status)" || return 1
+  if [ "${vmstate}" != "Running" ] && [ -n "${open}" ]; then
+    echo "egress: the log ${open} says open, but the ${SERVICES_VM} VM is ${vmstate:-absent} and holds no rules; bin/services egress close ends the window"
+    return 0
+  fi
   rules="$(_egress_chain_rules)" || return 1
   if [ -z "${open}" ] && [ -z "${rules}" ]; then
     echo "egress closed"

@@ -38,6 +38,7 @@ fresh() {
   forge_fake_admin forge-admin
   migrate_fake_forge_networks 10.4.2.5 10.4.1.5
   migrate_fake_vm_files
+  t_instance_record services Running "" >"${T_STATE}/instances.json"
   printf '%s' "${GHSECRET}" >"${GHTOKEN}"
   chmod 0600 "${GHTOKEN}"
   : >"${T_LOG}"
@@ -216,6 +217,23 @@ run "cmd_egress close"
 t_expect_rc 0 "close after the rules are gone succeeds"
 t_expect_out "gone" "close says the rules were already gone"
 t_expect_test "the log ends with a close line after a restart" -n "$(tail -n 1 "$(egress_logs)" | grep -E '^close ' || true)"
+
+# a stopped VM (down, or a Mac reboot) holds no rules and cannot be asked: close still ends the window, and
+# status says so, so that up can start the VM again
+fresh
+run "cmd_egress open"
+t_instance_record services Stopped "" >"${T_STATE}/instances.json"
+: >"${T_LOG}"
+run "cmd_egress status"
+t_expect_rc 0 "status succeeds with the VM stopped"
+t_expect_out "egress close" "status with the VM stopped names egress close"
+run "cmd_egress close"
+t_expect_rc 0 "close succeeds with the VM stopped"
+t_expect_out "stopped VM" "close says the rules went with the stopped VM"
+t_expect_no_log "nft" "close with the VM stopped runs no nft"
+t_expect_test "the log ends with a close line with the VM stopped" -n "$(tail -n 1 "$(egress_logs)" | grep -E '^close ' || true)"
+run "_egress_log_open_check"
+t_expect_rc 0 "up's check passes once close has ended the window"
 
 # a failed insert leaves nothing behind
 fresh
