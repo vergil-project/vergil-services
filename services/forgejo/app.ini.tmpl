@@ -3,10 +3,15 @@
 ; this template on a disk bootstrapped before a change by `bin/services app-ini-sync`. The two placeholders,
 ; each between two pairs of at signs, are the only values it fills: FORGE_PORT from
 ; config.env and DB_PASSWD from the generated db_password secret, which never leaves the
-; VM. Keys are the ones docs/decisions/0001-bootstrap-spike.md (SERVICE_RUNTIME) records.
+; VM. Keys are the ones docs/decisions/0001-bootstrap-spike.md (SERVICE_RUNTIME) records, and
+; WORK_PATH, which that record does not list (see its comment below).
 
 APP_NAME = Home forge
 RUN_MODE = prod
+; Forgejo writes WORK_PATH into app.ini when it starts and the key is absent. The value is the data
+; mount inside the container (compose.yaml). The template carries it so app-ini-sync finds no
+; difference once the forge has written it back. It is the only key the forge writes back this way.
+WORK_PATH = /var/lib/gitea
 
 [server]
 DOMAIN = forge.home.arpa

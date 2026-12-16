@@ -81,6 +81,7 @@ ini() { awk -v sec="[$1]" -v key="$2" '
   /^\[/ { cur = $0 }
   cur == sec && $1 == key && $2 == "=" { sub(/^[^=]*= */, ""); print; exit }
 ' "${A}"; }
+t_expect_eq "$(awk '/^\[/ { exit } /^WORK_PATH = / { print; exit }' "${A}")" "WORK_PATH = /var/lib/gitea" "the top-level WORK_PATH is the data mount, above the first section (the key the forge writes back when it is absent)"
 t_expect_eq "$(ini server DOMAIN)" "forge.home.arpa" "[server] DOMAIN is forge.home.arpa"
 t_expect_eq "$(ini server HTTP_PORT)" "@@FORGE_PORT@@" "[server] HTTP_PORT is FORGE_PORT"
 t_expect_eq "$(ini server ROOT_URL)" "http://forge.home.arpa:@@FORGE_PORT@@/" "[server] ROOT_URL carries FORGE_PORT"

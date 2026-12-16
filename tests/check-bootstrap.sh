@@ -138,7 +138,7 @@ INI="${ROOT}/forgejo/conf/app.ini"
 t_expect_test "bootstrap renders app.ini" -s "${INI}"
 t_expect_eq "$(grep -c '@@' "${INI}")" "0" "no placeholder is left in app.ini"
 for line in "DISABLE_REGISTRATION = true" "REQUIRE_SIGNIN_VIEW = true" "FORCE_PRIVATE = false" "DEFAULT_PRIVATE = public" "HTTP_PORT = 3300" \
-  "ROOT_URL = http://forge.home.arpa:3300/" "DOMAIN = forge.home.arpa" "INSTALL_LOCK = true" "DB_TYPE = postgres"; do
+  "ROOT_URL = http://forge.home.arpa:3300/" "DOMAIN = forge.home.arpa" "INSTALL_LOCK = true" "DB_TYPE = postgres" "WORK_PATH = /var/lib/gitea"; do
   t_expect_eq "$(grep -cxF "${line}" "${INI}")" "1" "app.ini has '${line}'"
 done
 t_expect_eq "$(grep -cxF "PASSWD = $(secret db_password)" "${INI}")" "1" "app.ini's database password is db_password"
@@ -386,6 +386,37 @@ t_expect_out "app.ini: in line with the template; no change" "a second run repor
 t_expect_eq "$(cmp -s "${T_TMP}/ini.before" "${INI}" && echo same)" "same" "a second run leaves app.ini as it was"
 t_expect_no_log "app.ini.new" "a second run writes no temporary file"
 t_expect_no_log "nerdctl restart" "a second run restarts nothing"
+
+# a sync straight after a bootstrap finds no difference, WORK_PATH included, and restarts nothing
+reset_state
+t_run "'${SVC}' bootstrap"
+t_expect_rc 0 "bootstrap for the sync-after-bootstrap check succeeds"
+: >"${T_LOG}"
+t_run "'${SVC}' app-ini-sync"
+t_expect_rc 0 "app-ini-sync straight after a bootstrap succeeds"
+t_expect_out "app.ini: in line with the template; no change" "a sync straight after a bootstrap reports no change"
+t_expect_no_log "nerdctl restart" "a sync straight after a bootstrap restarts nothing"
+
+# an app.ini in which the forge has written WORK_PATH back: the key sits above the first section, as
+# the forge leaves it, and the disk was bootstrapped before the template carried the key. The sync
+# finds no difference, rewrites nothing and restarts nothing; a second run agrees.
+reset_state
+t_run "'${SVC}' bootstrap"
+t_expect_rc 0 "bootstrap for the forge-written WORK_PATH check succeeds"
+{ printf 'WORK_PATH = /var/lib/gitea\n'; sed -e '/^WORK_PATH = /d' "${INI}"; } >"${T_TMP}/forge-written.ini"
+cat "${T_TMP}/forge-written.ini" >"${INI}"
+cp "${INI}" "${T_TMP}/ini.forge-written"
+: >"${T_LOG}"
+t_run "'${SVC}' app-ini-sync"
+t_expect_rc 0 "app-ini-sync on an app.ini the forge wrote WORK_PATH into succeeds"
+t_expect_out "app.ini: in line with the template; no change" "an app.ini the forge wrote WORK_PATH into reports no change"
+t_expect_no_out "WORK_PATH" "no WORK_PATH line is reported"
+t_expect_eq "$(cmp -s "${T_TMP}/ini.forge-written" "${INI}" && echo same)" "same" "app.ini is left as the forge wrote it"
+t_expect_no_log "app.ini.new" "no temporary file is written"
+t_expect_no_log "nerdctl restart" "the forge is not restarted"
+t_run "'${SVC}' app-ini-sync"
+t_expect_out "app.ini: in line with the template; no change" "a second run on that app.ini reports no change"
+t_expect_no_log "nerdctl restart" "a second run on that app.ini restarts nothing"
 
 # a changed PASSWD is reported with both values withheld; nothing of either value is printed
 reset_state
