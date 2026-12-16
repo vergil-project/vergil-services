@@ -60,6 +60,7 @@ and the managed Python that `vrg-host` installs with `uv`.
 | `bin/services down` | Stops the runner, then the stack cleanly, so Postgres shuts down first, then the VM. |
 | `bin/services status` | Shows the VM, its address and the guest's `eth0` MAC (read in the VM), the data disk (name, size, use, Time Machine exclusion), the lifecycle lock, the forward and, once the stack runs, each container network's subnet and each container's address; a forge network on a subnet other than its defined one is wrong. Once the stack runs it also shows one state line each for Forgejo (running, database check `pass`), Postgres (running), the runner unit (`forgejo-runner.service` active), the runner's stored name (`runner name: services-runner`, read back from the forge's `action_runner` table once Postgres runs), the runner's stored labels (`runner labels: ["debian","node"]`, read back from the same table's `agent_labels` column) and the hosts line (`forge.home.arpa` resolves to `127.0.0.1`); a service that is down is named and makes it exit 1, and so does a stored runner name other than `services-runner` or stored labels other than `["debian","node"]`. It takes no lock and exits 1 when anything is wrong. |
 | `bin/services rebuild` | `down`, recreate the VM from its template with the active disk attached, then `up`. It never changes a disk's contents. |
+| `bin/services app-ini-sync` | Brings an existing data disk's `app.ini` into line with `services/forgejo/app.ini.tmpl` after a template change, keeping the database password and every instance secret, and reports each key it adds, changes or removes (never a secret value). It rewrites the file only when it differs, restarts the forge when it runs and waits for its health check. Needs the VM running and a bootstrapped disk, and takes no arguments. See [app.ini after a template change](#app-ini-after-a-template-change). |
 | `bin/services exclude-disk [<disk>]` | Excludes the data disk's directory from Time Machine (the active disk when none is named), then checks it. |
 | `bin/services backup [--pre-upgrade]` | A verified snapshot of the stopped data disk, then retention. A failed restart, prune or log append is reported as such and exits 1, never as `ok`. See [Snapshots, restore and upgrade](#snapshots-restore-and-upgrade). |
 | `bin/services verify <snapshot>` | Recomputes a snapshot's image checksum against its manifest. |
@@ -148,6 +149,18 @@ In order, it:
 The secrets are generated once and never regenerated: a second `bootstrap` finds a disk with a file system
 and stops. This is why `bootstrap` never formats a disk that has a file system, whether or not it holds
 data: the secrets and the Forgejo and Postgres data on it cannot be rebuilt from anything.
+
+### app.ini after a template change
+
+`bootstrap` writes `app.ini` once, and no other command rewrites it: `rebuild`, `up` and `restore` keep the data disk's
+file as it is. A change to `services/forgejo/app.ini.tmpl` therefore reaches only a disk bootstrapped after the change.
+`bin/services app-ini-sync` brings an existing disk's `app.ini` into line with the template after such a change. It
+renders the template as `bootstrap` does, keeps the database password and every instance secret, and prints one line
+per difference: `added [section] KEY = value`, `changed [section] KEY: old -> new` or `removed [section] KEY (was old)`.
+`[database] PASSWD` and any secret value print as `(value withheld)`. It writes the file only when it differs, atomically,
+owner 1000:1000 and mode 0600, then restarts the forge when it runs and waits up to 120 seconds for its health check. With
+the forge down it says the new file takes effect at the next `bin/services up`. A second run reports `no change` and touches
+nothing. It needs the VM running and a bootstrapped disk, runs under the lifecycle lock and takes no arguments.
 
 ### Starting over
 
