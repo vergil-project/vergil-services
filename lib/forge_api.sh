@@ -160,9 +160,16 @@ sys.exit(1 if bad else 0)
 # request goes to curl on stdin, so no credential is an argument of any process.
 forge_api() {
   local ok="" token="" sudo="" method path body="" cfg reply raw status data=() auth="" quoted="" url=""
+  local secret_body=0 timeout="${FORGE_API_TIMEOUT}" body_line=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --ok) ok="${2:-}"; shift 2 ;;
+      --secret-body) secret_body=1; shift ;;
+      --timeout)
+        [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || { err "forge_api: --timeout needs a number of seconds"; return 1; }
+        timeout="$2"
+        shift 2
+        ;;
       --token) token="${2:-}"; shift 2 ;;
       --basic-sudo)
         [ -n "${2:-}" ] || { err "forge_api: --basic-sudo needs a user"; return 1; }
@@ -199,9 +206,14 @@ forge_api() {
     auth="header = ${quoted}"
   fi
   url="$(_curl_quote "http://forge.home.arpa:${FORGE_PORT}/api/v1${path}")" || return 1
-  cfg="$(printf 'url = %s\nrequest = "%s"\nmax-time = "%s"\n%s\nheader = "Content-Type: application/json"\n' \
-    "${url}" "${method}" "${FORGE_API_TIMEOUT}" "${auth}")"
-  if [ -n "${body}" ]; then data=(--data-binary "${body}"); fi
+  if [ "${secret_body}" = 1 ] && [ -n "${body}" ]; then
+    # The body holds a credential: it goes to curl in its config on stdin, never as an argument.
+    quoted="$(_curl_quote "${body}")" || return 1
+    body_line="data-binary = ${quoted}"
+  fi
+  cfg="$(printf 'url = %s\nrequest = "%s"\nmax-time = "%s"\n%s\nheader = "Content-Type: application/json"\n%s' \
+    "${url}" "${method}" "${timeout}" "${auth}" "${body_line}")"
+  if [ -n "${body}" ] && [ "${secret_body}" = 0 ]; then data=(--data-binary "${body}"); fi
   raw="$(printf '%s\n' "${cfg}" | curl -sS -K - -w '\n%{http_code}' ${data[@]+"${data[@]}"})" \
     || { err "${method} ${path}: the request to the forge failed"; return 1; }
   status="${raw##*$'\n'}"

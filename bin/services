@@ -19,6 +19,10 @@
 #   setup-accounts --org <org> [--org <org>]...  create the forge's accounts, each org (public), its teams, the agent's limits and token (idempotent)
 #   update-agents-units --org <org> [--org <org>]...  bring each org's existing agents team's units to the configured set, read back (safe to re-run)
 #   protect-repo --org <org> <repo> --require-check <context>...  protect develop, main and every tag of a repository of an org
+#   migration-account create|lock|status   the admin account that runs the migrations, and its token file
+#   egress open|close|status   the migration's outbound window: runtime nftables rules for the Forgejo container alone
+#   migrate --org <forge-org> --from <github-org> --token-file <file> --repo <name>...   migrate the named repositories
+#   migrate-token-check --token-file <file>   fail if the migration's GitHub token, or a task row, is left in the database
 #   rotate-agent-token      delete the agent's tokens, mint a new one and write its file
 #   revoke-agent-token      delete the agent's tokens and remove its file
 #
@@ -53,6 +57,8 @@ source "${SERVICES_ROOT}/lib/upgrade.sh"
 source "${SERVICES_ROOT}/lib/forge_api.sh"
 # shellcheck source=../services/forgejo/setup-accounts.sh
 source "${SERVICES_ROOT}/services/forgejo/setup-accounts.sh"
+# shellcheck source=../lib/migrate.sh
+source "${SERVICES_ROOT}/lib/migrate.sh"
 # shellcheck source=../lib/restore_test.sh
 source "${SERVICES_ROOT}/lib/restore_test.sh"
 # shellcheck source=../lib/schedule.sh
@@ -65,6 +71,7 @@ source "${SERVICES_ROOT}/lib/schedule.sh"
 LOCKED_COMMANDS=(
   up down rebuild bootstrap exclude-disk backup verify restore restore-test upgrade
   setup-accounts update-agents-units protect-repo rotate-agent-token revoke-agent-token
+  migration-account egress migrate migrate-token-check
 )
 
 is_locked_command() {
@@ -76,7 +83,7 @@ is_locked_command() {
 }
 
 usage() {
-  echo "usage: bin/services <bootstrap|up|down|status|rebuild|exclude-disk [<disk>]|backup [--pre-upgrade]|verify <snapshot>|restore <snapshot> <new disk>|restore-test [<snapshot>]|schedule install|remove|status|upgrade|setup-accounts --org <org> [--org <org>]...|update-agents-units --org <org> [--org <org>]...|protect-repo --org <org> <repo> --require-check <context>...|rotate-agent-token|revoke-agent-token>" >&2
+  echo "usage: bin/services <bootstrap|up|down|status|rebuild|exclude-disk [<disk>]|backup [--pre-upgrade]|verify <snapshot>|restore <snapshot> <new disk>|restore-test [<snapshot>]|schedule install|remove|status|upgrade|setup-accounts --org <org> [--org <org>]...|update-agents-units --org <org> [--org <org>]...|protect-repo --org <org> <repo> --require-check <context>...|migration-account create|lock|status|egress open|close|status|migrate --org <forge-org> --from <github-org> --token-file <file> --repo <name>...|migrate-token-check --token-file <file>|rotate-agent-token|revoke-agent-token>" >&2
 }
 
 # --- the forge's accounts and protection (plan task 4) ---------------------------------

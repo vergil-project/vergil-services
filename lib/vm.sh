@@ -335,6 +335,8 @@ _data_ready() {
 # cmd_up: the checks, then the VM, then the stack once its data exists.
 cmd_up() {
   local disk status address rc
+  # A migration window left open is closed on purpose, never forgotten across a restart (lib/migrate.sh).
+  if declare -F _egress_log_open_check >/dev/null && ! _egress_log_open_check; then return 1; fi
   disk="$(active_disk)" || return 1
   disk_exists "${disk}"; rc=$?
   case "${rc}" in 0) ;; 1) err "the data disk ${disk} does not exist; run bin/services bootstrap next"; return 1 ;; *) return 1 ;; esac

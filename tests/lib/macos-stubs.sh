@@ -144,7 +144,7 @@ t_install_vm_stubs() {
   t_stub vm-exec <<'EOF'
 remap() {
   case "$1" in
-    /srv/services* | /etc/services | /etc/vergil-services* | /etc/forgejo-runner* | /etc/systemd/system* | /usr/local/bin/forgejo-runner*) printf '%s\n' "${T_VM}$1" ;;
+    /srv/services* | /etc/services | /etc/services.nft | /run/systemd/resolve/* | /etc/vergil-services* | /etc/forgejo-runner* | /etc/systemd/system* | /usr/local/bin/forgejo-runner*) printf '%s\n' "${T_VM}$1" ;;
     *) printf '%s\n' "$1" ;;
   esac
 }
