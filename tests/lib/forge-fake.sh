@@ -19,6 +19,8 @@
 #   users/<name>          the account; "admin=0" or "admin=1", and "pwsha=<SHA-256>" when generated
 #   tokens/<token>        "<user>|<token name>|<id>", one per token
 #   orgs/<name>           the organization; "visibility=<v>"
+#   repo-vis/<org>/<repo> a repository of the organization; "private=<true|false>" (GET /orgs/<org>/repos
+#                         lists them, GET and PATCH /repos/<org>/<repo> read and set the flag)
 #   teams/<org>__<name>   the team's id
 #   teams-body/<id>       the team object the forge holds: permission, includes_all_repositories,
 #                         can_create_org_repo and units_map (what GET /teams/<id> answers)
@@ -36,6 +38,8 @@
 #   team-patch-clobbers-members
 #                         PATCH /teams/<id> empties the team's members/<id> file (the member check fails)
 #   fail-delete           every `admin user delete` fails
+#   org-patch-ignored     PATCH /orgs/<org> answers 200 but stores nothing (a read-back differs)
+#   repo-patch-ignored    PATCH /repos/<org>/<repo> answers 200 but stores nothing (a read-back differs)
 #   repo-allowed          the three refusal probes answer 201 (the agent is allowed: a check must fail)
 #   limit-ignored         PATCH /admin/users/<user> answers 200 but stores no limit (a read-back differs)
 #   limit-as-403          POST /user/repos answers 403 with a limit message, not the scope refusal
@@ -223,6 +227,29 @@ case "${method} ${path}" in
     fi
     respond '{"message":"team does not exist"}' 404
     ;;
+  # GET /orgs/<org>/repos: one page of the organization's repositories (page 1 holds them, page 2 onward
+  # is empty, as the real pages end), from the state's repo-vis/<org>/<repo> files ("private=<bool>").
+  "GET /orgs/"*"/repos"*)
+    rest="${path%%\?*}"; o="${rest#/orgs/}"; o="${o%/repos}"
+    page="$(printf '%s' "${path}" | sed -n 's/.*[?&]page=\([0-9]*\).*/\1/p')"
+    list=""
+    if [ "${page:-1}" = 1 ]; then
+      for f in "${S}/repo-vis/${o}"/*; do
+        [ -e "${f}" ] || continue
+        list="${list:+${list},}{\"full_name\":\"${o}/$(basename "${f}")\",\"private\":$(sed -n 's/^private=//p' "${f}")}"
+      done
+    fi
+    respond "[${list}]" 200
+    ;;
+  # PATCH /orgs/<org> sets the visibility the body names, unless org-patch-ignored (a read-back differs).
+  "PATCH /orgs/"*)
+    o="${path#/orgs/}"
+    [ -e "${S}/orgs/${o}" ] || respond '{"message":"org does not exist"}' 404
+    if [ ! -e "${S}/org-patch-ignored" ]; then
+      printf 'visibility=%s\n' "$(printf '%s' "${body}" | sed -n 's/.*"visibility":"\([^"]*\)".*/\1/p')" >"${S}/orgs/${o}"
+    fi
+    respond "{\"username\":\"${o}\",$(sed 's/visibility=\(.*\)/"visibility":"\1"/' "${S}/orgs/${o}")}" 200
+    ;;
   "GET /orgs/"*)
     o="${path#/orgs/}"
     if [ -e "${S}/orgs/${o}" ]; then respond "{\"username\":\"${o}\",$(cat "${S}/orgs/${o}" | sed 's/visibility=\(.*\)/"visibility":"\1"/')}" 200; fi
@@ -341,6 +368,23 @@ case "${method} ${path}" in
       respond "${out}" 200
     fi
     respond '{"message":"no tag rule"}' 404
+    ;;
+  # GET and PATCH /repos/<org>/<repo>: the repository's private flag, from repo-vis/<org>/<repo>. A PATCH
+  # stores the flag the body names, unless repo-patch-ignored (a read-back differs).
+  "GET /repos/"*)
+    rest="${path#/repos/}"
+    if [ -e "${S}/repo-vis/${rest}" ]; then
+      respond "{\"full_name\":\"${rest}\",\"private\":$(sed -n 's/^private=//p' "${S}/repo-vis/${rest}")}" 200
+    fi
+    respond '{"message":"repo does not exist"}' 404
+    ;;
+  "PATCH /repos/"*)
+    rest="${path#/repos/}"
+    [ -e "${S}/repo-vis/${rest}" ] || respond '{"message":"repo does not exist"}' 404
+    if [ ! -e "${S}/repo-patch-ignored" ]; then
+      printf 'private=%s\n' "$(printf '%s' "${body}" | sed -n 's/.*"private":\([a-z]*\).*/\1/p')" >"${S}/repo-vis/${rest}"
+    fi
+    respond "{\"full_name\":\"${rest}\",\"private\":$(sed -n 's/^private=//p' "${S}/repo-vis/${rest}")}" 200
     ;;
   *)
     echo "curl stub: no route for ${method} ${path}" >>"${T_LOG}"

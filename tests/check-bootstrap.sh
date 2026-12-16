@@ -137,7 +137,7 @@ t_expect_eq "$(for f in secret_key internal_token jwt_secret runner_secret db_pa
 INI="${ROOT}/forgejo/conf/app.ini"
 t_expect_test "bootstrap renders app.ini" -s "${INI}"
 t_expect_eq "$(grep -c '@@' "${INI}")" "0" "no placeholder is left in app.ini"
-for line in "DISABLE_REGISTRATION = true" "REQUIRE_SIGNIN_VIEW = true" "FORCE_PRIVATE = true" "HTTP_PORT = 3300" \
+for line in "DISABLE_REGISTRATION = true" "REQUIRE_SIGNIN_VIEW = true" "FORCE_PRIVATE = false" "DEFAULT_PRIVATE = public" "HTTP_PORT = 3300" \
   "ROOT_URL = http://forge.home.arpa:3300/" "DOMAIN = forge.home.arpa" "INSTALL_LOCK = true" "DB_TYPE = postgres"; do
   t_expect_eq "$(grep -cxF "${line}" "${INI}")" "1" "app.ini has '${line}'"
 done

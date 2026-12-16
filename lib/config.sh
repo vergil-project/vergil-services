@@ -95,7 +95,12 @@ print(os.path.realpath(expanded))
 _config_set() {
   local key="$1" value="$2"
   case "${key}" in
-    SERVICES_DATA_DISK | SERVICES_VM | FORGE_ORG | FORGE_HUMAN_USER | FORGE_ADMIN_USER | FORGE_AGENT_USER | FORGE_RELEASE_TEAM | FORGE_AGENTS_TEAM)
+    FORGE_ORG)
+      # Removed in epic vergil-project/.github#2172 task 1a: the org is an input to each command (--org).
+      err "config.env: FORGE_ORG is removed; remove the line from ${SERVICES_CONFIG_DIR}/config.env. Each command takes its org by --org"
+      return 1
+      ;;
+    SERVICES_DATA_DISK | SERVICES_VM | FORGE_HUMAN_USER | FORGE_ADMIN_USER | FORGE_AGENT_USER | FORGE_RELEASE_TEAM | FORGE_AGENTS_TEAM)
       [[ "${value}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { err "config.env: ${key}='${value}' is not a plain name (letters, digits, '.', '_', '-')"; return 1; }
       ;;
     SERVICES_DATA_DISK_SIZE)
@@ -167,7 +172,7 @@ if internal.overlaps(front):
 # config_load: set the configuration from its defaults, ~/.config/vergil-services/config.env
 # (KEY=VALUE lines; never sourced, so a value is never executed) and identities.toml.
 # Sets SERVICES_DATA_DISK (read only by the first bootstrap), SERVICES_DATA_DISK_SIZE,
-# SERVICES_SNAPSHOT_DIR, SERVICES_VM, FORGE_ORG, FORGE_PORT, SERVICES_ADDRESS, the schedule's
+# SERVICES_SNAPSHOT_DIR, SERVICES_VM, FORGE_PORT, SERVICES_ADDRESS, the schedule's
 # SERVICES_BACKUP_TIME, SERVICES_RESTORE_TEST_DAY and SERVICES_RESTORE_TEST_TIME, and the
 # account and team names (FORGE_HUMAN_USER, FORGE_ADMIN_USER, FORGE_AGENT_USER,
 # FORGE_RELEASE_TEAM, FORGE_AGENTS_TEAM: the only place these names are written) and
@@ -177,7 +182,6 @@ config_load() {
   SERVICES_DATA_DISK_SIZE="256GiB"
   SERVICES_SNAPSHOT_DIR="${HOME}/dev/services-snapshots"
   SERVICES_VM="services"
-  FORGE_ORG="home"
   FORGE_HUMAN_USER="pmoore"
   FORGE_ADMIN_USER="forge-admin"
   FORGE_AGENT_USER="agent-user"

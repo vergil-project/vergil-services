@@ -83,8 +83,17 @@ t_expect_rc 1 "config_load exits 1 on a malformed identities.toml"
 
 # Defaults and FORGE_PORT
 t_write_identities "~/dev/projects"
-t_run "source '${T_ROOT}/lib/config.sh'; config_load && echo \"\${FORGE_PORT} \${SERVICES_DATA_DISK} \${SERVICES_DATA_DISK_SIZE} \${SERVICES_VM} \${FORGE_ORG} \${SERVICES_ADDRESS} \${SERVICES_SNAPSHOT_DIR}\""
-t_expect_out "3300 services-data 256GiB services home 192.168.104.1 ${HOME}/dev/services-snapshots" "every default is as the plan gives it, FORGE_PORT 3300"
+t_run "source '${T_ROOT}/lib/config.sh'; config_load && echo \"\${FORGE_PORT} \${SERVICES_DATA_DISK} \${SERVICES_DATA_DISK_SIZE} \${SERVICES_VM} \${SERVICES_ADDRESS} \${SERVICES_SNAPSHOT_DIR}\""
+t_expect_out "3300 services-data 256GiB services 192.168.104.1 ${HOME}/dev/services-snapshots" "every default is as the plan gives it, FORGE_PORT 3300"
+t_run "source '${T_ROOT}/lib/config.sh'; config_load && echo \"[\${FORGE_ORG-unset}]\""
+t_expect_out "[unset]" "FORGE_ORG is no longer set: every org is named by --org"
+t_write_config "FORGE_ORG=home"
+t_run "source '${T_ROOT}/lib/config.sh'; config_load"
+t_expect_rc 1 "a config.env that still sets FORGE_ORG makes config_load exit 1"
+t_expect_out "FORGE_ORG" "the refusal names the key FORGE_ORG"
+t_expect_out "remove the line" "the refusal says to remove the line"
+t_expect_no_out "unknown key" "the refusal for FORGE_ORG is not the generic unknown-key error"
+rm -f "${HOME}/.config/vergil-services/config.env"
 
 for bad in 80 0 abc 1023 65536 3300x ""; do
   t_write_config "FORGE_PORT=${bad}"

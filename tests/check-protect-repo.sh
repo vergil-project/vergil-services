@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # tests/check-protect-repo.sh - protect-repo: branch protection of develop and main, the tag
 # protection of every tag, and the read-back (plan task 4, Review focus 23; the record's
-# FORGE_CAPABILITIES bodies). The forge is the fake of tests/lib/forge-fake.sh.
+# FORGE_CAPABILITIES bodies; epic vergil-project/.github#2172 task 1a, the org as an input). The
+# forge is the fake of tests/lib/forge-fake.sh.
 # shellcheck disable=SC2016 # patterns match literal text
 set -uo pipefail
 # shellcheck source=/dev/null
@@ -27,27 +28,47 @@ logged() { grep -F -- "$1" "${T_LOG}" || true; }
 
 # --- usage: exit 2 and no forge call ---
 forge_fake_reset
-protect "playground"
+protect "--org home playground"
 t_expect_rc 2 "no --require-check is a usage error"
 t_expect_test "no --require-check makes no forge call" -z "$(grep -E "^(curl|forgejo) " "${T_LOG}" || true)"
 forge_fake_reset
-protect "playground --require-check"
+protect "--org home playground --require-check"
 t_expect_rc 2 "--require-check with no value is a usage error"
 forge_fake_reset
-protect "playground --require-check '' "
+protect "--org home playground --require-check '' "
 t_expect_rc 2 "an empty check context is a usage error"
 forge_fake_reset
-protect "playground --bogus x --require-check '${CTX}'"
+protect "--org home playground --bogus x --require-check '${CTX}'"
 t_expect_rc 2 "an unknown flag is a usage error"
 forge_fake_reset
-protect "--require-check '${CTX}'"
+protect "--org home --require-check '${CTX}'"
 t_expect_rc 2 "a missing repository is a usage error"
+forge_fake_reset
+protect "--org home playground extra --require-check '${CTX}'"
+t_expect_rc 2 "a second positional argument is a usage error"
+forge_fake_reset
+protect "--org --require-check '${CTX}'"
+t_expect_rc 2 "--org with no value is a usage error"
+forge_fake_reset
+protect "--org 'not a name' playground --require-check '${CTX}'"
+t_expect_rc 2 "an --org that is not a plain name is a usage error"
+forge_fake_reset
+protect "--org home --org vergil-project playground --require-check '${CTX}'"
+t_expect_rc 2 "a second --org is a usage error"
 t_expect_test "the usage errors make no forge call" -z "$(grep -E "^(curl|forgejo) " "${T_LOG}" || true)"
+
+# --- --org is required: without it, exit 2 naming the flag, and no forge call ---
+forge_fake_reset
+protect "playground --require-check '${CTX}'"
+t_expect_rc 2 "protect-repo with no --org exits 2"
+t_expect_out "--org" "the refusal names the --org flag"
+t_expect_test "a missing --org makes no forge call" -z "$(grep -E "^(curl|forgejo) " "${T_LOG}" || true)"
 
 # --- a fresh run: the record's bodies ---
 forge_fake_reset
-protect "playground --require-check '${CTX}'"
+protect "--org home playground --require-check '${CTX}'"
 t_expect_rc 0 "protect-repo succeeds on a fresh repository"
+t_expect_out "protected home/playground: develop, main and every tag" "the success line names the org and the repository"
 main_body="$(logged 'POST /repos/home/playground/branch_protections' | grep 'main' || true)"
 dev_body="$(logged 'POST /repos/home/playground/branch_protections' | grep 'develop' || true)"
 t_expect_test "the main rule is created" -n "${main_body}"
@@ -72,9 +93,18 @@ t_expect_eq "$(forge_fake_throwaways)" "0" "the throwaway is deleted after the r
 t_expect_log "admin user delete --username vrg-setup-" "the session ends with forgejo admin user delete"
 t_expect_eq "$(grep -c 'as=forge-admin' "${T_LOG}" || true)" "0" "no call uses the admin account's token"
 
+# --- the org is the one --org names: its repositories are addressed under it, nowhere else ---
+forge_fake_reset
+protect "--org vergil-project-trial playground --require-check '${CTX}'"
+t_expect_rc 0 "protect-repo succeeds for another org"
+t_expect_eq "$(logged 'curl POST /repos/vergil-project-trial/playground/branch_protections' | grep -c . || true)" "2" "both branch rules are sent to /repos/vergil-project-trial/playground"
+t_expect_eq "$(logged 'curl POST /repos/vergil-project-trial/playground/tag_protections' | grep -c . || true)" "1" "the tag rule is sent to /repos/vergil-project-trial/playground"
+t_expect_eq "$(grep -c '/repos/home/' "${T_LOG}" || true)" "0" "no call is addressed to the home org"
+t_expect_out "protected vergil-project-trial/playground" "the success line names the other org"
+
 # --- a second run updates the rules in place ---
 : >"${T_LOG}"
-protect "playground --require-check '${CTX}'"
+protect "--org home playground --require-check '${CTX}'"
 t_expect_rc 0 "a second run succeeds"
 t_expect_eq "$(grep -c 'POST /repos/home/playground/branch_protections' "${T_LOG}" || true)" "0" "a second run creates no branch rule"
 t_expect_eq "$(grep -c 'PATCH /repos/home/playground/branch_protections/' "${T_LOG}" || true)" "2" "a second run updates each branch rule"
@@ -83,14 +113,14 @@ t_expect_eq "$(grep -c 'PATCH /repos/home/playground/tag_protections/' "${T_LOG}
 
 # --- several contexts: exactly the values given, and each one ---
 forge_fake_reset
-protect "playground --require-check 'first' --require-check 'second check'"
+protect "--org home playground --require-check 'first' --require-check 'second check'"
 t_expect_rc 0 "two check contexts are accepted"
 t_expect_test "the contexts are exactly the two values, in order" -n "$(logged 'POST /repos/home/playground/branch_protections' | grep -F '"status_check_contexts":["first","second check"]' || true)"
 
 # --- a read-back that differs exits 1, naming the field ---
 forge_fake_reset
 echo 's/"enable_push":false/"enable_push":true/' >"${S}/tamper"
-protect "playground --require-check '${CTX}'"
+protect "--org home playground --require-check '${CTX}'"
 t_expect_rc 1 "a branch read-back that differs exits 1"
 t_expect_out "develop" "the failure names the branch"
 t_expect_out "enable_push" "the failure names the field"
@@ -98,7 +128,7 @@ rm -f "${S}/tamper"
 
 forge_fake_reset
 echo 's/"whitelist_teams":\["release"\]/"whitelist_teams":[]/' >"${S}/tamper"
-protect "playground --require-check '${CTX}'"
+protect "--org home playground --require-check '${CTX}'"
 t_expect_rc 1 "a tag read-back that differs exits 1"
 t_expect_out "whitelist_teams" "the failure names the tag field"
 t_expect_eq "$(forge_fake_throwaways)" "0" "the throwaway is deleted after a failed read-back"

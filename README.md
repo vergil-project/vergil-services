@@ -14,7 +14,7 @@ Vergil's portable services host: a Lima VM, its services (Forgejo first) and the
 - [The runner and its job runtime](#the-runner-and-its-job-runtime)
 - [The forge's accounts, protection and the agent token](#the-forges-accounts-protection-and-the-agent-token)
 - [Data-disk ownership](#data-disk-ownership)
-- [Sign-in and private repositories](#sign-in-and-private-repositories)
+- [Sign-in and visibility](#sign-in-and-visibility)
 - [Mermaid diagrams](#mermaid-diagrams)
 - [Accepted constraint: the local socket](#accepted-constraint-the-local-socket)
 - [The active disk](#the-active-disk)
@@ -66,9 +66,9 @@ and the managed Python that `vrg-host` installs with `uv`.
 | `bin/services restore-test [<snapshot>]` | Restores the newest verified snapshot (or the one named) into a throwaway VM and checks it; deletes the throwaway VM and disk and records the result in the snapshot. A result that `backup.log` cannot take is an error naming the log: no pass is printed and it exits 1. See [The restore test and the schedule](#the-restore-test-and-the-schedule). |
 | `bin/services schedule install\|remove\|status` | Installs, removes or reports the two per-user launchd agents: the daily `backup --scheduled` and the weekly `restore-test --scheduled`. See [The restore test and the schedule](#the-restore-test-and-the-schedule). |
 | `bin/services upgrade` | Backs up, starts whatever `versions.env` pins, and checks the running version and image digests against the pins. |
-| `bin/services setup-accounts` | Creates the forge's accounts, the private organization `FORGE_ORG`, its `release` and `agents` teams, the agent's limits and the agent's token, and checks the agent's limits. Idempotent. See [The forge's accounts, protection and the agent token](#the-forges-accounts-protection-and-the-agent-token). |
-| `bin/services update-agents-units` | Brings an existing `agents` team's units to the configured set (`FORGE_AGENTS_UNITS`) through the run's throwaway administrator, then reads the team back. It never touches the team's members, repositories or `can_create_org_repo`, creates no account, prints no password or token, and is safe to re-run. `setup-accounts` still refuses a team whose units differ, and `up` does not apply it. See [Changing the agents team's units](docs/operating.md#changing-the-agents-teams-units). |
-| `bin/services protect-repo <repo> --require-check <context>...` | Protects `develop` and `main` of `FORGE_ORG/<repo>`, and every tag, then reads each rule back. At least one `--require-check` is required. |
+| `bin/services setup-accounts --org <org> [--org <org>]...` | Creates the forge's accounts, then for each `--org` the public organization, its `release` and `agents` teams and the agent in `agents`, and the agent's limits and the agent's token, and checks the agent's limits. Every org is named by `--org`, with no default; at least one is required. Idempotent. See [The forge's accounts, protection and the agent token](#the-forges-accounts-protection-and-the-agent-token) and [Sign-in and visibility](#sign-in-and-visibility). |
+| `bin/services update-agents-units --org <org> [--org <org>]...` | Brings each org's existing `agents` team's units to the configured set (`FORGE_AGENTS_UNITS`) through the run's throwaway administrator, then reads each team back. It never touches the team's members, repositories or `can_create_org_repo`, creates no account, prints no password or token, and is safe to re-run. `setup-accounts` still refuses a team whose units differ, and `up` does not apply it. See [Changing the agents team's units](docs/operating.md#changing-the-agents-teams-units). |
+| `bin/services protect-repo --org <org> <repo> --require-check <context>...` | Protects `develop` and `main` of `<org>/<repo>`, and every tag, then reads each rule back. `--org` is required, with no default, and at least one `--require-check` is required; a missing `--org` exits 2 naming it. |
 | `bin/services rotate-agent-token` | Deletes every `agent-user` token on the forge, mints a new one and writes its file. The control for a token that must stop working, and the remedy after a data reset or a restore. It also works with no token file, or with the forge holding none. |
 | `bin/services revoke-agent-token` | Deletes every `agent-user` token on the forge and removes the token file, minting nothing. The response to a suspected exposure: the agent VMs then hold a token the forge refuses until `rotate-agent-token` runs. |
 
@@ -97,7 +97,7 @@ VM's stored rule at run time.
 `config.env` holds `KEY=VALUE` lines; it is read, never sourced, and an unknown key is refused. The keys:
 `SERVICES_DATA_DISK` (default `services-data`; read only by the first `bootstrap`),
 `SERVICES_DATA_DISK_SIZE` (`256GiB`), `SERVICES_SNAPSHOT_DIR` (`~/dev/services-snapshots`),
-`SERVICES_VM` (`services`), `FORGE_ORG` (`home`), `FORGE_HUMAN_USER` (`pmoore`), `FORGE_ADMIN_USER` (`forge-admin`), `FORGE_AGENT_USER` (`agent-user`), `FORGE_RELEASE_TEAM` (`release`), `FORGE_AGENTS_TEAM` (`agents`), `FORGE_PORT` (`3300`), `SERVICES_ADDRESS`
+`SERVICES_VM` (`services`), `FORGE_HUMAN_USER` (`pmoore`), `FORGE_ADMIN_USER` (`forge-admin`), `FORGE_AGENT_USER` (`agent-user`), `FORGE_RELEASE_TEAM` (`release`), `FORGE_AGENTS_TEAM` (`agents`), `FORGE_PORT` (`3300`), `SERVICES_ADDRESS`
 (`192.168.104.1`), and the schedule's `SERVICES_BACKUP_TIME` (`03:30`), `SERVICES_RESTORE_TEST_DAY`
 (`Sunday`) and `SERVICES_RESTORE_TEST_TIME` (`04:30`). The projects directory is not here: it is read from the top-level `projects_dir` of
 `~/.config/vergil/identities.toml` (epic
@@ -394,7 +394,7 @@ merged the PR itself about 20 seconds later, when `spike / check (pull_request)`
 
 None of organization owners, site admins and the job token bypasses it.
 
-**Sign-in and visibility.** The organization `home` was created private through the API. With
+**Sign-in at V1 (the record, under the private rule that epic #2172 section 7.4 replaces).** The organization `home` was created private through the API. With
 `REQUIRE_SIGNIN_VIEW=true`, `FORCE_PRIVATE=true` and a private organization, unauthenticated requests from the
 agent VM (an identity with no forge account), through both `forge.home.arpa:3300` and `host.lima.internal:3300`,
 and from a job, got: 403 for `/api/v1/users/pmoore`, `/api/v1/orgs/home`, `/api/v1/repos/home/playground` and
@@ -444,8 +444,13 @@ the last administrator, and is deleted once `forge-admin` exists. Then:
 - opens the run's own throwaway administrator, for the API calls only, and creates `FORGE_HUMAN_USER` (`pmoore`)
   and `FORGE_AGENT_USER` (`agent-user`). The human and admin accounts get a generated password, printed once; the
   agent's is dropped, since it authenticates by token alone;
-- creates the organization `FORGE_ORG` owned by the human account, private, and refuses an existing one that is
-  not private;
+- takes each org from its `--org` flag (at least one; none, or a bad or repeated one, exits 2 naming the flag) and,
+  for each org in turn, creates the organization owned by the human account, public, or switches an existing private
+  one to public (`changed the organization <org> from private to public`), reads it back, and refuses any other
+  visibility. Every organization and repository is public inside the sealed instance, not private (epic
+  [vergil-project/.github#2172](https://github.com/vergil-project/.github/issues/2172) section 7.4). Then every
+  private repository of the organization is switched to public, one line each (`changed the repository <org>/<repo>
+  from private to public`), and read back;
 - creates the team `FORGE_RELEASE_TEAM` (member: the human account) and the team `FORGE_AGENTS_TEAM` (member:
   the agent), each with write on every repository of the organization. Forgejo 17.0.2 refuses a team that names no
   units, and it sets a team's permission to the lowest mode of its units, so each team names its units, all at
@@ -591,12 +596,19 @@ The Mac's Apple virtiofs mount enforced none of this inside the guest, which is 
 data disk formatted inside the VM, where a non-owner uid can neither read an owner-only file nor write into
 an owner-only directory.
 
-## Sign-in and private repositories
+## Sign-in and visibility
 
-Nothing on the forge is visible without signing in. `app.ini` sets `[service] REQUIRE_SIGNIN_VIEW = true`,
-`[service] DISABLE_REGISTRATION = true` and `[repository] FORCE_PRIVATE = true` (every repository, present
-and future, is private), and the organization is created private by a later task. An unauthenticated
-request, from any VM or any job, reads no user, organization or repository content.
+Sign-in is required for every view. `app.ini` sets `[service] REQUIRE_SIGNIN_VIEW = true` and
+`[service] DISABLE_REGISTRATION = true`, so an unauthenticated request, from any VM or any job, reads no user,
+organization or repository content.
+
+Inside the sealed instance every organization and every repository is public, not private (epic
+[vergil-project/.github#2172](https://github.com/vergil-project/.github/issues/2172) section 7.4, which reverses
+the private rule of #1996 section 5.1). `app.ini` sets `[repository] FORCE_PRIVATE = false` and
+`[repository] DEFAULT_PRIVATE = public`, so a repository created later starts public. `setup-accounts` makes each
+`--org` public (or switches it from private) and switches every private repository of it to public, reading each
+back. Only the fleet's accounts exist on the forge, so this exposes nothing beyond them. The organization `home`
+is the public scratch org for ad-hoc repositories Vergil does not manage; nothing managed lives there.
 
 ## Mermaid diagrams
 

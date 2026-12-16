@@ -57,7 +57,7 @@ rm -rf "${LOCKDIR}"
 # --- the forge's commands take the same lock and make no forge call while it is held ---
 healthy
 make_lock "${LIVE_PID}" "${T_BOOT_SEC}" backup
-for cmd in "setup-accounts" "update-agents-units" "protect-repo playground --require-check spike" "rotate-agent-token" "revoke-agent-token"; do
+for cmd in "setup-accounts --org home" "update-agents-units --org home" "protect-repo --org home playground --require-check spike" "rotate-agent-token" "revoke-agent-token"; do
   : >"${T_LOG}"
   t_run "'${SVC}' ${cmd}"
   t_expect_rc 1 "${cmd%% *} exits 1 while another command holds the lock"

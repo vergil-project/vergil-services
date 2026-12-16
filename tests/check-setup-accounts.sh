@@ -48,7 +48,7 @@ t_expect_rc_quiet() {
 
 # --- a fresh forge (Review focus 4 and the account calls) ---
 forge_fake_reset
-setup "cmd_setup_accounts"
+setup "cmd_setup_accounts --org home"
 t_expect_rc 0 "a fresh forge is set up"
 t_expect_eq "$(count '^forgejo admin user create --username')" "4" "exactly the three accounts and one throwaway administrator are created"
 t_expect_eq "$(grep -F 'admin user create --username ' "${T_LOG}" | grep -cv 'vrg-setup-')" "3" "three of the creates are the named accounts"
@@ -64,7 +64,7 @@ t_expect_eq "$(grep -c 'PW-forge-admin-' <<<"${T_OUT}" || true)" "1" "the admin'
 t_expect_test "no throwaway password reaches the output, the log or any file" -z "$(grep -rl 'PW-vrg-setup-' "${T_TMP}" || true)"
 
 t_expect_log "curl POST /admin/users/pmoore/orgs as=vrg-setup-" "the organization is created through the throwaway administrator"
-t_expect_log '{"username":"home","visibility":"private"}' "the organization is created private"
+t_expect_log '{"username":"home","visibility":"public"}' "the organization is created public (epic #2172 §7.4: every org is public inside the sealed instance)"
 t_expect_eq "$(count 'curl POST /orgs/home/teams ')" "2" "exactly two teams are created"
 t_expect_log 'body={"name":"release","permission":"write","includes_all_repositories":true,"can_create_org_repo":false,"units_map":{"repo.code":"write","repo.pulls":"write","repo.releases":"write"}}' "the release team is created with write on code, pulls and releases, and no repository creation"
 t_expect_log 'body={"name":"agents","permission":"write","includes_all_repositories":true,"can_create_org_repo":false,"units_map":{"repo.actions":"write","repo.code":"write","repo.issues":"write","repo.pulls":"write"}}' "the agents team is created with write on actions, code, issues and pulls, and no repository creation"
@@ -131,7 +131,7 @@ t_expect_eq "$(grep -c 'admin user create --username forge-admin .*--admin' "${T
 # --- a second run creates nothing and leaves the token file unchanged ---
 before="$(shasum -a 256 "${TOKFILE}")"
 : >"${T_LOG}"
-setup "cmd_setup_accounts"
+setup "cmd_setup_accounts --org home"
 t_expect_rc 0 "a second run succeeds"
 t_expect_eq "$(count '^forgejo admin user create --username')" "1" "the second run creates only its throwaway administrator"
 t_expect_eq "$(count 'POST /admin/users/pmoore/orgs')" "0" "the second run does not create the organization again"
@@ -148,7 +148,7 @@ t_expect_test "the second run prints no password" -z "$(grep 'PW-' <<<"${T_OUT}"
 # the token file, mints nothing, sends no PATCH, reads the limits back and runs only the checks ---
 before="$(shasum -a 256 "${TOKFILE}")"
 : >"${T_LOG}"
-setup "cmd_setup_accounts"
+setup "cmd_setup_accounts --org home"
 t_expect_rc 0 "a rerun from the live state completes"
 t_expect_eq "$(grep -F 'admin user create --username ' "${T_LOG}" | grep -cv 'vrg-setup-' || true)" "0" "the rerun creates no named account"
 t_expect_eq "$(count 'PATCH /admin/users/agent-user')" "0" "the rerun sends no PATCH for the agent's limits"
@@ -173,7 +173,7 @@ t_expect_test "the rerun's log holds no token" -z "$(grep -F -- "$(<"${TOKFILE}"
 forge_fake_reset
 rm -rf "${HOME}/.config/vergil/forge"
 touch "${S}/limit-ignored"
-setup "cmd_setup_accounts"
+setup "cmd_setup_accounts --org home"
 t_expect_rc 1 "a PATCH the forge ignores fails the limit read-back"
 t_expect_holds "the read-back failure names max_repo_creation with the expected and read values" "max_repo_creation reads back as -1, expected 0" "${T_OUT}"
 t_expect_holds "the read-back failure names allow_create_organization with the expected and read values" "allow_create_organization reads back as t, expected f" "${T_OUT}"
@@ -186,7 +186,7 @@ rm -f "${S}/limit-ignored"
 forge_fake_reset
 rm -rf "${HOME}/.config/vergil/forge"
 touch "${S}/db-fail"
-setup "cmd_setup_accounts"
+setup "cmd_setup_accounts --org home"
 t_expect_rc 1 "an unreadable limit row fails the setup"
 t_expect_holds "the failure names the unreadable row" "cannot read the limits of agent-user from the forge's database" "${T_OUT}"
 t_expect_eq "$(forge_fake_throwaways)" "0" "the throwaway is deleted after an unreadable row"
@@ -195,7 +195,7 @@ rm -f "${S}/db-fail"
 forge_fake_reset
 rm -rf "${HOME}/.config/vergil/forge"
 touch "${S}/db-malformed"
-setup "cmd_setup_accounts"
+setup "cmd_setup_accounts --org home"
 t_expect_rc 1 "a limit row of another shape fails the setup"
 t_expect_holds "the failure names the malformed row" "other than one row of max_repo_creation|allow_create_organization|is_admin" "${T_OUT}"
 rm -f "${S}/db-malformed"
@@ -218,7 +218,7 @@ t_expect_eq "$(count 'forgejo_db_query')" "0" "no SQL is sent for an agent name 
 forge_fake_reset
 rm -rf "${HOME}/.config/vergil/forge"
 touch "${S}/limit-as-403"
-setup "cmd_setup_accounts"
+setup "cmd_setup_accounts --org home"
 t_expect_rc 1 "a 403 with a limit message, not the scope refusal, fails the scope check"
 t_expect_holds "the failure names the personal-repository scope check" "scope check: the agent token cannot create a personal repository" "${T_OUT}"
 t_expect_holds "the failure names the message it got" "user has reached maximum limit of repositories" "${T_OUT}"
@@ -229,7 +229,7 @@ rm -f "${S}/limit-as-403"
 forge_fake_reset
 rm -rf "${HOME}/.config/vergil/forge"
 printf 'POST /user/repos\n' >"${S}/fail"
-setup "cmd_setup_accounts"
+setup "cmd_setup_accounts --org home"
 t_expect_rc 1 "a 500 from the personal-repository probe fails the scope check"
 t_expect_holds "the failure names the scope check, not a limit" "scope check: the agent token cannot create a personal repository" "${T_OUT}"
 t_expect_holds "the failure names the 500" "HTTP 500; expected a 403 refusal" "${T_OUT}"
@@ -240,7 +240,7 @@ printf '%s' "0000000000000000000000000000000000000000" >"${TOKFILE}"
 chmod 0600 "${TOKFILE}"
 before="$(shasum -a 256 "${TOKFILE}")"
 : >"${T_LOG}"
-setup "cmd_setup_accounts"
+setup "cmd_setup_accounts --org home"
 t_expect_rc 1 "a token file that does not match the forge exits 1"
 t_expect_out "${MISMATCH}" "the mismatch names rotate-agent-token, exactly"
 t_expect_eq "$(count 'generate-access-token -u agent-user')" "0" "a mismatch mints nothing"
@@ -248,7 +248,7 @@ t_expect_eq "$(shasum -a 256 "${TOKFILE}")" "${before}" "a mismatch leaves the f
 
 rm -f "${TOKFILE}"
 : >"${T_LOG}"
-setup "cmd_setup_accounts"
+setup "cmd_setup_accounts --org home"
 t_expect_rc 1 "no token file while the forge holds a token exits 1"
 t_expect_out "${MISMATCH}" "the missing-file refusal names rotate-agent-token, exactly"
 t_expect_eq "$(count 'generate-access-token -u agent-user')" "0" "a missing file while the forge holds a token mints nothing"
@@ -260,7 +260,7 @@ rm -rf "${HOME}/.config/vergil/forge"
 mkdir -p "${S}/users"
 echo "admin=1" >"${S}/users/vrg-setup-leftover-1"
 echo "admin=1" >"${S}/users/not-a-throwaway"
-setup "cmd_setup_accounts"
+setup "cmd_setup_accounts --org home"
 t_expect_rc 0 "setup runs over a leftover throwaway administrator"
 t_expect_test "the leftover is deleted" ! -e "${S}/users/vrg-setup-leftover-1"
 t_expect_test "an administrator without the prefix is left alone" -e "${S}/users/not-a-throwaway"
@@ -274,7 +274,7 @@ forge_fake_reset
 rm -rf "${HOME}/.config/vergil/forge"
 mkdir -p "${S}/users"
 echo "admin=1" >"${S}/users/vrg-setup-61702-980918447"
-setup "cmd_setup_accounts"
+setup "cmd_setup_accounts --org home"
 t_expect_rc 0 "a rerun over a lone leftover administrator completes"
 t_expect_holds "the run says the leftover is the last administrator and waits for forge-admin" "vrg-setup-61702-980918447 is the last administrator" "${T_OUT}"
 t_expect_test "the lone leftover is deleted" ! -e "${S}/users/vrg-setup-61702-980918447"
@@ -297,14 +297,14 @@ rm -rf "${HOME}/.config/vergil/forge"
 mkdir -p "${S}/users"
 echo "admin=1" >"${S}/users/vrg-setup-deferred-1"
 touch "${S}/fail-delete"
-setup "cmd_setup_accounts"
+setup "cmd_setup_accounts --org home"
 t_expect_rc 1 "a failed deletion of a deferred leftover exits 1"
 t_expect_holds "the deletion failure names the leftover" "cannot delete the earlier throwaway administrator vrg-setup-deferred-1" "${T_OUT}"
 t_expect_holds "the deletion failure's hint says rerunning setup-accounts removes it" "rerun bin/services setup-accounts" "${T_OUT}"
 t_expect_test "the failed leftover is still there" -e "${S}/users/vrg-setup-deferred-1"
 rm -f "${S}/fail-delete"
 : >"${T_LOG}"
-setup "cmd_setup_accounts"
+setup "cmd_setup_accounts --org home"
 t_expect_rc 0 "a rerun removes the deferred leftover once forge-admin exists"
 t_expect_test "the rerun deletes the leftover" ! -e "${S}/users/vrg-setup-deferred-1"
 t_expect_eq "$(forge_fake_throwaways)" "0" "no vrg-setup-* account remains after the rerun"
@@ -314,7 +314,8 @@ t_expect_eq "$(forge_fake_throwaways)" "0" "no vrg-setup-* account remains after
 RELEASE_UNITS='{"repo.code":"write","repo.pulls":"write","repo.releases":"write"}'
 AGENTS_UNITS='{"repo.actions":"write","repo.code":"write","repo.issues":"write","repo.pulls":"write"}'
 # live_forge: the live forge's state after the accounts and the organization: forge-admin, the
-# human and agent accounts, and the private organization home. No team, and no token file.
+# human and agent accounts, and the organization home, private as the earlier rule made it. No team,
+# and no token file.
 live_forge() {
   forge_fake_reset
   rm -rf "${HOME}/.config/vergil/forge"
@@ -328,12 +329,12 @@ live_forge() {
 # the live forge's rerun: the accounts and the organization exist, so they are skipped; the teams,
 # the token and the checks are made, and no password is printed.
 live_forge
-setup "cmd_setup_accounts"
+setup "cmd_setup_accounts --org home"
 t_expect_rc 0 "the live forge's rerun completes"
 t_expect_holds "the rerun finds forge-admin" "the account forge-admin exists" "${T_OUT}"
 t_expect_holds "the rerun finds the human account" "the account pmoore exists" "${T_OUT}"
 t_expect_holds "the rerun finds the agent account" "the account agent-user exists" "${T_OUT}"
-t_expect_holds "the rerun finds the organization" "the organization home exists" "${T_OUT}"
+t_expect_holds "the rerun switches the private organization to public" "changed the organization home from private to public" "${T_OUT}"
 t_expect_holds "the rerun creates the release team" "created the team release" "${T_OUT}"
 t_expect_holds "the rerun creates the agents team" "created the team agents" "${T_OUT}"
 t_expect_holds "the rerun mints the agent token" "minted the agent token and wrote" "${T_OUT}"
@@ -345,9 +346,9 @@ t_expect_test "the rerun writes the token file" -f "${TOKFILE}"
 # an existing release team with other units is an error, and it is not recreated
 live_forge
 forge_fake_team home release '{"repo.code":"write"}' false
-setup "cmd_setup_accounts"
+setup "cmd_setup_accounts --org home"
 t_expect_rc 1 "an existing release team with other units exits 1"
-t_expect_holds "the mismatch names the release team and the units field" "the team release differs from what setup asks, in: units_map" "${T_OUT}"
+t_expect_holds "the mismatch names the release team and the units field" "the team release in home differs from what setup asks, in: units_map" "${T_OUT}"
 t_expect_eq "$(count 'POST /orgs/home/teams')" "0" "an existing team with other units is not recreated"
 t_expect_eq "$(count 'generate-access-token -u agent-user')" "0" "no agent token is minted after a team differs"
 
@@ -355,18 +356,18 @@ t_expect_eq "$(count 'generate-access-token -u agent-user')" "0" "no agent token
 live_forge
 forge_fake_team home release "${RELEASE_UNITS}" false
 forge_fake_team home agents "${AGENTS_UNITS}" true
-setup "cmd_setup_accounts"
+setup "cmd_setup_accounts --org home"
 t_expect_rc 1 "an existing agents team that may create repositories exits 1"
-t_expect_holds "the mismatch names the agents team and the can_create_org_repo field" "the team agents differs from what setup asks, in: can_create_org_repo" "${T_OUT}"
+t_expect_holds "the mismatch names the agents team and the can_create_org_repo field" "the team agents in home differs from what setup asks, in: can_create_org_repo" "${T_OUT}"
 t_expect_eq "$(count 'POST /orgs/home/teams')" "0" "the existing teams are not recreated"
 
 # a read-back after a create that differs: the release team is created, then its read-back names it
 forge_fake_reset
 rm -rf "${HOME}/.config/vergil/forge"
 echo 's/"repo.pulls":"write"/"repo.pulls":"read"/' >"${S}/team-tamper"
-setup "cmd_setup_accounts"
+setup "cmd_setup_accounts --org home"
 t_expect_rc 1 "a read-back after a create that differs exits 1"
-t_expect_holds "the read-back names the release team and the units field" "the team release differs from what setup asks, in: units_map" "${T_OUT}"
+t_expect_holds "the read-back names the release team and the units field" "the team release in home differs from what setup asks, in: units_map" "${T_OUT}"
 t_expect_eq "$(count 'POST /orgs/home/teams')" "1" "the release team is created once before its read-back fails"
 t_expect_eq "$(count 'generate-access-token -u agent-user')" "0" "no agent token is minted after a read-back that differs"
 rm -f "${S}/team-tamper"
@@ -374,13 +375,13 @@ rm -f "${S}/team-tamper"
 # a read-back of an existing team whose permission differs is an error, and nothing is recreated
 forge_fake_reset
 rm -rf "${HOME}/.config/vergil/forge"
-setup "cmd_setup_accounts"
+setup "cmd_setup_accounts --org home"
 t_expect_rc 0 "a fresh forge is set up before its team read-back is tampered with"
 echo 's/"permission":"write"/"permission":"read"/' >"${S}/team-tamper"
 : >"${T_LOG}"
-setup "cmd_setup_accounts"
+setup "cmd_setup_accounts --org home"
 t_expect_rc 1 "a read-back whose permission differs exits 1"
-t_expect_holds "the read-back names the release team and the permission field" "the team release differs from what setup asks, in: permission" "${T_OUT}"
+t_expect_holds "the read-back names the release team and the permission field" "the team release in home differs from what setup asks, in: permission" "${T_OUT}"
 t_expect_eq "$(count 'POST /orgs/home/teams')" "0" "a permission mismatch on an existing team creates no team"
 rm -f "${S}/team-tamper"
 
@@ -392,7 +393,7 @@ for mode in bad-header bad-row; do
   echo "admin=1" >"${S}/users/not-a-throwaway"
   echo "admin=1" >"${S}/users/vrg-setup-leftover-2"
   echo "${mode}" >"${S}/list-output"
-  setup "cmd_setup_accounts"
+  setup "cmd_setup_accounts --org home"
   t_expect_rc_quiet 1 "a user list with a ${mode} exits 1"
   t_expect_holds "the refusal says the list printed an unparsed line (${mode})" "forgejo admin user list printed a" "${T_OUT}"
   t_expect_test "a list with a ${mode} deletes no account" -e "${S}/users/vrg-setup-leftover-2"
@@ -405,7 +406,7 @@ forge_fake_reset
 rm -rf "${HOME}/.config/vergil/forge"
 mkdir -p "${S}/users"
 echo "admin=0" >"${S}/users/forge-admin"
-setup "cmd_setup_accounts"
+setup "cmd_setup_accounts --org home"
 t_expect_rc_quiet 1 "a forge-admin that is not an administrator exits 1"
 t_expect_holds "the refusal names forge-admin" "forge-admin" "${T_OUT}"
 t_expect_eq "$(count 'admin user create')" "0" "no account is created when forge-admin is not an administrator"
@@ -417,7 +418,7 @@ for mode in extra missing-second wrong-name reordered; do
   forge_fake_reset
   rm -rf "${HOME}/.config/vergil/forge"
   echo "${mode}" >"${S}/create-output"
-  setup "cmd_setup_accounts"
+  setup "cmd_setup_accounts --org home"
   t_expect_rc_quiet 1 "create output of the ${mode} kind is refused"
   t_expect_lacks "a refused ${mode} create prints no password" "PW-" "${T_OUT}"
   t_expect_lacks "a refused ${mode} create prints none of the created line" "has been successfully created" "${T_OUT}"
@@ -431,29 +432,29 @@ done
 forge_fake_reset
 rm -rf "${HOME}/.config/vergil/forge"
 echo "extra" >"${S}/create-output"
-setup "cmd_setup_accounts"
+setup "cmd_setup_accounts --org home"
 t_expect_holds "an extra line is named as an unexpected extra line" "printed an unexpected extra line" "${T_OUT}"
 forge_fake_reset
 rm -rf "${HOME}/.config/vergil/forge"
 echo "missing-second" >"${S}/create-output"
-setup "cmd_setup_accounts"
+setup "cmd_setup_accounts --org home"
 t_expect_holds "the old single-line format is refused as a missing 'New user' line" "did not print the 'New user' line" "${T_OUT}"
 forge_fake_reset
 rm -rf "${HOME}/.config/vergil/forge"
 echo "wrong-name" >"${S}/create-output"
-setup "cmd_setup_accounts"
+setup "cmd_setup_accounts --org home"
 t_expect_holds "a second line for another account is named as unexpected" "printed an unexpected second line" "${T_OUT}"
 forge_fake_reset
 rm -rf "${HOME}/.config/vergil/forge"
 echo "reordered" >"${S}/create-output"
-setup "cmd_setup_accounts"
+setup "cmd_setup_accounts --org home"
 t_expect_holds "reordered lines are named" "before the generated password line" "${T_OUT}"
 
 # --- a forced API failure midway still deletes the throwaway (Review focus 4) ---
 forge_fake_reset
 rm -rf "${HOME}/.config/vergil/forge"
 printf 'PUT /teams/\n' >"${S}/fail"
-setup "cmd_setup_accounts"
+setup "cmd_setup_accounts --org home"
 t_expect_rc 1 "a failed team membership exits 1"
 t_expect_out "PUT /teams/" "the failure names the call that failed"
 t_expect_out "500" "the failure names the status"
@@ -484,7 +485,7 @@ t_expect_test "the last administrator is kept" -e "${S}/users/only-admin"
 forge_fake_reset
 rm -rf "${HOME}/.config/vergil/forge"
 touch "${S}/repo-allowed"
-setup "cmd_setup_accounts"
+setup "cmd_setup_accounts --org home"
 t_expect_rc 1 "an agent repository creation that succeeds fails the setup"
 t_expect_out "201" "the failure names the status the agent got"
 t_expect_eq "$(forge_fake_throwaways)" "0" "the throwaway is still deleted after that failure"
@@ -494,7 +495,7 @@ t_expect_eq "$(forge_fake_throwaways)" "0" "the throwaway is still deleted after
 fresh_agent() {
   forge_fake_reset
   rm -rf "${HOME}/.config/vergil/forge"
-  t_run "${LIBS}; cmd_setup_accounts"
+  t_run "${LIBS}; cmd_setup_accounts --org home"
   : >"${T_LOG}"
 }
 
@@ -632,7 +633,7 @@ live_units_forge() {
 live_units_forge "${OLD_AGENTS}" false
 agents_id="$(cat "${S}/teams/home__agents")"
 : >"${T_LOG}"
-setup "cmd_update_agents_units"
+setup "cmd_update_agents_units --org home"
 t_expect_rc 0 "updating the agents team on a live forge exits 0"
 t_expect_eq "$(count "curl PATCH /teams/${agents_id} ")" "1" "exactly one PATCH of the agents team is sent"
 PATCH_BODY="$(grep -F "curl PATCH /teams/${agents_id} " "${T_LOG}" | sed 's/.*body=//')"
@@ -644,7 +645,7 @@ t_expect_eq "$(cat "${S}/repos/${agents_id}")" "$(printf 'home/playground\nhome/
 t_expect_eq "$(cat "${S}/members/$(cat "${S}/teams/home__release")")" "pmoore" "the release team's members are unchanged"
 t_expect_eq "$(count 'PUT /teams/')" "0" "no team membership is set"
 t_expect_eq "$(count 'POST /orgs/home/teams')" "0" "no team is created"
-t_expect_holds "the update says it updated the agents team, with the new units" "updated the team agents: it now holds write on the units repo.actions, repo.code, repo.issues, repo.pulls" "${T_OUT}"
+t_expect_holds "the update says it updated the agents team, with the new units" "updated the team agents in home: it now holds write on the units repo.actions, repo.code, repo.issues, repo.pulls" "${T_OUT}"
 t_expect_test "the update reads the members and the repositories before the PATCH" "$(grep -n -F "curl GET /teams/${agents_id}/members?" "${T_LOG}" | head -n1 | cut -d: -f1)" -lt "$(grep -n -F "curl PATCH /teams/${agents_id} " "${T_LOG}" | cut -d: -f1)"
 t_expect_log "curl GET /teams/${agents_id}/members?limit=50&page=2" "the members are paged until an empty page"
 t_expect_log "curl GET /teams/${agents_id}/repos?limit=50&page=2" "the repositories are paged until an empty page"
@@ -663,26 +664,26 @@ t_expect_log "admin user delete --username vrg-setup-" "the throwaway is deleted
 
 # a second update finds the units in place: no PATCH, and it says nothing was sent
 : >"${T_LOG}"
-setup "cmd_update_agents_units"
+setup "cmd_update_agents_units --org home"
 t_expect_rc 0 "a second update exits 0"
 t_expect_eq "$(count 'curl PATCH')" "0" "a second update sends no PATCH"
-t_expect_holds "a second update says the units are held and nothing was sent" "the team agents already holds write on the units repo.actions, repo.code, repo.issues, repo.pulls; nothing sent" "${T_OUT}"
+t_expect_holds "a second update says the units are held and nothing was sent" "the team agents in home already holds write on the units repo.actions, repo.code, repo.issues, repo.pulls; nothing sent" "${T_OUT}"
 t_expect_eq "$(forge_fake_throwaways)" "0" "a second update deletes its throwaway administrator"
 
 # no agents team: an error naming the team and setup-accounts; nothing is created
 live_forge
 forge_fake_team home release "${RELEASE_UNITS}" false
 : >"${T_LOG}"
-setup "cmd_update_agents_units"
+setup "cmd_update_agents_units --org home"
 t_expect_rc 1 "an update with no agents team exits 1"
-t_expect_holds "the refusal names the agents team and setup-accounts" "the team agents does not exist; run bin/services setup-accounts first" "${T_OUT}"
+t_expect_holds "the refusal names the agents team and setup-accounts" "the team agents does not exist in home; run bin/services setup-accounts --org home first" "${T_OUT}"
 t_expect_eq "$(count 'POST /orgs/home/teams')" "0" "an update with no agents team creates no team"
 t_expect_eq "$(count 'curl PATCH')" "0" "an update with no agents team sends no PATCH"
 
 # an agents team that may create repositories: an error naming the field; no PATCH
 live_units_forge "${OLD_AGENTS}" true
 : >"${T_LOG}"
-setup "cmd_update_agents_units"
+setup "cmd_update_agents_units --org home"
 t_expect_rc 1 "an update of a team that may create repositories exits 1"
 t_expect_holds "the refusal names can_create_org_repo" "in: can_create_org_repo" "${T_OUT}"
 t_expect_eq "$(count 'curl PATCH')" "0" "a team that differs in a field other than units is not patched"
@@ -691,9 +692,9 @@ t_expect_eq "$(count 'curl PATCH')" "0" "a team that differs in a field other th
 live_units_forge "${OLD_AGENTS}" false
 touch "${S}/team-patch-ignored"
 : >"${T_LOG}"
-setup "cmd_update_agents_units"
+setup "cmd_update_agents_units --org home"
 t_expect_rc 1 "a PATCH the read-back does not confirm exits 1"
-t_expect_holds "the read-back names the team and units_map" "the team agents differs from what update-agents-units sent, in: units_map" "${T_OUT}"
+t_expect_holds "the read-back names the team and units_map" "the team agents in home differs from what update-agents-units sent, in: units_map" "${T_OUT}"
 t_expect_eq "$(forge_fake_throwaways)" "0" "a failed read-back deletes the throwaway administrator"
 rm -f "${S}/team-patch-ignored"
 
@@ -701,16 +702,16 @@ rm -f "${S}/team-patch-ignored"
 live_units_forge "${OLD_AGENTS}" false
 touch "${S}/team-patch-clobbers-members"
 : >"${T_LOG}"
-setup "cmd_update_agents_units"
+setup "cmd_update_agents_units --org home"
 t_expect_rc 1 "a PATCH that changes the members exits 1"
-t_expect_holds "the member check names the members of the agents team" "the members of the team agents changed during the update" "${T_OUT}"
+t_expect_holds "the member check names the members of the agents team" "the members of the team agents in home changed during the update" "${T_OUT}"
 rm -f "${S}/team-patch-clobbers-members"
 
 # a 500 on the PATCH: exit 1, naming the call; the throwaway is still deleted, and no token is written
 live_units_forge "${OLD_AGENTS}" false
 printf 'PATCH /teams/\n' >"${S}/fail"
 : >"${T_LOG}"
-setup "cmd_update_agents_units"
+setup "cmd_update_agents_units --org home"
 t_expect_rc 1 "a forced 500 on the PATCH exits 1"
 t_expect_out "PATCH /teams/${agents_id} returned HTTP 500" "the failure names the PATCH and its status"
 t_expect_eq "$(forge_fake_throwaways)" "0" "the throwaway is deleted after a failed PATCH"
@@ -721,8 +722,143 @@ rm -f "${S}/fail"
 : >"${T_LOG}"
 setup "main update-agents-units extra"
 t_expect_rc 2 "update-agents-units with an argument exits 2"
-t_expect_out "update-agents-units takes no arguments" "the usage error names the command"
+t_expect_out "update-agents-units takes only --org <org>" "the usage error names the command and the flag"
 t_expect_eq "$(count 'curl')" "0" "update-agents-units with an argument makes no forge call"
+
+# --- any number of orgs (epic vergil-project/.github#2172 §7.4, "Any number of orgs"): --org repeats,
+# each org gets its own organization, teams and agents membership, and the scope probe runs once per org ---
+forge_fake_reset
+rm -rf "${HOME}/.config/vergil/forge"
+setup "cmd_setup_accounts --org vergil-project --org vergil-project-trial"
+t_expect_rc 0 "setup creates two orgs from two --org flags"
+t_expect_log '{"username":"vergil-project","visibility":"public"}' "the vergil-project org is created public"
+t_expect_log '{"username":"vergil-project-trial","visibility":"public"}' "the vergil-project-trial org is created public"
+t_expect_eq "$(count 'POST /orgs/vergil-project/teams')" "2" "the vergil-project org gets its release and agents teams"
+t_expect_eq "$(count 'POST /orgs/vergil-project-trial/teams')" "2" "the vergil-project-trial org gets its release and agents teams"
+for o in vergil-project vergil-project-trial; do
+  t_expect_eq "$(cat "${S}/orgs/${o}")" "visibility=public" "${o} is public"
+  t_expect_eq "$(cat "${S}/members/$(cat "${S}/teams/${o}__agents")")" "agent-user" "the agent is the only member of the ${o} agents team"
+  t_expect_eq "$(cat "${S}/members/$(cat "${S}/teams/${o}__release")")" "pmoore" "the human is the only member of the ${o} release team"
+  t_expect_holds "the first run passes the scope check for ${o}" "passed: scope check: the agent token cannot create a repository in the organization ${o} " "${T_OUT}"
+done
+t_expect_eq "$(count 'curl POST /orgs/vergil-project/repos as=agent-user')" "1" "the scope probe runs once for vergil-project"
+t_expect_eq "$(count 'curl POST /orgs/vergil-project-trial/repos as=agent-user')" "1" "the scope probe runs once for vergil-project-trial"
+t_expect_eq "$(count 'generate-access-token -u agent-user')" "1" "one agent token serves every org"
+
+: >"${T_LOG}"
+setup "cmd_setup_accounts --org vergil-project --org vergil-project-trial"
+t_expect_rc 0 "a second multi-org run succeeds"
+t_expect_eq "$(count 'POST /admin/users/pmoore/orgs')" "0" "the second run creates no organization"
+t_expect_eq "$(count 'PATCH /orgs/')" "0" "the second run changes no organization"
+t_expect_eq "$(count 'PATCH /repos/')" "0" "the second run changes no repository"
+t_expect_eq "$(count 'curl POST /orgs/vergil-project-trial/repos as=agent-user')" "1" "the second run probes the trial org once"
+
+# no --org: exit 2 naming the flag, before any forge call; a bad or repeated --org is a usage error
+for args in "" "--org" "--org 'bad name'" "--org home --org home" "--org home extra"; do
+  forge_fake_reset
+  rm -rf "${HOME}/.config/vergil/forge"
+  setup "cmd_setup_accounts ${args}"
+  t_expect_rc 2 "setup-accounts with '${args}' exits 2"
+  t_expect_out "--org" "setup-accounts with '${args}' names the flag"
+  t_expect_test "setup-accounts with '${args}' makes no forge call" -z "$(grep -E '^(curl|forgejo) ' "${T_LOG}" || true)"
+done
+forge_fake_reset
+setup "cmd_update_agents_units"
+t_expect_rc 2 "update-agents-units with no --org exits 2"
+t_expect_out "--org" "update-agents-units with no --org names the flag"
+t_expect_test "update-agents-units with no --org makes no forge call" -z "$(grep -E '^(curl|forgejo) ' "${T_LOG}" || true)"
+
+# an existing private org is switched to public, the change is named, and it is read back; a public org
+# is kept as it is, with no change named
+live_forge
+echo "visibility=public" >"${S}/orgs/vergil-project"
+: >"${T_LOG}"
+setup "cmd_setup_accounts --org home --org vergil-project"
+t_expect_rc 0 "a private org is switched and a public one kept"
+t_expect_holds "the switch is named on its own line" "changed the organization home from private to public" "${T_OUT}"
+t_expect_no_out "changed the organization vergil-project" "the public org is not named as changed"
+t_expect_holds "the public org is said to exist" "the organization vergil-project exists" "${T_OUT}"
+t_expect_eq "$(cat "${S}/orgs/home")" "visibility=public" "the forge holds home public"
+t_expect_log 'curl PATCH /orgs/home as=vrg-setup-' "the switch is made through the throwaway administrator"
+t_expect_log 'body={"visibility":"public"}' "the switch sends visibility public"
+t_expect_eq "$(count 'PATCH /orgs/vergil-project')" "0" "the public org is not patched"
+patch_line="$(grep -n -F 'curl PATCH /orgs/home ' "${T_LOG}" | head -n1 | cut -d: -f1)"
+read_line="$(grep -n -F 'curl GET /orgs/home ' "${T_LOG}" | tail -n1 | cut -d: -f1)"
+t_expect_test "the org is read back after its switch" "${read_line:-0}" -gt "${patch_line:-x}"
+: >"${T_LOG}"
+setup "cmd_setup_accounts --org home --org vergil-project"
+t_expect_rc 0 "a rerun after the switch succeeds"
+t_expect_test "a rerun names no organization change" -z "$(grep 'changed the organization' <<<"${T_OUT}" || true)"
+t_expect_eq "$(count 'PATCH /orgs/')" "0" "a rerun after the switch sends no PATCH"
+
+# an organization the read-back does not confirm is an error; so is another visibility, which is refused
+live_forge
+touch "${S}/org-patch-ignored"
+setup "cmd_setup_accounts --org home"
+t_expect_rc 1 "an organization switch the read-back does not confirm exits 1"
+t_expect_holds "the read-back names the organization and the visibility it reads back" "the organization home reads back as private, not public" "${T_OUT}"
+t_expect_eq "$(count 'generate-access-token -u agent-user')" "0" "no agent token is minted after a failed organization read-back"
+t_expect_eq "$(forge_fake_throwaways)" "0" "the throwaway is deleted after a failed organization read-back"
+rm -f "${S}/org-patch-ignored"
+
+live_forge
+echo "visibility=limited" >"${S}/orgs/home"
+: >"${T_LOG}"
+setup "cmd_setup_accounts --org home"
+t_expect_rc 1 "an organization with another visibility is refused"
+t_expect_holds "the refusal names the visibility" "the organization home is limited" "${T_OUT}"
+t_expect_eq "$(count 'PATCH /orgs/')" "0" "no PATCH is sent for another visibility"
+
+# a private repository in an org is switched to public: one line each, read back; a public one is not
+# named, and a rerun names nothing
+live_forge
+mkdir -p "${S}/repo-vis/home"
+echo "private=true" >"${S}/repo-vis/home/playground"
+echo "private=false" >"${S}/repo-vis/home/already-public"
+: >"${T_LOG}"
+setup "cmd_setup_accounts --org home"
+t_expect_rc 0 "a private repository is switched to public"
+t_expect_holds "the switch is named on its own line" "changed the repository home/playground from private to public" "${T_OUT}"
+t_expect_no_out "changed the repository home/already-public" "a public repository is not named"
+t_expect_eq "$(cat "${S}/repo-vis/home/playground")" "private=false" "the forge holds the repository public"
+t_expect_log 'curl PATCH /repos/home/playground as=vrg-setup-' "the repository switch is made through the throwaway administrator"
+t_expect_log 'body={"private":false}' "the repository switch sends private false"
+t_expect_eq "$(count 'PATCH /repos/home/already-public')" "0" "a public repository is not patched"
+rp_line="$(grep -n -F 'curl PATCH /repos/home/playground ' "${T_LOG}" | head -n1 | cut -d: -f1)"
+rr_line="$(grep -n -F 'curl GET /repos/home/playground ' "${T_LOG}" | tail -n1 | cut -d: -f1)"
+t_expect_test "the repository is read back after its switch" "${rr_line:-0}" -gt "${rp_line:-x}"
+: >"${T_LOG}"
+setup "cmd_setup_accounts --org home"
+t_expect_rc 0 "a rerun after the repository switch succeeds"
+t_expect_test "a rerun names no repository change" -z "$(grep 'changed the repository' <<<"${T_OUT}" || true)"
+t_expect_eq "$(count 'PATCH /repos/')" "0" "a rerun sends no repository PATCH"
+
+live_forge
+mkdir -p "${S}/repo-vis/home"
+echo "private=true" >"${S}/repo-vis/home/playground"
+touch "${S}/repo-patch-ignored"
+setup "cmd_setup_accounts --org home"
+t_expect_rc 1 "a repository switch the read-back does not confirm exits 1"
+t_expect_holds "the read-back names the repository and the flag it reads back" "the repository home/playground reads back as private, not public" "${T_OUT}"
+t_expect_eq "$(forge_fake_throwaways)" "0" "the throwaway is deleted after a failed repository read-back"
+rm -f "${S}/repo-patch-ignored"
+
+# update-agents-units --org a --org b: both orgs' agents teams are brought to the set, each read back
+live_forge
+for o in vergil-project vergil-project-trial; do
+  forge_fake_team "${o}" release "${RELEASE_UNITS}" false
+  forge_fake_team "${o}" agents "${OLD_AGENTS}" false
+done
+: >"${T_LOG}"
+setup "cmd_update_agents_units --org vergil-project --org vergil-project-trial"
+t_expect_rc 0 "update-agents-units updates the agents teams of two orgs"
+for o in vergil-project vergil-project-trial; do
+  id_o="$(cat "${S}/teams/${o}__agents")"
+  t_expect_eq "$(count "curl PATCH /teams/${id_o} ")" "1" "one PATCH of the ${o} agents team"
+  t_expect_holds "the update names the ${o} agents team" "updated the team agents in ${o}: it now holds write on the units" "${T_OUT}"
+done
+t_expect_eq "$(count 'PUT /teams/')" "0" "no membership is set by the two-org update"
+t_expect_eq "$(count 'POST /orgs/')" "0" "the two-org update creates no organization or team"
 
 # --- the dispatcher path: a forced API failure after the session opens still deletes the
 # throwaway, and the command exits 1. bin/services runs the command, then releases the lock,
@@ -740,12 +876,12 @@ dispatch_case() { # <command> <forced failure line>
   t_expect_eq "$(forge_fake_throwaways)" "0" "$1: no throwaway administrator remains in the forge after the failure"
   t_expect_log "admin user delete --username vrg-setup-" "$1: the throwaway is deleted by forgejo admin user delete through the dispatcher"
 }
-dispatch_case "setup-accounts" "PUT /teams/"
-dispatch_case "setup-accounts" "POST /orgs/home/teams"
+dispatch_case "setup-accounts --org home" "PUT /teams/"
+dispatch_case "setup-accounts --org home" "POST /orgs/home/teams"
 t_expect_out "POST /orgs/home/teams returned HTTP 500" "a failed team create names the call and its status"
-dispatch_case "setup-accounts" "GET /teams/"
+dispatch_case "setup-accounts --org home" "GET /teams/"
 t_expect_test "a failed team read-back names the call and its status" -n "$(grep -E 'GET /teams/[0-9]+ returned HTTP 500' <<<"${T_OUT}" || true)"
-dispatch_case "protect-repo playground --require-check spike" "POST /repos/home/playground/branch_protections"
+dispatch_case "protect-repo --org home playground --require-check spike" "POST /repos/home/playground/branch_protections"
 dispatch_case "rotate-agent-token" "GET /users/agent-user/tokens"
 dispatch_case "revoke-agent-token" "GET /users/agent-user/tokens"
 

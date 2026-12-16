@@ -30,14 +30,18 @@ INTERNAL_TOKEN_URI = file:/run/forgejo-secrets/internal_token
 [oauth2]
 JWT_SECRET_URI = file:/run/forgejo-secrets/jwt_secret
 
-; Nothing is visible without signing in, no repository is ever public, and nobody
-; registers themselves (spec section 5.1).
+; Nothing is visible without signing in, and nobody registers themselves (spec section 5.1).
+; Every organization and every repository is public inside the sealed instance, and only the
+; fleet's accounts exist on it, so nothing beyond them is exposed (epic vergil-project/.github#2172
+; section 7.4, which reverses #1996 section 5.1's private rule). A repository created later starts
+; public too.
 [service]
 DISABLE_REGISTRATION = true
 REQUIRE_SIGNIN_VIEW = true
 
 [repository]
-FORCE_PRIVATE = true
+FORCE_PRIVATE = false
+DEFAULT_PRIVATE = public
 
 [actions]
 ENABLED = true
