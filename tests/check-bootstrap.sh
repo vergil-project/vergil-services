@@ -336,4 +336,137 @@ t_expect_rc 0 "forgejo_exec succeeds"
 t_expect_log "nerdctl exec" "forgejo_exec runs nerdctl exec"
 t_expect_log "forgejo admin user list" "it runs forgejo with the arguments it was given"
 
+# --- app-ini-sync (issue 103): an app.ini that predates a template change ---
+# secrets_snapshot: the hash of every file under forgejo/secrets, so a change to any secret shows.
+secrets_snapshot() { (cd "${SECRETS}" && find . -type f -exec shasum -a 256 {} + | sort); }
+
+# old_app_ini: rewrite the disk's app.ini as an older template left it: FORCE_PRIVATE true, no
+# [markup] section, and a stale [legacy] section. The PASSWD line stays the disk's own password.
+old_app_ini() {
+  sed -e 's/^FORCE_PRIVATE = false$/FORCE_PRIVATE = true/' -e '/^\[markup\]$/d' -e '/^MERMAID_MAX_SOURCE_CHARACTERS = /d' "${INI}" >"${T_TMP}/old.ini"
+  { cat "${T_TMP}/old.ini"; printf '\n[legacy]\nOLD_KEY = gone\n'; } >"${INI}"
+}
+
+reset_state
+t_run "'${SVC}' bootstrap"
+t_expect_rc 0 "bootstrap for the app-ini-sync checks succeeds"
+DBPW="$(secret db_password)"
+old_app_ini
+SECRETS_BEFORE="$(secrets_snapshot)"
+: >"${T_LOG}"
+t_run "'${SVC}' app-ini-sync"
+t_expect_rc 0 "app-ini-sync brings an older app.ini into line and exits 0"
+t_expect_out "changed [repository] FORCE_PRIVATE: true -> false" "it reports the changed key by section and key"
+t_expect_out "added [markup] MERMAID_MAX_SOURCE_CHARACTERS = 100000" "it reports the added key with its new value"
+t_expect_out "removed [legacy] OLD_KEY (was gone)" "it reports the removed key with its old value"
+t_expect_out "app-ini-sync: 1 added, 1 changed, 1 removed" "it ends with the summary of the three counts"
+t_expect_no_out "PASSWD" "a PASSWD that is the same in both files is not reported"
+# the vm-exec stub moves every /srv/services in the script it runs, the template's header comment
+# included, so the expected file takes the same move; the VM itself does no such thing.
+t_expect_eq "$(sed -e 's/@@FORGE_PORT@@/3300/g' -e "s/@@DB_PASSWD@@/${DBPW}/" -e "s#/srv/services#${T_VM}/srv/services#g" "${T_ROOT}/services/forgejo/app.ini.tmpl" | cmp -s - "${INI}" && echo same)" "same" "app.ini is exactly the template, FORGE_PORT and the disk's db_password filled in"
+t_expect_eq "$(secrets_snapshot)" "${SECRETS_BEFORE}" "every file under forgejo/secrets is byte-for-byte unchanged"
+t_expect_eq "$(stat -f %Lp "${INI}")" "600" "app.ini is still mode 0600"
+t_expect_log "chown 1000:1000 ${ROOT}/forgejo/conf/app.ini.new." "the new file is handed to 1000:1000 before it replaces app.ini"
+leftover=0
+for tmp_ini in "${ROOT}"/forgejo/conf/app.ini.new.*; do [ -e "${tmp_ini}" ] && leftover=$((leftover + 1)); done
+t_expect_eq "${leftover}" "0" "no temporary file is left beside app.ini"
+leak=0
+[[ "${T_OUT}" == *"${DBPW}"* ]] && leak=1
+grep -qF -- "${DBPW}" "${T_LOG}" && leak=1
+t_expect_eq "${leak}" "0" "the database password reaches no output and no command's arguments"
+t_expect_before "sudo nerdctl restart forgejo" "/api/healthz" "the forge is restarted before its health check is read"
+t_expect_out "restarted forgejo: it passes its health check" "it reports the restart and the passing health check"
+
+# a second run: nothing differs, so nothing is written and nothing restarts
+cp "${INI}" "${T_TMP}/ini.before"
+: >"${T_LOG}"
+t_run "'${SVC}' app-ini-sync"
+t_expect_rc 0 "a second app-ini-sync succeeds"
+t_expect_out "app.ini: in line with the template; no change" "a second run reports no change"
+t_expect_eq "$(cmp -s "${T_TMP}/ini.before" "${INI}" && echo same)" "same" "a second run leaves app.ini as it was"
+t_expect_no_log "app.ini.new" "a second run writes no temporary file"
+t_expect_no_log "nerdctl restart" "a second run restarts nothing"
+
+# a changed PASSWD is reported with both values withheld; nothing of either value is printed
+reset_state
+t_run "'${SVC}' bootstrap"
+t_expect_rc 0 "bootstrap for the changed-PASSWD check succeeds"
+DBPW="$(secret db_password)"
+sed -e 's/^PASSWD = .*/PASSWD = stale-password-text/' "${INI}" >"${T_TMP}/stale.ini"
+cat "${T_TMP}/stale.ini" >"${INI}"
+: >"${T_LOG}"
+t_run "'${SVC}' app-ini-sync"
+t_expect_rc 0 "app-ini-sync with a stale PASSWD succeeds"
+t_expect_out "changed [database] PASSWD: (value withheld) -> (value withheld)" "a changed PASSWD is reported with its values withheld"
+t_expect_no_out "stale-password-text" "the stale PASSWD value is not printed"
+t_expect_no_out "${DBPW}" "the disk's PASSWD value is not printed"
+t_expect_eq "$(grep -cxF "PASSWD = ${DBPW}" "${INI}")" "1" "the stale PASSWD is replaced by the disk's db_password"
+
+# a forge that does not pass its health check after the restart: named, bounded and exit 1
+reset_state
+t_run "'${SVC}' bootstrap"
+t_expect_rc 0 "bootstrap for the failing-health check succeeds"
+old_app_ini
+: >"${T_STATE}/healthz.fail"
+t_run "source '${SVC}'; APP_INI_SYNC_HEALTH_TIMEOUT=2; APP_INI_SYNC_HEALTH_INTERVAL=1; main app-ini-sync"
+t_expect_rc 1 "app-ini-sync exits 1 when the forge never passes its health check"
+t_expect_out "did not pass its health check within 2 s" "it names the bound and the failed health check"
+t_expect_eq "$(grep -cxF "FORCE_PRIVATE = false" "${INI}")" "1" "the rewritten app.ini is kept: the forge is what failed"
+rm -f "${T_STATE}/healthz.fail"
+
+# a forge that is down: app.ini is written, nothing is restarted, and the next up takes it
+reset_state
+t_run "'${SVC}' bootstrap"
+t_expect_rc 0 "bootstrap for the stopped-forge check succeeds"
+old_app_ini
+echo '[{"State":{"Running":false,"Status":"exited"}}]' >"${T_STATE}/state-forgejo.json"
+: >"${T_LOG}"
+t_run "'${SVC}' app-ini-sync"
+t_expect_rc 0 "app-ini-sync with the forge down succeeds"
+t_expect_out "takes effect at the next bin/services up" "it says the new app.ini takes effect at the next up"
+t_expect_no_log "nerdctl restart" "it restarts no container that is not running"
+t_expect_eq "$(grep -cxF "FORCE_PRIVATE = false" "${INI}")" "1" "app.ini is rewritten with the forge down"
+rm -f "${T_STATE}/state-forgejo.json"
+
+# refusals: the VM not running, no app.ini, no db_password, the lock held, an argument given
+reset_state
+t_run "'${SVC}' bootstrap"
+t_expect_rc 0 "bootstrap for the refusal checks succeeds"
+t_instances services Stopped services-data
+: >"${T_LOG}"
+t_run "'${SVC}' app-ini-sync"
+t_expect_rc 1 "app-ini-sync refuses while the VM is not running"
+t_expect_out "not Running" "it names the VM's state"
+t_expect_no_log "nerdctl restart" "it restarts nothing"
+
+reset_state
+t_run "'${SVC}' bootstrap"
+t_expect_rc 0 "bootstrap for the no-app.ini check succeeds"
+rm -f "${INI}"
+t_run "'${SVC}' app-ini-sync"
+t_expect_rc 1 "app-ini-sync refuses a disk with no app.ini"
+t_expect_out "does not exist; run bin/services bootstrap first" "it says to run bootstrap first"
+t_expect_test "it writes no app.ini" ! -e "${INI}"
+
+reset_state
+t_run "'${SVC}' bootstrap"
+t_expect_rc 0 "bootstrap for the no-db_password check succeeds"
+rm -f "${SECRETS}/db_password"
+t_run "'${SVC}' app-ini-sync"
+t_expect_rc 1 "app-ini-sync refuses a disk with no db_password"
+t_expect_out "db_password does not exist" "it names the missing secret"
+
+reset_state
+mkdir -p "${HOME}/.config/vergil-services/lifecycle.lock"
+printf 'command=backup\npid=%s\nboot=%s\n' "$$" "${T_BOOT_SEC}" >"${HOME}/.config/vergil-services/lifecycle.lock/holder"
+t_run "'${SVC}' app-ini-sync"
+t_expect_rc 1 "app-ini-sync refuses while another command holds the lifecycle lock"
+t_expect_out "backup" "it names the holder"
+rm -rf "${HOME}/.config/vergil-services/lifecycle.lock"
+
+reset_state
+t_run "'${SVC}' app-ini-sync extra"
+t_expect_rc 2 "app-ini-sync given an argument is a usage error"
+t_expect_out "takes no arguments" "it says app-ini-sync takes no arguments"
+
 t_summary

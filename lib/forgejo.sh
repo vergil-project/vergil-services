@@ -267,6 +267,211 @@ _bootstrap_failed() {
   err "bootstrap failed after the data disk $1 was formatted; a second bootstrap refuses a disk that carries a file system, so starting over is the manual erase the README describes"
 }
 
+# --- app-ini-sync -----------------------------------------------------------------
+
+# How long the forge may take to pass its health check after app-ini-sync restarts it, and the
+# pause between two reads, in seconds. Plain constants: the checks shorten them after sourcing.
+APP_INI_SYNC_HEALTH_TIMEOUT=120
+APP_INI_SYNC_HEALTH_INTERVAL=2
+
+# _app_ini_owner: print "uid gid mode" of forgejo/conf/app.ini as OWNERSHIP_TABLE names it.
+_app_ini_owner() {
+  local row rel uid gid mode
+  for row in "${OWNERSHIP_TABLE[@]}"; do
+    IFS='|' read -r rel uid gid mode <<<"${row}"
+    if [ "${rel}" = "forgejo/conf/app.ini" ]; then
+      printf '%s %s %s\n' "${uid}" "${gid}" "${mode}"
+      return 0
+    fi
+  done
+  err "OWNERSHIP_TABLE has no forgejo/conf/app.ini"
+  return 1
+}
+
+# _app_ini_sync_vm <rendered app.ini>: run the sync inside the VM, as one script on stdin. The
+# template arrives with @@DB_PASSWD@@ still in it; the VM fills it from db_password, which it
+# reads and never prints. The script compares the disk's app.ini with the result as INI, and
+# prints one line per difference (added, changed or removed; see the awk program) with each
+# secret value withheld. With no difference it exits 0 and writes nothing. With one it writes
+# the result beside app.ini (owner and mode from OWNERSHIP_TABLE), then renames it over app.ini,
+# so the file is either the old one or the new one, and exits 3. Any other status is an error
+# the script has named on its stderr.
+_app_ini_sync_vm() {
+  local app_ini="$1" owner uid gid mode
+  owner="$(_app_ini_owner)" || return 1
+  read -r uid gid mode <<<"${owner}"
+  {
+    echo 'set -euo pipefail'
+    echo 'umask 077'
+    _vm_var root "${DATA_ROOT}"
+    _vm_var uid "${uid}"
+    _vm_var gid "${gid}"
+    _vm_var mode "${mode}"
+    cat <<'VM_SCRIPT'
+work="$(mktemp -d)" || { echo "services: cannot make a temporary directory inside the VM" >&2; exit 1; }
+trap 'rm -f -- "${work}/template" "${work}/diff.awk" "${work}/secret-values" "${work}/rendered"; rmdir -- "${work}"' EXIT
+cat >"${work}/template" <<'APP_INI_TEMPLATE'
+VM_SCRIPT
+    printf '%s\n' "${app_ini}"
+    cat <<'VM_SCRIPT'
+APP_INI_TEMPLATE
+cat >"${work}/diff.awk" <<'AWK'
+BEGIN {
+  SEP = sprintf("%c", 31)
+  while ((getline line < secrets) > 0) if (length(line) > 0) secret[line] = 1
+  close(secrets)
+}
+function trim(s) {
+  sub(/^[ \t\r]+/, "", s)
+  sub(/[ \t\r]+$/, "", s)
+  return s
+}
+function die(msg) {
+  printf "services: %s, line %d: %s\n", FILENAME, FNR, msg > "/dev/stderr"
+  bad = 1
+  exit 1
+}
+function shown(sec, key, val) {
+  if ((sec == "database" && key == "PASSWD") || (val in secret)) return "(value withheld)"
+  return val
+}
+function out(id, text) {
+  printf "%s%s%s%s%s\n", sect[id], SEP, name[id], SEP, text
+}
+FNR == 1 { section = "" }
+{
+  t = trim($0)
+  if (t == "" || t ~ /^[;#]/) next
+  if (t ~ /^\[.*\]$/) {
+    section = trim(substr(t, 2, length(t) - 2))
+    next
+  }
+  eq = index(t, "=")
+  if (eq == 0) die("neither a [section] header, a key = value line nor a comment")
+  key = trim(substr(t, 1, eq - 1))
+  if (key == "") die("a key = value line with no key")
+  id = section SEP key
+  sect[id] = section
+  name[id] = key
+  if (FILENAME == live) {
+    if (id in live_val) die("key " key " is given twice in [" section "]")
+    live_val[id] = trim(substr(t, eq + 1))
+  } else {
+    if (id in fresh_val) die("key " key " is given twice in [" section "]")
+    fresh_val[id] = trim(substr(t, eq + 1))
+  }
+}
+END {
+  if (bad) exit 1
+  for (id in fresh_val) {
+    if (!(id in live_val)) out(id, "added [" sect[id] "] " name[id] " = " shown(sect[id], name[id], fresh_val[id]))
+    else if (live_val[id] != fresh_val[id]) out(id, "changed [" sect[id] "] " name[id] ": " shown(sect[id], name[id], live_val[id]) " -> " shown(sect[id], name[id], fresh_val[id]))
+  }
+  for (id in live_val) if (!(id in fresh_val)) out(id, "removed [" sect[id] "] " name[id] " (was " shown(sect[id], name[id], live_val[id]) ")")
+}
+AWK
+read_secret() {
+  local value
+  value="$({ cat -- "$1" && printf x; })" || { echo "services: cannot read $1" >&2; return 1; }
+  value="${value%x}"
+  printf '%s' "${value%$'\n'}"
+}
+main() {
+  local conf="${root}/forgejo/conf" secrets="${root}/forgejo/secrets" name value content db_password rendered report new
+  mountpoint -q "${root}" || { echo "services: ${root} is not mounted; bootstrap mounts the data disk first" >&2; return 1; }
+  [ -f "${conf}/app.ini" ] || { echo "services: ${conf}/app.ini does not exist; run bin/services bootstrap first" >&2; return 1; }
+  [ -f "${secrets}/db_password" ] || { echo "services: ${secrets}/db_password does not exist; run bin/services bootstrap first" >&2; return 1; }
+  db_password="$(read_secret "${secrets}/db_password")" || return 1
+  [ -n "${db_password}" ] || { echo "services: ${secrets}/db_password is empty" >&2; return 1; }
+  # the values the difference lines must never show: every instance secret the disk holds
+  : >"${work}/secret-values"
+  for name in secret_key internal_token jwt_secret runner_secret db_password; do
+    [ -e "${secrets}/${name}" ] || continue
+    value="$(read_secret "${secrets}/${name}")" || return 1
+    [ -z "${value}" ] || printf '%s\n' "${value}" >>"${work}/secret-values"
+  done
+  content="$(cat "${work}/template")" || { echo "services: cannot read the template sent to the VM" >&2; return 1; }
+  rendered="${content//@@DB_PASSWD@@/${db_password}}"
+  case "${rendered}" in *@@*) echo "services: the rendered app.ini still holds a placeholder; the template does not match what app-ini-sync fills" >&2; return 1 ;; esac
+  printf '%s\n' "${rendered}" >"${work}/rendered"
+  report="$(awk -v live="${conf}/app.ini" -v fresh="${work}/rendered" -v secrets="${work}/secret-values" \
+    -f "${work}/diff.awk" "${conf}/app.ini" "${work}/rendered" | LC_ALL=C sort -t $'\037' -k1,1 -k2,2 | cut -d $'\037' -f3-)" \
+    || { echo "services: comparing ${conf}/app.ini with the template failed" >&2; return 1; }
+  [ -n "${report}" ] || return 0
+  new="$(mktemp "${conf}/app.ini.new.XXXXXX")" || { echo "services: cannot make a temporary file in ${conf}" >&2; return 1; }
+  if ! { cat "${work}/rendered" >"${new}" && chown "${uid}:${gid}" "${new}" && chmod "${mode}" "${new}" && mv -f -- "${new}" "${conf}/app.ini"; }; then
+    rm -f -- "${new}"
+    echo "services: writing ${conf}/app.ini failed; the file is as it was" >&2
+    return 1
+  fi
+  printf '%s\n' "${report}"
+  return 3
+}
+main
+VM_SCRIPT
+  } | _vm_script
+}
+
+# _app_ini_sync_wait_healthy: poll Forgejo's health check until it passes, for at most
+# APP_INI_SYNC_HEALTH_TIMEOUT seconds. The last reading is named when it never passes.
+_app_ini_sync_wait_healthy() {
+  local deadline last
+  deadline=$((SECONDS + APP_INI_SYNC_HEALTH_TIMEOUT))
+  while :; do
+    if last="$(_forgejo_health 2>&1)"; then return 0; fi
+    if [ "${SECONDS}" -ge "${deadline}" ]; then
+      err "${FORGEJO_CONTAINER} did not pass its health check within ${APP_INI_SYNC_HEALTH_TIMEOUT} s of the restart; the last reading: ${last}"
+      return 1
+    fi
+    sleep "${APP_INI_SYNC_HEALTH_INTERVAL}"
+  done
+}
+
+# _app_ini_sync_restart: when the forge runs, restart it so it serves the new app.ini, then wait for
+# its health check. When it does not run, say the new file takes effect at the next up.
+_app_ini_sync_restart() {
+  local rc=0
+  _container_up "${FORGEJO_CONTAINER}" || rc=$?
+  case "${rc}" in
+    0) ;;
+    1)
+      echo "${FORGEJO_CONTAINER} is not running: the new app.ini takes effect at the next bin/services up"
+      return 0
+      ;;
+    *) err "cannot tell whether ${FORGEJO_CONTAINER} runs; app.ini is rewritten and the forge is not restarted"; return 1 ;;
+  esac
+  limactl shell "${SERVICES_VM}" -- sudo nerdctl restart "${FORGEJO_CONTAINER}" \
+    || { err "nerdctl restart ${FORGEJO_CONTAINER} failed in the ${SERVICES_VM} VM; app.ini is rewritten, and the forge serves it from its next start"; return 1; }
+  _app_ini_sync_wait_healthy || return 1
+  echo "restarted ${FORGEJO_CONTAINER}: it passes its health check and serves the new app.ini"
+}
+
+# cmd_app_ini_sync: bring an existing data disk's forgejo/conf/app.ini into line with
+# services/forgejo/app.ini.tmpl, after a template change that bootstrap (which writes app.ini
+# once) never reaches. It keeps the database password and every instance secret, prints one
+# line per key it adds, changes or removes (never a secret value), rewrites app.ini only when
+# it differs, restarts the forge when it runs and then waits for its health check. Idempotent:
+# a second run finds nothing to do. Runs under the lifecycle lock; takes no arguments.
+cmd_app_ini_sync() {
+  local status app_ini report rc=0 added changed removed
+  [ "$#" -eq 0 ] || { err "app-ini-sync takes no arguments"; return 2; }
+  status="$(vm_status)" || return 1
+  [ "${status}" = "Running" ] || { err "the ${SERVICES_VM} VM is ${status:-absent}, not Running; start it with bin/services up, then run app-ini-sync"; return 1; }
+  app_ini="$(_render_app_ini)" || return 1
+  report="$(_app_ini_sync_vm "${app_ini}")" || rc=$?
+  case "${rc}" in
+    0) echo "app.ini: in line with the template; no change"; return 0 ;;
+    3) ;;
+    *) err "app-ini-sync failed inside the ${SERVICES_VM} VM (exit ${rc}); app.ini is as it was"; return 1 ;;
+  esac
+  added="$(grep -c '^added ' <<<"${report}")"
+  changed="$(grep -c '^changed ' <<<"${report}")"
+  removed="$(grep -c '^removed ' <<<"${report}")"
+  printf '%s\n' "${report}"
+  _app_ini_sync_restart || return 1
+  echo "app-ini-sync: ${added} added, ${changed} changed, ${removed} removed; ${DATA_ROOT}/forgejo/conf/app.ini was rewritten"
+}
+
 # --- the stack --------------------------------------------------------------------
 
 # _compose <args...>: nerdctl compose on the stack's files inside the VM.

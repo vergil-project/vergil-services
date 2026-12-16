@@ -291,6 +291,7 @@ case "${1:-}" in
     echo "forgejo-runner binary" >"$3"
     ;;
   rm) ;;
+  restart) ;;
   *) echo "nerdctl stub: unexpected call: $*" >&2; exit 64 ;;
 esac
 EOF

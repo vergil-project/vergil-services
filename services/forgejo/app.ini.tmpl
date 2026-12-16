@@ -1,5 +1,6 @@
 ; Forgejo's app.ini, rendered by `bin/services bootstrap` inside the services VM into
-; /srv/services/forgejo/conf/app.ini (owner 1000:1000, mode 0600). The two placeholders,
+; /srv/services/forgejo/conf/app.ini (owner 1000:1000, mode 0600), and brought into line with
+; this template on a disk bootstrapped before a change by `bin/services app-ini-sync`. The two placeholders,
 ; each between two pairs of at signs, are the only values it fills: FORGE_PORT from
 ; config.env and DB_PASSWD from the generated db_password secret, which never leaves the
 ; VM. Keys are the ones docs/decisions/0001-bootstrap-spike.md (SERVICE_RUNTIME) records.
