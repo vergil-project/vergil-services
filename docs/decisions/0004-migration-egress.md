@@ -75,6 +75,8 @@ and `ALLOW_LOCALNETWORKS = false`, which `services/forgejo/app.ini.tmpl` sets.
 
 ## Unverified here
 
-The rule texts and `nft --echo --handle` output are checked against a stub in `tests/check-migrate.sh`,
-not against nft 1.0 in the VM. The plan's step T1 3 runs them on the live forge, and reads back that
-Postgres still cannot reach out while the window is open.
+The rule texts are checked against a stub in `tests/check-migrate.sh`, not against nft in the VM. The
+`nft --echo --handle` output shape (the echoed rule line with its `# handle N`, then a trailing
+`# new generation` line) was confirmed on nft 1.0.9 in the VM (issue #114), and the handle is read from the
+echoed insert line. The plan's step T1 3 runs the rules on the live forge, and reads back that Postgres
+still cannot reach out while the window is open.
