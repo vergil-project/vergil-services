@@ -251,19 +251,54 @@ _egress_shared_if() {
 }
 
 # _egress_insert <rule>: insert one rule at the top of the forward chain, ahead of its drops, and print its
-# handle. A drop in any base chain on the hook is final, so a rule anywhere else would never match.
+# handle. A drop in any base chain on the hook is final, so a rule anywhere else would never match. nft echoes
+# the rule it inserted as "insert rule ... # handle <n>", then prints a "# new generation" line; the handle is
+# read from the echoed insert line only, and it must be the one such line. Confirmed on nft 1.0.9 (issue #114).
 _egress_insert() {
-  local out handle
+  local out line handle="" n=0
   out="$(printf 'insert rule %s %s %s\n' "${MIGRATE_EGRESS_TABLE}" "${MIGRATE_EGRESS_CHAIN}" "$1" \
     | limactl shell "${SERVICES_VM}" -- sudo nft --echo --handle -f -)" \
     || { err "nft refused the rule: $1"; return 1; }
-  if [[ "${out}" =~ \#[[:space:]]handle[[:space:]]([0-9]+)[[:space:]]*$ ]]; then
-    handle="${BASH_REMATCH[1]}"
-  else
-    err "nft did not report the handle of the rule it inserted: $1"
-    return 1
-  fi
+  while IFS= read -r line; do
+    case "${line}" in
+      "insert rule "*) ;;
+      *) continue ;;
+    esac
+    if [[ "${line}" =~ \#[[:space:]]handle[[:space:]]([0-9]+)[[:space:]]*$ ]]; then
+      handle="${BASH_REMATCH[1]}"
+      n=$((n + 1))
+    fi
+  done <<<"${out}"
+  case "${n}" in
+    0) err "nft did not report the handle of the rule it inserted: $1"; return 1 ;;
+    1) ;;
+    *) err "nft reported ${n} handles for the rule it inserted, not one: $1"; return 1 ;;
+  esac
   printf '%s\n' "${handle}"
+}
+
+# _egress_purge: delete every rule of the forward chain that carries the window's tag, by its handle. Open
+# verifies the chain holds no window rule before it inserts any, so a tagged rule is one of ours; this finds
+# the rules an insert made whose handle could not be read. A purge that cannot finish says what may be left.
+_egress_purge() {
+  local rules line handles="" h
+  local -a hs=()
+  rules="$(_egress_chain_rules)" \
+    || { _egress_purge_left "unknown (the chain could not be listed)"; return 1; }
+  while IFS= read -r line; do
+    if [[ "${line}" =~ \#[[:space:]]handle[[:space:]]([0-9]+)[[:space:]]*$ ]]; then
+      hs+=("${BASH_REMATCH[1]}")
+    fi
+  done <<<"${rules}"
+  [ "${#hs[@]}" -gt 0 ] || return 0
+  for h in "${hs[@]}"; do handles="${handles:+${handles}, }${h}"; done
+  _egress_delete "${hs[@]}" || { _egress_purge_left "${handles}"; return 1; }
+}
+
+# _egress_purge_left <handles>: the error for a purge that could not finish: the tagged rules that may be left,
+# and how to remove them.
+_egress_purge_left() {
+  err "the outbound window's rules may be left in ${MIGRATE_EGRESS_TABLE} ${MIGRATE_EGRESS_CHAIN} (tagged ${MIGRATE_EGRESS_TAG}, handle(s) $1); remove each one with nft delete rule ${MIGRATE_EGRESS_TABLE} ${MIGRATE_EGRESS_CHAIN} handle N, or bin/services egress close if a log shows the window open; bin/services egress status lists them"
 }
 
 # _egress_delete <handle>...: delete each rule by its handle, after checking the chain still holds an
@@ -302,16 +337,19 @@ _egress_open() {
   resolver="$(_egress_resolver)" || return 1
   shared_if="$(_egress_shared_if)" || return 1
   [ -z "$(_egress_chain_rules)" ] || { err "the chain already holds rules of an outbound window; run bin/services egress close first"; return 1; }
-  h_reply="$(_egress_insert "ip daddr ${addr} ct state established,related counter accept comment \"${MIGRATE_EGRESS_TAG}\"")" || return 1
+  # A failed insert may have inserted its rule without a readable handle, so every failure below purges the
+  # chain's tagged rules rather than deleting the handles it has.
+  h_reply="$(_egress_insert "ip daddr ${addr} ct state established,related counter accept comment \"${MIGRATE_EGRESS_TAG}\"")" \
+    || { _egress_purge; return 1; }
   h_dns="$(_egress_insert "ip saddr ${addr} ip daddr ${resolver} oifname \"${shared_if}\" meta l4proto { tcp, udp } th dport 53 ct state new log prefix \"${MIGRATE_EGRESS_LOG_PREFIX}\" counter accept comment \"${MIGRATE_EGRESS_TAG}\"")" \
-    || { _egress_delete "${h_reply}"; return 1; }
+    || { _egress_purge; return 1; }
   h_https="$(_egress_insert "ip saddr ${addr} oifname \"${shared_if}\" tcp dport 443 ct state new log prefix \"${MIGRATE_EGRESS_LOG_PREFIX}\" counter accept comment \"${MIGRATE_EGRESS_TAG}\"")" \
-    || { _egress_delete "${h_reply}" "${h_dns}"; return 1; }
+    || { _egress_purge; return 1; }
   stamp="$(date -u +%Y%m%dT%H%M%SZ)"
   log="$(_egress_log_dir)/egress-${stamp}.log"
   if ! (umask 077 && printf 'open %s address=%s resolver=%s if=%s handles=%s,%s,%s\n' \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${addr}" "${resolver}" "${shared_if}" "${h_reply}" "${h_dns}" "${h_https}" >"${log}"); then
-    _egress_delete "${h_reply}" "${h_dns}" "${h_https}"
+    _egress_purge || return 1
     err "cannot write ${log}; the rules were removed again"
     return 1
   fi
