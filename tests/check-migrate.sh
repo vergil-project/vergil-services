@@ -274,7 +274,7 @@ t_expect_out "2 handles" "the refusal names the two handles"
 # an insert whose echo carries no handle: the rule is in the chain, so open removes it, names the handle and
 # writes no log; the same when a later insert's echo has no handle, which removes the rules before it too
 fresh
-echo 1 >"${T_STATE}/nft/no-handle-on-insert"
+mkdir -p "${T_STATE}/nft" && echo 1 >"${T_STATE}/nft/no-handle-on-insert"
 run "cmd_egress open"
 t_expect_rc 1 "open fails when the first insert's echo has no handle"
 t_expect_out "did not report the handle" "the failure names the handle"
@@ -284,7 +284,7 @@ run "cmd_egress status"
 t_expect_out "closed" "egress status says closed after the failed open"
 
 fresh
-echo 2 >"${T_STATE}/nft/no-handle-on-insert"
+mkdir -p "${T_STATE}/nft" && echo 2 >"${T_STATE}/nft/no-handle-on-insert"
 run "cmd_egress open"
 t_expect_rc 1 "open fails when a later insert's echo has no handle"
 t_expect_out "did not report the handle" "the later failure names the handle"
@@ -293,7 +293,7 @@ t_expect_eq "$(egress_logs | wc -l | tr -d ' ')" "0" "a later failed handle writ
 
 # an echo with two handle lines fails the same way, and the rule is removed
 fresh
-echo 1 >"${T_STATE}/nft/two-handles-on-insert"
+mkdir -p "${T_STATE}/nft" && echo 1 >"${T_STATE}/nft/two-handles-on-insert"
 run "cmd_egress open"
 t_expect_rc 1 "open fails when the echo reports two handles"
 t_expect_out "2 handles" "the failure names the two handles"
@@ -302,7 +302,7 @@ t_expect_eq "$(egress_logs | wc -l | tr -d ' ')" "0" "a failed open with two han
 
 # a purge that cannot delete says what may be left and how to remove it
 fresh
-echo 2 >"${T_STATE}/nft/no-handle-on-insert"
+mkdir -p "${T_STATE}/nft" && echo 2 >"${T_STATE}/nft/no-handle-on-insert"
 touch "${T_STATE}/nft/fail-on-delete"
 run "cmd_egress open"
 t_expect_rc 1 "open fails when the purge cannot delete its rules"
