@@ -280,7 +280,7 @@ t_expect_rc 0 "bootstrap for the up and down checks succeeds"
 printf 'p%s\ncjlimactl\n' "${T_HA_PID}" >"${T_STATE}/lsof.out"
 # the forge networks as nerdctl lists and inspects them once the stack has created them, on the pinned subnets
 printf 'bridge\nforgejo_forge-front\nforgejo_forge-internal\nhost\nnone\n' >"${T_STATE}/networks"
-echo '[{"Name":"forgejo_forge-internal","IPAM":{"Config":[{"Subnet":"10.4.1.0/24"}]}},{"Name":"forgejo_forge-front","IPAM":{"Config":[{"Subnet":"10.4.2.0/24"}]}}]' >"${T_STATE}/network-inspect.json"
+echo '[{"Name":"forgejo_forge-internal","IPAM":{"Config":[{"Subnet":"10.4.1.0/24"}]}},{"Name":"forgejo_forge-front","IPAM":{"Config":[{"Subnet":"10.4.2.0/24","Gateway":"10.4.2.1"}]}}]' >"${T_STATE}/network-inspect.json"
 : >"${T_LOG}"
 t_run "'${SVC}' up"
 t_expect_rc 0 "up after bootstrap succeeds"
@@ -291,14 +291,14 @@ t_expect_eq "$(grep -cxF "FORGE_INTERNAL_NET=10.4.1.0/24" "${STACK}/compose.env"
 t_expect_eq "$(grep -cxF "FORGE_FRONT_NET=10.4.2.0/24" "${STACK}/compose.env")" "1" "compose.env carries FORGE_FRONT_NET"
 
 # up refuses, before it starts the stack, a forge network whose live subnet is not the defined one
-echo '[{"Name":"forgejo_forge-internal","IPAM":{"Config":[{"Subnet":"10.4.7.0/24"}]}},{"Name":"forgejo_forge-front","IPAM":{"Config":[{"Subnet":"10.4.2.0/24"}]}}]' >"${T_STATE}/network-inspect.json"
+echo '[{"Name":"forgejo_forge-internal","IPAM":{"Config":[{"Subnet":"10.4.7.0/24"}]}},{"Name":"forgejo_forge-front","IPAM":{"Config":[{"Subnet":"10.4.2.0/24","Gateway":"10.4.2.1"}]}}]' >"${T_STATE}/network-inspect.json"
 : >"${T_LOG}"
 t_run "'${SVC}' up"
 t_expect_rc 1 "up exits 1 when the live forge-internal subnet differs from FORGE_INTERNAL_NET"
 t_expect_out "10.4.7.0/24" "up names the live subnet"
 t_expect_out "10.4.1.0/24" "up names the defined subnet"
 t_expect_no_log " up -d" "up starts no stack on a subnet mismatch"
-echo '[{"Name":"forgejo_forge-internal","IPAM":{"Config":[{"Subnet":"10.4.1.0/24"}]}},{"Name":"forgejo_forge-front","IPAM":{"Config":[{"Subnet":"10.4.2.0/24"}]}}]' >"${T_STATE}/network-inspect.json"
+echo '[{"Name":"forgejo_forge-internal","IPAM":{"Config":[{"Subnet":"10.4.1.0/24"}]}},{"Name":"forgejo_forge-front","IPAM":{"Config":[{"Subnet":"10.4.2.0/24","Gateway":"10.4.2.1"}]}}]' >"${T_STATE}/network-inspect.json"
 : >"${T_LOG}"
 t_run "'${SVC}' up"
 t_expect_rc 0 "up succeeds again once the live subnets match"
@@ -499,5 +499,125 @@ reset_state
 t_run "'${SVC}' app-ini-sync extra"
 t_expect_rc 2 "app-ini-sync given an argument is a usage error"
 t_expect_out "takes no arguments" "it says app-ini-sync takes no arguments"
+
+# --- the default route (issue 119): Forgejo's only default route goes via forge-front, in either order ---
+# The namespaces are the nsenter stub's (tests/lib/macos-stubs.sh): Forgejo's is pid 4242, Postgres's 4243.
+ROUTES="${T_STATE}/netns/4242/routes"
+netns_reset() {
+  rm -rf "${T_STATE}/netns" "${T_STATE}/route_del_fail" "${T_STATE}/network-inspect.json" "${T_STATE}/state-forgejo.json"
+  : >"${T_LOG}"
+}
+# set_routes <route line>...: Forgejo's default routes, in the order the kernel lists them.
+set_routes() {
+  mkdir -p "${T_STATE}/netns/4242"
+  printf '%s\n' "$@" >"${ROUTES}"
+}
+
+netns_reset
+set_routes "default via 10.4.1.1 dev eth0" "default via 10.4.2.1 dev eth1"
+t_run "${FORGE_LIBS}; forgejo_pin_routes"
+t_expect_rc 0 "the pin succeeds with the internal route listed first"
+t_expect_eq "$(cat "${ROUTES}")" "default via 10.4.2.1 dev eth1" "the front route is the only default route afterwards"
+t_expect_log "nsenter -t 4242 -n ip -4 route del default via 10.4.1.1 dev eth0" "the internal route is deleted in Forgejo's namespace"
+t_expect_out "forgejo: its only default route is via 10.4.2.1" "the pin says what it left"
+
+netns_reset
+set_routes "default via 10.4.2.1 dev eth0" "default via 10.4.1.1 dev eth1"
+t_run "${FORGE_LIBS}; forgejo_pin_routes"
+t_expect_rc 0 "the pin succeeds with the front route listed first, on eth0 (the devices swapped)"
+t_expect_eq "$(cat "${ROUTES}")" "default via 10.4.2.1 dev eth0" "the front route on eth0 is the only default route afterwards"
+t_expect_log "route del default via 10.4.1.1 dev eth1" "the internal route, on eth1, is the one deleted"
+
+netns_reset
+set_routes "default via 10.4.2.1 dev eth1"
+t_run "${FORGE_LIBS}; forgejo_pin_routes"
+t_expect_rc 0 "the pin succeeds again when Forgejo is already pinned"
+t_expect_no_log "route del" "an already pinned Forgejo has no route deleted"
+
+netns_reset
+set_routes "default via 10.4.1.1 dev eth0"
+t_run "${FORGE_LIBS}; forgejo_pin_routes"
+t_expect_rc 1 "the pin fails when no default route goes via the front gateway"
+t_expect_out "no default route via the forge-front gateway 10.4.2.1" "the failure names the missing front route"
+t_expect_out "default via 10.4.1.1 dev eth0" "the failure names the route found"
+t_expect_no_log "route del" "the pin deletes nothing when no route goes via the front gateway"
+t_expect_eq "$(cat "${ROUTES}")" "default via 10.4.1.1 dev eth0" "the internal route is left as it was"
+
+netns_reset
+set_routes
+: >"${ROUTES}"
+t_run "${FORGE_LIBS}; forgejo_pin_routes"
+t_expect_rc 1 "the pin fails when Forgejo has no default route at all"
+t_expect_out "its default routes: none" "the failure says there are none"
+
+netns_reset
+set_routes "default via 10.4.1.1 dev eth0" "default via 10.4.2.1 dev eth1"
+: >"${T_STATE}/route_del_fail"
+t_run "${FORGE_LIBS}; forgejo_pin_routes"
+t_expect_rc 1 "the pin fails loudly when a delete fails"
+t_expect_out "cannot delete the default route via 10.4.1.1 dev eth0" "the failure names the route it could not delete"
+t_expect_eq "$(wc -l <"${ROUTES}" | tr -d ' ')" "2" "the routes are left as they were when the delete failed"
+
+netns_reset
+set_routes "default via 10.4.1.1 dev eth0" "default via 10.4.2.1 dev eth1"
+mkdir -p "${T_STATE}/netns/4243"
+printf 'default via 10.4.1.1 dev eth0\n' >"${T_STATE}/netns/4243/routes"
+t_run "${FORGE_LIBS}; forgejo_pin_routes"
+t_expect_rc 0 "the pin succeeds alongside Postgres"
+t_expect_no_log "nsenter -t 4243" "Postgres's namespace is not touched"
+t_expect_eq "$(cat "${T_STATE}/netns/4243/routes")" "default via 10.4.1.1 dev eth0" "Postgres keeps its route through forge-internal"
+
+netns_reset
+set_routes "default via 10.4.1.1 dev eth0" "default via 10.4.2.1 dev eth1"
+echo '[{"Name":"forgejo_forge-internal","IPAM":{"Config":[{"Subnet":"10.4.1.0/24"}]}},{"Name":"forgejo_forge-front","IPAM":{"Config":[{"Subnet":"10.4.2.0/24"}]}}]' >"${T_STATE}/network-inspect.json"
+t_run "${FORGE_LIBS}; forgejo_pin_routes"
+t_expect_rc 1 "the pin fails when forgejo_forge-front has no gateway"
+t_expect_out "has 0 gateways, not one" "the failure names the missing gateway"
+t_expect_no_log "route del" "the pin deletes nothing without the front gateway"
+
+netns_reset
+echo '[{"State":{"Running":false,"Status":"exited"}}]' >"${T_STATE}/state-forgejo.json"
+t_run "${FORGE_LIBS}; forgejo_pin_routes"
+t_expect_rc 1 "the pin fails when Forgejo is not running"
+t_expect_out "is not running" "the failure says Forgejo is not running"
+
+# up pins the route too: a start that lists the internal route first ends with the front route alone
+reset_state
+t_run "'${SVC}' bootstrap"
+t_expect_rc 0 "bootstrap for the route checks succeeds"
+printf 'p%s\ncjlimactl\n' "${T_HA_PID}" >"${T_STATE}/lsof.out"
+netns_reset
+printf 'bridge\nforgejo_forge-front\nforgejo_forge-internal\nhost\nnone\n' >"${T_STATE}/networks"
+echo '[{"Name":"forgejo_forge-internal","IPAM":{"Config":[{"Subnet":"10.4.1.0/24"}]}},{"Name":"forgejo_forge-front","IPAM":{"Config":[{"Subnet":"10.4.2.0/24","Gateway":"10.4.2.1"}]}}]' >"${T_STATE}/network-inspect.json"
+set_routes "default via 10.4.1.1 dev eth0" "default via 10.4.2.1 dev eth1"
+t_run "'${SVC}' up"
+t_expect_rc 0 "up succeeds with the internal route listed first"
+t_expect_eq "$(cat "${ROUTES}")" "default via 10.4.2.1 dev eth1" "up leaves the front route the only default route"
+t_expect_before "nerdctl compose" "route del default via 10.4.1.1 dev eth0" "up pins the route after it starts the stack"
+
+# pin-routes: the same step on demand, on a running VM; an argument is a usage error; the dispatcher locks it
+set_routes "default via 10.4.1.1 dev eth0" "default via 10.4.2.1 dev eth1"
+: >"${T_LOG}"
+t_run "'${SVC}' pin-routes"
+t_expect_rc 0 "pin-routes pins the running forge's route"
+t_expect_eq "$(cat "${ROUTES}")" "default via 10.4.2.1 dev eth1" "pin-routes leaves the front route the only default route"
+t_run "'${SVC}' pin-routes extra"
+t_expect_rc 2 "pin-routes given an argument is a usage error"
+t_expect_out "takes no arguments" "it says pin-routes takes no arguments"
+t_run "source '${SVC}'; is_locked_command pin-routes"
+t_expect_rc 0 "the dispatcher locks pin-routes"
+
+# app-ini-sync: the restart makes a new namespace, so its route is pinned before the health check is read
+reset_state
+t_run "'${SVC}' bootstrap"
+t_expect_rc 0 "bootstrap for the restart route check succeeds"
+old_app_ini
+netns_reset
+set_routes "default via 10.4.1.1 dev eth0" "default via 10.4.2.1 dev eth1"
+t_run "'${SVC}' app-ini-sync"
+t_expect_rc 0 "app-ini-sync succeeds when the restarted forge lists the internal route first"
+t_expect_before "sudo nerdctl restart forgejo" "route del default via 10.4.1.1 dev eth0" "the forge is restarted before its route is pinned"
+t_expect_before "route del default via 10.4.1.1 dev eth0" "/api/healthz" "its route is pinned before its health check is read"
+t_expect_eq "$(cat "${ROUTES}")" "default via 10.4.2.1 dev eth1" "after the restart the front route is the only default route"
 
 t_summary

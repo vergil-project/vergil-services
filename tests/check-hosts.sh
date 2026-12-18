@@ -166,7 +166,7 @@ reset_up
 touch "${T_STATE}/appini"
 t_instances services Running services-data
 echo abc123 >"${T_STATE}/ps"
-echo '[{"Name":"forgejo_forge-internal","IPAM":{"Config":[{"Subnet":"10.4.1.0/24"}]}},{"Name":"forgejo_forge-front","IPAM":{"Config":[{"Subnet":"10.4.2.0/24"}]}}]' >"${T_STATE}/network-inspect.json"
+echo '[{"Name":"forgejo_forge-internal","IPAM":{"Config":[{"Subnet":"10.4.1.0/24"}]}},{"Name":"forgejo_forge-front","IPAM":{"Config":[{"Subnet":"10.4.2.0/24","Gateway":"10.4.2.1"}]}}]' >"${T_STATE}/network-inspect.json"
 echo '[{"Name":"/forgejo","NetworkSettings":{"Networks":{"forge-internal":{"IPAddress":"10.4.1.3"}}}}]' >"${T_STATE}/inspect.json"
 t_run "'${SVC}' status"
 t_expect_rc 0 "status of a running VM with its stack exits 0"
@@ -184,13 +184,13 @@ t_run "'${SVC}' status"
 t_expect_rc 1 "status exits 1 for a lone extra network when host and none are present"
 t_expect_out "unexpected network: bridge0" "status names the lone extra network"
 # a live forge network on a subnet other than the defined one: status exits 1 and names both values
-echo '[{"Name":"forgejo_forge-internal","IPAM":{"Config":[{"Subnet":"10.4.9.0/24"}]}},{"Name":"forgejo_forge-front","IPAM":{"Config":[{"Subnet":"10.4.2.0/24"}]}}]' >"${T_STATE}/network-inspect.json"
+echo '[{"Name":"forgejo_forge-internal","IPAM":{"Config":[{"Subnet":"10.4.9.0/24"}]}},{"Name":"forgejo_forge-front","IPAM":{"Config":[{"Subnet":"10.4.2.0/24","Gateway":"10.4.2.1"}]}}]' >"${T_STATE}/network-inspect.json"
 printf 'bridge\nforgejo_forge-front\nforgejo_forge-internal\nhost\nnone\n' >"${T_STATE}/networks"
 t_run "'${SVC}' status"
 t_expect_rc 1 "status exits 1 when the live forge-internal subnet is not FORGE_INTERNAL_NET"
 t_expect_out "10.4.9.0/24" "status names the live subnet"
 t_expect_out "10.4.1.0/24" "status names the defined subnet"
-echo '[{"Name":"forgejo_forge-internal","IPAM":{"Config":[{"Subnet":"10.4.1.0/24"}]}},{"Name":"forgejo_forge-front","IPAM":{"Config":[{"Subnet":"10.4.2.0/24"}]}}]' >"${T_STATE}/network-inspect.json"
+echo '[{"Name":"forgejo_forge-internal","IPAM":{"Config":[{"Subnet":"10.4.1.0/24"}]}},{"Name":"forgejo_forge-front","IPAM":{"Config":[{"Subnet":"10.4.2.0/24","Gateway":"10.4.2.1"}]}}]' >"${T_STATE}/network-inspect.json"
 rm -f "${T_STATE}/networks"
 printf "p7777\ncnode\n" >"${T_STATE}/lsof.out"
 t_run "'${SVC}' status"
@@ -205,7 +205,7 @@ status_healthy() {
   touch "${T_STATE}/appini"
   t_instances services Running services-data
   echo abc123 >"${T_STATE}/ps"
-  echo '[{"Name":"forgejo_forge-internal","IPAM":{"Config":[{"Subnet":"10.4.1.0/24"}]}},{"Name":"forgejo_forge-front","IPAM":{"Config":[{"Subnet":"10.4.2.0/24"}]}}]' >"${T_STATE}/network-inspect.json"
+  echo '[{"Name":"forgejo_forge-internal","IPAM":{"Config":[{"Subnet":"10.4.1.0/24"}]}},{"Name":"forgejo_forge-front","IPAM":{"Config":[{"Subnet":"10.4.2.0/24","Gateway":"10.4.2.1"}]}}]' >"${T_STATE}/network-inspect.json"
   echo '[{"Name":"/forgejo","NetworkSettings":{"Networks":{"forge-internal":{"IPAddress":"10.4.1.3"}}}}]' >"${T_STATE}/inspect.json"
   rm -f "${T_STATE}/networks" "${T_STATE}/containers" "${T_STATE}"/state-*.json "${T_STATE}/healthz.json" \
     "${T_STATE}/healthz.fail" "${T_STATE}/runner_state" "${T_STATE}/ip_fail" \

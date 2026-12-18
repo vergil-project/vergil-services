@@ -171,10 +171,14 @@ EOF
 }
 
 # migrate_fake_forge_networks <front address> <internal address>: the Forgejo container's inspect record,
-# which `limactl shell ... sudo nerdctl inspect forgejo` prints (state-forgejo.json).
+# which `limactl shell ... sudo nerdctl inspect forgejo` prints (state-forgejo.json), with its namespace (pid
+# 4242) holding the front address on eth1, the device of its front default route (issue 119: the window's
+# route check reads it). Its routes are the pin's: the front route alone, unless a test writes netns/4242/routes.
 migrate_fake_forge_networks() {
-  printf '[{"State":{"Running":true,"Status":"running"},"NetworkSettings":{"Networks":{"forgejo_forge-internal":{"IPAddress":"%s"},"forgejo_forge-front":{"IPAddress":"%s"}}}}]\n' \
+  printf '[{"State":{"Running":true,"Status":"running","Pid":4242},"NetworkSettings":{"Networks":{"forgejo_forge-internal":{"IPAddress":"%s"},"forgejo_forge-front":{"IPAddress":"%s"}}}}]\n' \
     "$2" "$1" >"${T_STATE}/state-forgejo.json"
+  mkdir -p "${T_STATE}/netns/4242"
+  printf '%s\n' "$1" >"${T_STATE}/netns/4242/addr-eth1"
 }
 
 # migrate_fake_vm_files: the VM's resolver file and its packet filter's definition of the shared interface.
@@ -187,6 +191,6 @@ migrate_fake_vm_files() {
 # migrate_fake_reset: no nft rules added, no egress log, no migrator token file, no database rows, no dump.
 migrate_fake_reset() {
   rm -rf "${T_STATE}/nft" "${T_STATE}/kernel-log" "${T_STATE}/kernel-log-fail" "${HOME}/.config/vergil-services"/egress-*.log \
-    "${HOME}/.config/vergil-services/migrator-token"
+    "${HOME}/.config/vergil-services/migrator-token" "${T_STATE}/netns"
   mkdir -p "${T_STATE}/forge/db"
 }

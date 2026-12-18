@@ -442,6 +442,9 @@ _app_ini_sync_restart() {
   esac
   limactl shell "${SERVICES_VM}" -- sudo nerdctl restart "${FORGEJO_CONTAINER}" \
     || { err "nerdctl restart ${FORGEJO_CONTAINER} failed in the ${SERVICES_VM} VM; app.ini is rewritten, and the forge serves it from its next start"; return 1; }
+  # A restart makes a new network namespace, and its default routes are chosen anew (issue 119).
+  forgejo_pin_routes "${SERVICES_VM}" \
+    || { err "${FORGEJO_CONTAINER} was restarted, but its default routes are not pinned to the forge-front gateway"; return 1; }
   _app_ini_sync_wait_healthy || return 1
   echo "restarted ${FORGEJO_CONTAINER}: it passes its health check and serves the new app.ini"
 }
@@ -546,10 +549,234 @@ sys.exit(bad)
 ' "${FORGE_INTERNAL_NET}" "${FORGE_FRONT_NET}" "${live[@]}"
 }
 
+# --- the default route (issue 119) -----------------------------------------------------
+# nerdctl compose ignores internal: true, so forgejo_forge-internal has a gateway too, and a container on
+# both networks gets a default route through each. Which one the kernel lists first changes from one start
+# of the stack to the next, and the packet filter's rule for forge-internal drops the traffic of the one
+# through it. forgejo_pin_routes removes every default route that does not go via the forge-front gateway,
+# so that the front network's route is the only one. The gateway and the devices are read live, since
+# eth0 and eth1 swap between starts; nothing here is a fixed address or interface name.
+
+# _forge_front_gateway <VM>: print the IPv4 gateway of forgejo_forge-front, read live from nerdctl. It fails
+# when the network is absent or does not have exactly one IPv4 gateway.
+_forge_front_gateway() {
+  local vm="$1" out py
+  py="$(services_python)" || return 1
+  out="$(limactl shell "${vm}" -- sudo nerdctl network inspect forgejo_forge-front </dev/null)" \
+    || { err "nerdctl network inspect forgejo_forge-front failed in the ${vm} VM"; return 1; }
+  printf '%s' "${out}" | "${py}" -I -c '
+import ipaddress, json, sys
+name = sys.argv[1]
+try:
+    records = json.load(sys.stdin)
+except ValueError as exc:
+    sys.exit(f"services: cannot read nerdctl network inspect output: {exc!r}")
+if not isinstance(records, list):
+    sys.exit("services: nerdctl network inspect did not return a list")
+found = [r for r in records if isinstance(r, dict) and r.get("Name") == name]
+if len(found) != 1:
+    sys.exit(f"services: nerdctl network inspect returned {len(found)} records for {name}, not one")
+configs = (found[0].get("IPAM") or {}).get("Config") or []
+gateways = [c.get("Gateway") for c in configs if isinstance(c, dict) and c.get("Gateway")]
+if len(gateways) != 1:
+    sys.exit(f"services: {name} has {len(gateways)} gateways, not one")
+try:
+    gw = ipaddress.ip_address(gateways[0])
+except ValueError:
+    sys.exit(f"services: the gateway {gateways[0]} of {name} is not an address")
+if gw.version != 4:
+    sys.exit(f"services: the gateway {gateways[0]} of {name} is not IPv4")
+print(gateways[0])
+' forgejo_forge-front
+}
+
+# _forge_container <VM> <name>: print "<pid> <networks>" for the container, from nerdctl inspect. The pid is 0
+# when the container is not running (it has no network namespace then); the networks are the names in its
+# NetworkSettings, sorted and comma-joined, and empty when it has none.
+_forge_container() {
+  local vm="$1" name="$2" out py
+  py="$(services_python)" || return 1
+  out="$(limactl shell "${vm}" -- sudo nerdctl inspect "${name}" </dev/null)" \
+    || { err "nerdctl inspect ${name} failed in the ${vm} VM"; return 1; }
+  printf '%s' "${out}" | "${py}" -I -c '
+import json, sys
+name = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except ValueError as exc:
+    sys.exit(f"services: cannot read nerdctl inspect {name}: {exc!r}")
+if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
+    sys.exit(f"services: nerdctl inspect {name} did not return one container")
+state = data[0].get("State") or {}
+pid = state.get("Pid", 0)
+if not isinstance(pid, int) or isinstance(pid, bool) or pid < 0:
+    sys.exit(f"services: nerdctl inspect {name} reports no usable pid")
+if state.get("Running") is not True:
+    pid = 0
+nets = sorted((data[0].get("NetworkSettings") or {}).get("Networks") or {})
+joined = ",".join(nets)
+print(f"{pid} {joined}")
+' "${name}"
+}
+
+# _netns_default_routes <VM> <pid>: print the IPv4 default routes in the network namespace of the pid, one per
+# line as "<gateway> <dev>". A default route this check cannot read (no gateway) is an error.
+_netns_default_routes() {
+  local vm="$1" pid="$2" out line
+  out="$(limactl shell "${vm}" -- sudo nsenter -t "${pid}" -n ip -4 route show default </dev/null)" \
+    || { err "ip route show default failed in the network namespace of pid ${pid} in the ${vm} VM"; return 1; }
+  while IFS= read -r line; do
+    [ -n "${line}" ] || continue
+    if [[ "${line}" =~ ^default\ via\ ([0-9.]+)\ dev\ ([^[:space:]]+)([[:space:]].*)?$ ]]; then
+      printf '%s %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+    else
+      err "cannot read the default route '${line}' in the network namespace of pid ${pid} in the ${vm} VM"
+      return 1
+    fi
+  done <<<"${out}"
+}
+
+# _netns_addresses <VM> <pid> <dev>: print the IPv4 addresses on the device in the network namespace of the pid,
+# one per line.
+_netns_addresses() {
+  local vm="$1" pid="$2" dev="$3" out line
+  out="$(limactl shell "${vm}" -- sudo nsenter -t "${pid}" -n ip -4 addr show dev "${dev}" </dev/null)" \
+    || { err "ip addr show dev ${dev} failed in the network namespace of pid ${pid} in the ${vm} VM"; return 1; }
+  while IFS= read -r line; do
+    if [[ "${line}" =~ ^[[:space:]]*inet[[:space:]]+([0-9.]+)/[0-9]+([[:space:]]|$) ]]; then
+      printf '%s\n' "${BASH_REMATCH[1]}"
+    fi
+  done <<<"${out}"
+}
+
+# _routes_text <routes>: the routes as the messages name them: "default via G dev D; ...", or "none".
+_routes_text() {
+  awk 'NF { s = s (s == "" ? "" : "; ") "default via " $1 " dev " $2 } END { print (s == "" ? "none" : s) }' <<<"$1"
+}
+
+# _routes_via <gateway> <routes>: the number of routes in <routes> that go via the gateway.
+_routes_via() {
+  awk -v gw="$1" '$1 == gw { n++ } END { print n + 0 }' <<<"$2"
+}
+
+# _forge_pin_targets <VM>: print the names of the containers to pin, one per line: Forgejo, and any other
+# running container that sits on forgejo_forge-internal and on another network. Postgres, on forge-internal
+# alone, is not one. Fails when the Forgejo container does not exist.
+_forge_pin_targets() {
+  local vm="$1" names name info nets rest found=0
+  names="$(limactl shell "${vm}" -- sudo nerdctl ps -a --format '{{.Names}}' </dev/null)" \
+    || { err "nerdctl ps -a failed in the ${vm} VM"; return 1; }
+  while IFS= read -r name; do
+    [ -n "${name}" ] || continue
+    if [ "${name}" = "${FORGEJO_CONTAINER}" ]; then
+      found=1
+      echo "${name}"
+      continue
+    fi
+    info="$(_forge_container "${vm}" "${name}")" || return 1
+    nets="${info#* }"
+    rest="${nets//forgejo_forge-internal/}"
+    rest="${rest//,/}"
+    [ "${info%% *}" != 0 ] || continue
+    [[ "${nets}" == *forgejo_forge-internal* && -n "${rest}" ]] || continue
+    echo "${name}"
+  done <<<"${names}"
+  [ "${found}" = 1 ] || { err "there is no ${FORGEJO_CONTAINER} container in the ${vm} VM"; return 1; }
+}
+
+# _forge_pin_one <VM> <name> <front gateway>: make the container's only default route the one via the front
+# gateway. It refuses, and deletes nothing, when no default route goes via the front gateway. It deletes each
+# default route through another gateway, then reads the namespace again and requires exactly one default route,
+# via the front gateway. Idempotent: a container already pinned is left as it is.
+_forge_pin_one() {
+  local vm="$1" name="$2" gw="$3" info pid routes found after rgw rdev line
+  local -a dels=()
+  info="$(_forge_container "${vm}" "${name}")" || return 1
+  pid="${info%% *}"
+  if [ "${pid}" = 0 ]; then
+    err "${name} is not running in the ${vm} VM, so it has no default route to pin"
+    return 1
+  fi
+  routes="$(_netns_default_routes "${vm}" "${pid}")" || return 1
+  found="$(_routes_text "${routes}")"
+  if [ "$(_routes_via "${gw}" "${routes}")" = 0 ]; then
+    err "${name} has no default route via the forge-front gateway ${gw} (its default routes: ${found}); nothing was changed"
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -n "${line}" ] || continue
+    read -r rgw rdev <<<"${line}"
+    [ "${rgw}" = "${gw}" ] || dels+=("${rgw} ${rdev}")
+  done <<<"${routes}"
+  for line in "${dels[@]}"; do
+    read -r rgw rdev <<<"${line}"
+    limactl shell "${vm}" -- sudo nsenter -t "${pid}" -n ip -4 route del default via "${rgw}" dev "${rdev}" </dev/null \
+      || { err "cannot delete the default route via ${rgw} dev ${rdev} of ${name} in the ${vm} VM (its default routes were: ${found})"; return 1; }
+  done
+  routes="$(_netns_default_routes "${vm}" "${pid}")" || return 1
+  after="$(_routes_text "${routes}")"
+  if [ "$(grep -c . <<<"${routes}")" != 1 ] || [ "$(_routes_via "${gw}" "${routes}")" != 1 ]; then
+    err "${name} does not have exactly one default route, via the forge-front gateway ${gw} (its default routes now: ${after}; before the pin: ${found})"
+    return 1
+  fi
+  echo "${name}: its only default route is via ${gw} (${after})"
+}
+
+# forgejo_pin_routes [<VM>]: pin the default route of Forgejo, and of any other container on forge-internal and
+# another network, to the forge-front gateway, in the VM (default: the services VM). Run after every start of the
+# stack and after every restart of Forgejo, since a start chooses the default route anew. Fails, naming what it
+# found, when a container has no default route via the front gateway or does not end with exactly one.
+forgejo_pin_routes() {
+  local vm="${1:-${SERVICES_VM}}" gw targets name
+  [ "$#" -le 1 ] || { err "forgejo_pin_routes takes one VM name, not $#"; return 2; }
+  gw="$(_forge_front_gateway "${vm}")" || return 1
+  targets="$(_forge_pin_targets "${vm}")" || return 1
+  while IFS= read -r name; do
+    [ -n "${name}" ] || continue
+    _forge_pin_one "${vm}" "${name}" "${gw}" || return 1
+  done <<<"${targets}"
+}
+
+# _egress_route_check <address>: refuse, before the window inserts a rule, unless the Forgejo container's only
+# default route goes via the forge-front gateway and leaves from <address>, the address the window's rules match
+# (an address the device of that route carries). It names the routes found and the fix when they are wrong.
+_egress_route_check() {
+  local addr="$1" gw info pid routes found dev addrs
+  gw="$(_forge_front_gateway "${SERVICES_VM}")" || return 1
+  info="$(_forge_container "${SERVICES_VM}" "${FORGEJO_CONTAINER}")" || return 1
+  pid="${info%% *}"
+  if [ "${pid}" = 0 ]; then
+    err "${FORGEJO_CONTAINER} is not running, so its default route cannot be checked; nothing was opened"
+    return 1
+  fi
+  routes="$(_netns_default_routes "${SERVICES_VM}" "${pid}")" || return 1
+  found="$(_routes_text "${routes}")"
+  if [ "$(grep -c . <<<"${routes}")" != 1 ] || [ "$(_routes_via "${gw}" "${routes}")" != 1 ]; then
+    err "the ${FORGEJO_CONTAINER} container's default routes are ${found}; the window needs its one default route via the forge-front gateway ${gw}, so nothing was opened; bin/services pin-routes sets that route"
+    return 1
+  fi
+  dev="$(awk 'NF { print $2; exit }' <<<"${routes}")"
+  addrs="$(_netns_addresses "${SERVICES_VM}" "${pid}" "${dev}")" || return 1
+  if ! grep -qxF -- "${addr}" <<<"${addrs}"; then
+    err "the default route via ${gw} leaves from ${dev}, which carries ${addrs//$'\n'/, } and not ${addr}, the address the window's rules match; nothing was opened"
+    return 1
+  fi
+}
+
+# cmd_pin_routes: pin the forge's default routes now, the step `up` and every restart of Forgejo already take.
+# For a running stack whose route the pin has not set, or to check that it is set. Takes no arguments.
+cmd_pin_routes() {
+  local status
+  [ "$#" -eq 0 ] || { err "pin-routes takes no arguments"; return 2; }
+  status="$(vm_status)" || return 1
+  [ "${status}" = "Running" ] || { err "the ${SERVICES_VM} VM is ${status:-absent}, not Running; start it with bin/services up"; return 1; }
+  forgejo_pin_routes "${SERVICES_VM}"
+}
+
 # forgejo_stack_up: copy compose.yaml and compose.env (the pinned images, FORGE_PORT, the
 # services VM's address and the forge subnets; no secret) into the VM and start the stack
 # detached. Refuses, before it starts anything, a forge network whose live subnet is not the
-# defined one.
+# defined one. Then pins the default routes (forgejo_pin_routes): a start chooses them anew.
 forgejo_stack_up() {
   local env_file
   forgejo_versions_load || return 1
@@ -567,6 +794,7 @@ forgejo_stack_up() {
   rm -f "${env_file}"
   _compose up -d || { err "nerdctl compose up failed"; return 1; }
   forgejo_subnets_check --require || { err "the stack is up, but its forge networks are not on the defined subnets"; return 1; }
+  forgejo_pin_routes "${SERVICES_VM}" || { err "the stack is up, but its default routes are not pinned to the forge-front gateway"; return 1; }
 }
 
 # forgejo_stack_down: stop the stack cleanly (its containers stay, its data is untouched)

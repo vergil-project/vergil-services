@@ -301,6 +301,44 @@ case "${1:-}" in
   cat) [ -e "${T_VM}/etc/systemd/system/forgejo-runner.service" ] ;;
 esac
 EOF
+  # nsenter -t <pid> -n ip -4 {route show default | route del default via <gw> dev <dev> | addr show dev <dev>}:
+  # the network namespace of a container (issue 119). Its routes are $T_STATE/netns/<pid>/routes, one
+  # "default via <gw> dev <dev>" per line; absent, Forgejo's (pid 4242) namespace holds the front route alone
+  # (via 10.4.2.1 on eth1) and Postgres's (pid 4243) the internal one alone (via 10.4.1.1 on eth0). The addresses
+  # of a device are $T_STATE/netns/<pid>/addr-<dev>, one IPv4 address, or none when absent. route_del_fail:
+  # every route del fails.
+  t_vm_stub nsenter <<'EOF'
+echo "nsenter $*" >>"${T_LOG}"
+if [ "${1:-}" != "-t" ] || [ "${3:-}" != "-n" ] || [ "${4:-}" != "ip" ] || [ "${5:-}" != "-4" ]; then
+  echo "nsenter stub: unexpected call: $*" >&2
+  exit 64
+fi
+pid="$2"
+ns="${T_STATE}/netns/${pid}"
+routes="${ns}/routes"
+shift 5
+current() {
+  if [ -e "${routes}" ]; then cat "${routes}"
+  elif [ "${pid}" = 4243 ]; then echo "default via 10.4.1.1 dev eth0"
+  else echo "default via 10.4.2.1 dev eth1"; fi
+}
+case "$*" in
+  "route show default") current ;;
+  "route del default via "*" dev "*)
+    [ "$#" -eq 7 ] || { echo "nsenter stub: unexpected route del: $*" >&2; exit 64; }
+    [ ! -e "${T_STATE}/route_del_fail" ] || { echo "RTNETLINK answers: Operation not permitted" >&2; exit 2; }
+    if ! current | grep -qxF -- "default via $5 dev $7"; then echo "RTNETLINK answers: No such process" >&2; exit 2; fi
+    mkdir -p "${ns}"
+    current | grep -vxF -- "default via $5 dev $7" >"${routes}.new" || true
+    mv "${routes}.new" "${routes}"
+    ;;
+  "addr show dev "*)
+    [ "$#" -eq 4 ] || { echo "nsenter stub: unexpected addr show: $*" >&2; exit 64; }
+    if [ -e "${ns}/addr-$4" ]; then printf '    inet %s/24 brd 10.4.2.255 scope global %s\n' "$(cat "${ns}/addr-$4")" "$4"; fi
+    ;;
+  *) echo "nsenter stub: unexpected call: $*" >&2; exit 64 ;;
+esac
+EOF
 }
 
 # t_stub_uv: `uv python find --managed-python 3.15` prints the container's python3;
@@ -471,7 +509,11 @@ case "${1:-}" in
       "sudo nerdctl ps -a --format {{.Names}}") if [ -e "${T_STATE}/containers" ]; then cat "${T_STATE}/containers"; else printf 'forgejo\npostgres\n'; fi ;;
       "sudo nerdctl inspect forgejo" | "sudo nerdctl inspect postgres")
         name="${!#}"
-        if [ -e "${T_STATE}/state-${name}.json" ]; then cat "${T_STATE}/state-${name}.json"; else echo '[{"State":{"Running":true,"Status":"running"}}]'; fi ;;
+        # the defaults: Forgejo on both forge networks, its namespace the pid 4242 (nsenter below); Postgres on
+        # forge-internal alone, pid 4243 (issue 119: the route pin changes Forgejo's routes and never Postgres's)
+        if [ -e "${T_STATE}/state-${name}.json" ]; then cat "${T_STATE}/state-${name}.json"
+        elif [ "${name}" = forgejo ]; then echo '[{"State":{"Running":true,"Status":"running","Pid":4242},"NetworkSettings":{"Networks":{"forgejo_forge-front":{"IPAddress":"10.4.2.2"},"forgejo_forge-internal":{"IPAddress":"10.4.1.2"}}}}]'
+        else echo '[{"State":{"Running":true,"Status":"running","Pid":4243},"NetworkSettings":{"Networks":{"forgejo_forge-internal":{"IPAddress":"10.4.1.3"}}}}]'; fi ;;
       "curl -fsS http://127.0.0.1:"*"/api/healthz")
         if [ -e "${T_STATE}/healthz.fail" ]; then echo "curl: (22) The requested URL returned error: 503" >&2; exit 22; fi
         if [ -e "${T_STATE}/healthz.json" ]; then cat "${T_STATE}/healthz.json"; else echo '{"status":"pass","checks":{"database:ping":[{"status":"pass"}]}}'; fi ;;
@@ -480,7 +522,11 @@ case "${1:-}" in
         if [ -e "${T_STATE}/ip_fail" ]; then echo "ip: cannot read eth0" >&2; exit 1; fi
         echo "[{\"ifindex\":2,\"ifname\":\"eth0\",\"address\":\"$(cat "${T_STATE}/guest_mac" 2>/dev/null || echo 52:55:55:a1:b2:c3)\"}]" ;;
       "sudo nerdctl network ls --format {{.Name}}") if [ -e "${T_STATE}/networks" ]; then cat "${T_STATE}/networks"; else printf 'bridge\nhost\nnone\n'; fi ;;
-      "sudo nerdctl network inspect "*) cat "${T_STATE}/network-inspect.json" ;;
+      # the forge networks as nerdctl inspects them; without a network-inspect.json, the front network on its
+      # defined subnet with its gateway (the route pin reads that gateway, issue 119)
+      "sudo nerdctl network inspect "*)
+        if [ -e "${T_STATE}/network-inspect.json" ]; then cat "${T_STATE}/network-inspect.json"
+        else echo '[{"Name":"forgejo_forge-front","IPAM":{"Config":[{"Subnet":"10.4.2.0/24","Gateway":"10.4.2.1"}]}}]'; fi ;;
       "sudo nerdctl inspect "*) cat "${T_STATE}/inspect.json" ;;
       "sudo nerdctl exec forgejo forgejo --version") cat "${T_STATE}/forgejo_version" ;;
       "sudo "*)

@@ -183,6 +183,10 @@ _rt_stack_up() {
       --file "${dir}/compose.yaml" --env-file "${dir}/compose.env" up -d \
       || { err "nerdctl compose up failed inside the throwaway VM ${name}"; rc=1; }
   fi
+  if [ "${rc}" -eq 0 ]; then
+    # the throwaway VM's own routes are pinned as the services VM's are (issue 119)
+    forgejo_pin_routes "${name}" || { err "the default routes of Forgejo are not pinned to the forge-front gateway inside the throwaway VM ${name}"; rc=1; }
+  fi
   rm -f "${compose}" "${env_file}"
   return "${rc}"
 }
