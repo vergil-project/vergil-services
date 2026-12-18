@@ -43,8 +43,15 @@ MIGRATE_TASK_UNFINISHED="0, 1"
 
 migrator_token_file() { printf '%s/migrator-token\n' "${SERVICES_CONFIG_DIR}"; }
 
-# _migrate_name_ok <value>: a plain org, repository or account name.
+# _migrate_name_ok <value>: a plain org or account name.
 _migrate_name_ok() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
+
+# _migrate_repo_name_ok <value>: a repository name. Unlike an org name it may start with a dot (.github is on the
+# plan's fixed list), but it is never '.' or '..', and it holds nothing outside [A-Za-z0-9._-].
+_migrate_repo_name_ok() {
+  [[ "$1" =~ ^[A-Za-z0-9.][A-Za-z0-9._-]*$ ]] || return 1
+  [ "$1" != "." ] && [ "$1" != ".." ]
+}
 
 # _migrate_secret_file_read <flag> <file> <variable>: read a token from a file into the named variable. The file
 # must be a regular file in mode 0600 holding one non-empty line of token characters. Anything else is refused,
@@ -640,7 +647,7 @@ cmd_migrate() {
           --from) [ -z "${from}" ] || { _migrate_usage; err "--from is given once"; return 2; }; from="$2" ;;
           --token-file) [ -z "${tokenfile}" ] || { _migrate_usage; err "--token-file is given once"; return 2; }; tokenfile="$2" ;;
           --repo)
-            _migrate_name_ok "$2" || { _migrate_usage; err "'$2' is not a repository name (letters, digits, '.', '_', '-')"; return 2; }
+            _migrate_repo_name_ok "$2" || { _migrate_usage; err "'$2' is not a repository name (the first character a letter, digit or '.'; then letters, digits, '.', '_' or '-'; never '.' or '..')"; return 2; }
             for seen in ${repos[@]+"${repos[@]}"}; do
               [ "${seen}" != "$2" ] || { _migrate_usage; err "--repo ${2} is given twice"; return 2; }
             done

@@ -64,6 +64,23 @@ t_expect_rc 2 "protect-repo with no --org exits 2"
 t_expect_out "--org" "the refusal names the --org flag"
 t_expect_test "a missing --org makes no forge call" -z "$(grep -E "^(curl|forgejo) " "${T_LOG}" || true)"
 
+# --- the repository name: a dot may start it (.github is on the plan's fixed list); . and .. and a name outside
+# [A-Za-z0-9._-] are usage errors, with no forge call ---
+for name in '.' '..' '' 'a/b' '.a/b' '-a' 'a b'; do
+  forge_fake_reset
+  protect "--org home '${name}' --require-check '${CTX}'"
+  t_expect_rc 2 "repository '${name}' is refused as a repository name"
+  t_expect_test "repository '${name}' makes no forge call" -z "$(grep -E "^(curl|forgejo) " "${T_LOG}" || true)"
+done
+for name in .github docs packages vergil-actions vergil-claude-plugin vergil-containers vergil-fixture-python-app \
+  vergil-fixture-python-lib vergil-fixture-rust-app vergil-fixture-rust-lib vergil-fixture-ts-app \
+  vergil-fixture-ts-lib vergil-python vergil-services vergil-tooling vergil-vm; do
+  forge_fake_reset
+  protect "--org home '${name}' --require-check '${CTX}'"
+  t_expect_test "repository ${name} gets past argument checking" "${T_RC}" -ne 2
+  t_expect_no_out "is not a repository name" "repository ${name} is not refused as a name"
+done
+
 # --- a fresh run: the record's bodies ---
 forge_fake_reset
 protect "--org home playground --require-check '${CTX}'"
