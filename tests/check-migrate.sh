@@ -363,10 +363,26 @@ migrate "${ARGS} --repo a --repo a"
 t_expect_rc 2 "a repository given twice is a usage error"
 migrate "${ARGS} --repo 'bad name'"
 t_expect_rc 2 "a repository that is not a plain name is a usage error"
+for name in '.' '..' '' 'a/b' '.a/b' '-a' '_a' 'a+b'; do
+  migrate "${ARGS} --repo '${name}'"
+  t_expect_rc 2 "--repo '${name}' is refused as a repository name"
+done
 migrate "${ARGS} --bogus x --repo a"
 t_expect_rc 2 "an unknown flag is a usage error"
 t_expect_test "no usage error makes a call" -z "$(grep -E "${NOCALLS}" "${T_LOG}" || true)"
 
+# a repository name may start with a dot (.github is on the plan's fixed list): every fixed name gets past the
+# argument checking, so it is never exit 2
+for name in .github docs packages vergil-actions vergil-claude-plugin vergil-containers vergil-fixture-python-app \
+  vergil-fixture-python-lib vergil-fixture-rust-app vergil-fixture-rust-lib vergil-fixture-ts-app \
+  vergil-fixture-ts-lib vergil-python vergil-services vergil-tooling vergil-vm; do
+  ready
+  migrate "${ARGS} --repo '${name}'"
+  t_expect_test "--repo ${name} gets past argument checking" "${T_RC}" -ne 2
+  t_expect_no_out "is not a repository name" "--repo ${name} is not refused as a name"
+done
+
+ready
 chmod 0644 "${GHTOKEN}"
 migrate "${ARGS} --repo a"
 t_expect_rc 1 "migrate refuses a token file that is mode 0644"
