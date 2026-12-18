@@ -250,6 +250,68 @@ t_expect_rc 1 "open fails when the third rule cannot be inserted"
 t_expect_eq "$(chain | wc -l | tr -d ' ')" "3" "the rules already inserted are deleted"
 t_expect_eq "$(egress_logs | wc -l | tr -d ' ')" "0" "a failed open writes no log"
 
+# the handle is read from the echoed insert line of nft's real output: the four-line shape of nft 1.0.9 (the
+# probe in issue #114, with the table and chain adapted to services_fw forward), with the rule as nft echoes it
+REAL="${T_TMP}/nft-echo-real"
+cat >"${REAL}" <<'EOF'
+add table inet services_fw # handle 12
+add chain inet services_fw forward # handle 1
+insert rule inet services_fw forward ip daddr 10.4.2.5 ct state established,related counter packets 0 bytes 0 accept comment "vrg-migration-egress" # handle 2
+# new generation 65 by process 5113 (nft)
+EOF
+sed 's/ # handle 2$//' "${REAL}" >"${REAL}.none"
+{ cat "${REAL}"; echo 'insert rule inet services_fw forward ip daddr 10.4.2.5 counter accept # handle 3'; } >"${REAL}.two"
+run "limactl() { cat '${REAL}'; }; _egress_insert 'ip daddr 10.4.2.5 ct state established,related counter accept comment \"vrg-migration-egress\"'"
+t_expect_rc 0 "_egress_insert reads the four-line nft 1.0.9 output"
+t_expect_eq "${T_OUT}" "2" "_egress_insert prints the handle of the echoed insert line"
+run "limactl() { cat '${REAL}.none'; }; _egress_insert 'ip daddr 10.4.2.5 counter accept'"
+t_expect_rc 1 "_egress_insert refuses output with no handle on an insert line"
+t_expect_out "did not report the handle" "the refusal names the handle"
+run "limactl() { cat '${REAL}.two'; }; _egress_insert 'ip daddr 10.4.2.5 counter accept'"
+t_expect_rc 1 "_egress_insert refuses output with two handles"
+t_expect_out "2 handles" "the refusal names the two handles"
+
+# an insert whose echo carries no handle: the rule is in the chain, so open removes it, names the handle and
+# writes no log; the same when a later insert's echo has no handle, which removes the rules before it too
+fresh
+mkdir -p "${T_STATE}/nft" && echo 1 >"${T_STATE}/nft/no-handle-on-insert"
+run "cmd_egress open"
+t_expect_rc 1 "open fails when the first insert's echo has no handle"
+t_expect_out "did not report the handle" "the failure names the handle"
+t_expect_eq "$(chain)" "${before}" "the rule inserted without a readable handle is removed"
+t_expect_eq "$(egress_logs | wc -l | tr -d ' ')" "0" "a failed open with no handle writes no log"
+run "cmd_egress status"
+t_expect_out "closed" "egress status says closed after the failed open"
+
+fresh
+mkdir -p "${T_STATE}/nft" && echo 2 >"${T_STATE}/nft/no-handle-on-insert"
+run "cmd_egress open"
+t_expect_rc 1 "open fails when a later insert's echo has no handle"
+t_expect_out "did not report the handle" "the later failure names the handle"
+t_expect_eq "$(chain)" "${before}" "the rules inserted before it are removed too"
+t_expect_eq "$(egress_logs | wc -l | tr -d ' ')" "0" "a later failed handle writes no log"
+
+# an echo with two handle lines fails the same way, and the rule is removed
+fresh
+mkdir -p "${T_STATE}/nft" && echo 1 >"${T_STATE}/nft/two-handles-on-insert"
+run "cmd_egress open"
+t_expect_rc 1 "open fails when the echo reports two handles"
+t_expect_out "2 handles" "the failure names the two handles"
+t_expect_eq "$(chain)" "${before}" "the rule with two echoed handles is removed"
+t_expect_eq "$(egress_logs | wc -l | tr -d ' ')" "0" "a failed open with two handles writes no log"
+
+# a purge that cannot delete says what may be left and how to remove it
+fresh
+mkdir -p "${T_STATE}/nft" && echo 2 >"${T_STATE}/nft/no-handle-on-insert"
+touch "${T_STATE}/nft/fail-on-delete"
+run "cmd_egress open"
+t_expect_rc 1 "open fails when the purge cannot delete its rules"
+t_expect_out "may be left" "the purge failure says rules may be left"
+t_expect_out "nft delete rule inet services_fw forward handle N" "the purge failure says how to delete one by hand"
+t_expect_out "egress close" "the purge failure names egress close"
+t_expect_test "the rule the purge could not delete is still there" -n "$(chain | grep -F 'vrg-migration-egress' || true)"
+rm -f "${T_STATE}/nft/fail-on-delete"
+
 # the address is the container's, on forge-front, read at open
 fresh
 migrate_fake_forge_networks 10.4.2.77 10.4.1.9

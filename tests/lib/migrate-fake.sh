@@ -12,6 +12,9 @@
 #   nft/chain                the services_fw forward chain, one rule per line, "<handle>|<rule text>",
 #                            first rule first; created with the three drops of lima/services.yaml
 #   nft/fail-on-insert       a number: the insert with that ordinal (from 1) fails
+#   nft/no-handle-on-insert  a number: the insert with that ordinal succeeds, but its echo has no handle line
+#   nft/two-handles-on-insert a number: the insert with that ordinal succeeds, and its echo has two handle lines
+#   nft/fail-on-delete       present: every `delete rule` fails
 #   kernel-log               what `journalctl -k` prints
 #   kernel-log-fail          present: journalctl exits 1
 
@@ -134,12 +137,24 @@ case "$*" in
       h="$(cat "${S}/handle" 2>/dev/null || echo 100)"
       h=$((h + 1))
       echo "${h}" >"${S}/handle"
-      { printf '%s|%s\n' "${h}" "${line#insert rule inet services_fw forward }"; cat "${chain}"; } >"${chain}.new"
+      # as nft lists a rule, a counter shows its packets and bytes
+      rule="$(printf '%s' "${line#insert rule inet services_fw forward }" | sed 's/ counter / counter packets 0 bytes 0 /')"
+      { printf '%s|%s\n' "${h}" "${rule}"; cat "${chain}"; } >"${chain}.new"
       mv "${chain}.new" "${chain}"
-      echo "${line} # handle ${h}"
+      echoed="insert rule inet services_fw forward ${rule}"
+      if [ -e "${S}/no-handle-on-insert" ] && [ "${ord}" = "$(cat "${S}/no-handle-on-insert")" ]; then
+        echo "${echoed}"
+      elif [ -e "${S}/two-handles-on-insert" ] && [ "${ord}" = "$(cat "${S}/two-handles-on-insert")" ]; then
+        echo "${echoed} # handle ${h}"
+        echo "${echoed} # handle ${h}"
+      else
+        echo "${echoed} # handle ${h}"
+      fi
     done
+    echo "# new generation 65 by process 5113 (nft)"
     ;;
   "delete rule inet services_fw forward handle "*)
+    [ ! -e "${S}/fail-on-delete" ] || { echo "Error: Could not process rule: the stub's delete failed" >&2; exit 1; }
     h="${!#}"
     grep -q "^${h}|" "${chain}" || { echo "Error: Could not process rule: No such file or directory" >&2; exit 1; }
     grep -v "^${h}|" "${chain}" >"${chain}.new"
