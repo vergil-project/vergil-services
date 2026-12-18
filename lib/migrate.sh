@@ -341,6 +341,8 @@ _egress_open() {
   open="$(_egress_open_logs)"
   [ -z "${open}" ] || { err "an outbound window is already open (${open%%$'\n'*}); run bin/services egress close first"; return 1; }
   addr="$(_egress_forge_address)" || return 1
+  # The window matches the address; the container must send its traffic from it (issue 119). Checked before any insert.
+  _egress_route_check "${addr}" || return 1
   resolver="$(_egress_resolver)" || return 1
   shared_if="$(_egress_shared_if)" || return 1
   [ -z "$(_egress_chain_rules)" ] || { err "the chain already holds rules of an outbound window; run bin/services egress close first"; return 1; }
