@@ -334,6 +334,49 @@ run "cmd_egress open"
 t_expect_rc 1 "open refuses an upstream resolver that is local to the VM"
 t_expect_test "no rule is inserted without a resolver" ! -e "${T_STATE}/nft/chain"
 
+# the container's default route: one route, via forge-front, leaving from the address the window matches (issue 119).
+# Forgejo's namespace is pid 4242 (tests/lib/macos-stubs.sh); fresh() gives it the front route on eth1 and the
+# front address on eth1.
+ROUTES="${T_STATE}/netns/4242/routes"
+fresh
+set_routes() { mkdir -p "${T_STATE}/netns/4242"; printf '%s\n' "$@" >"${ROUTES}"; }
+set_routes "default via 10.4.1.1 dev eth0" "default via 10.4.2.1 dev eth1"
+run "cmd_egress open"
+t_expect_rc 1 "open refuses when a default route goes via forge-internal"
+t_expect_out "default via 10.4.1.1 dev eth0" "the refusal names the route found"
+t_expect_out "bin/services pin-routes" "the refusal names the fix"
+t_expect_no_log "nft rule:" "a refused open inserts no rule"
+t_expect_eq "$(egress_logs | wc -l | tr -d ' ')" "0" "a refused open writes no log"
+
+fresh
+set_routes "default via 10.4.1.1 dev eth0"
+run "cmd_egress open"
+t_expect_rc 1 "open refuses when the only default route goes via forge-internal"
+t_expect_out "default via 10.4.1.1 dev eth0" "the refusal names that route"
+t_expect_no_log "nft rule:" "a refused open inserts no rule when the only route is internal"
+
+fresh
+set_routes "default via 10.4.2.1 dev eth0" "default via 10.4.1.1 dev eth1"
+run "cmd_egress open"
+t_expect_rc 1 "open refuses when a second default route goes via forge-internal"
+t_expect_no_log "nft rule:" "a refused open inserts no rule with two default routes"
+
+fresh
+set_routes "default via 10.4.2.1 dev eth1"
+printf '10.4.2.99\n' >"${T_STATE}/netns/4242/addr-eth1"
+run "cmd_egress open"
+t_expect_rc 1 "open refuses when the front route's device does not carry the window's address"
+t_expect_out "not 10.4.2.5" "the refusal names the address the window matches"
+t_expect_no_log "nft rule:" "a refused open inserts no rule on an address mismatch"
+
+fresh
+set_routes "default via 10.4.2.1 dev eth0"
+rm -f "${T_STATE}/netns/4242/addr-eth1"
+printf '10.4.2.5\n' >"${T_STATE}/netns/4242/addr-eth0"
+run "cmd_egress open"
+t_expect_rc 0 "open succeeds when the one default route goes via forge-front from the window's address"
+t_expect_test "the rules are inserted once the route is checked" -n "$(chain | grep -F 'ip saddr 10.4.2.5 ' || true)"
+
 # =========================== migrate ===========================
 # ready: the migrator account, an open window, and the migration's GitHub token file
 ready() {

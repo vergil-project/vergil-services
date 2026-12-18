@@ -273,4 +273,20 @@ t_expect_grep match "the doc says the script exits 1 when any line printed FAIL"
 t_expect_grep match "the doc says to run the script as a file with bash" "${DOC}" \
   -F 'Run it as a file with bash'
 
+# (o) the default route at start is not deterministic, and the docs say so with their source: T1 on 2026-12-18
+# (issue 119); the pin runs at every start, and the decision record says what the window assumes
+DECISION="${T_ROOT}/docs/decisions/0004-migration-egress.md"
+t_expect_grep match "the networks section says the default route at start is not deterministic" "${DOC}" \
+  -F 'Which one the kernel lists first is not deterministic'
+t_expect_grep match "the networks section cites T1 on 2026-12-18 for the default route" "${DOC}" \
+  -F 'On 2026-12-18, at step 3 of T1'
+t_expect_grep match "the networks section says every start of the stack pins the default route" "${DOC}" \
+  -F 'Each start of the stack and each restart of Forgejo does it'
+t_expect_grep match "the decision record says the default route at start is not deterministic" "${DECISION}" \
+  -F 'Which one it lists first is not deterministic'
+t_expect_grep match "the decision record says the window assumes the traffic leaves from the front address" "${DECISION}" \
+  -F 'so they assume its traffic leaves from'
+t_expect_grep match "the decision record cites T1 on 2026-12-18" "${DECISION}" \
+  -F 'On 2026-12-18, at step 3 of T1'
+
 t_summary

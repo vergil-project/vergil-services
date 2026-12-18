@@ -108,6 +108,17 @@ case "${1:-}" in
     [ ! -e "${T_STATE}/pg_fail" ] || exit 1
     echo 1
     ;;
+  # the route pin (issue 119): the front network's gateway, the containers, and Forgejo's namespace (pid 4242,
+  # its front route alone, as tests/lib/macos-stubs.sh gives it) and Postgres's (pid 4243, internal alone)
+  network) echo '[{"Name":"forgejo_forge-front","IPAM":{"Config":[{"Subnet":"10.4.2.0/24","Gateway":"10.4.2.1"}]}}]' ;;
+  ps) printf 'forgejo\npostgres\n' ;;
+  inspect)
+    case "${!#}" in
+      forgejo) echo '[{"State":{"Running":true,"Status":"running","Pid":4242},"NetworkSettings":{"Networks":{"forgejo_forge-front":{"IPAddress":"10.4.2.2"},"forgejo_forge-internal":{"IPAddress":"10.4.1.2"}}}}]' ;;
+      postgres) echo '[{"State":{"Running":true,"Status":"running","Pid":4243},"NetworkSettings":{"Networks":{"forgejo_forge-internal":{"IPAddress":"10.4.1.3"}}}}]' ;;
+      *) echo "nerdctl stub: unexpected inspect: $*" >&2; exit 64 ;;
+    esac
+    ;;
   *) echo "nerdctl stub: unexpected: $*" >&2; exit 64 ;;
 esac
 EOF
@@ -268,6 +279,7 @@ t_expect_log "limactl start --tty=false ${TVM}" "it starts the throwaway VM"
 t_expect_log "limactl disk import ${TVM} ${SNAPDIR}/${SNAP}/datadisk" "it imports the snapshot's image into a throwaway disk"
 t_expect_log "limactl shell ${TVM} -- sudo bash -s" "it checks inside the throwaway VM"
 t_expect_log "nerdctl compose --project-name forgejo" "it starts the stack inside the throwaway VM"
+t_expect_log "limactl shell ${TVM} -- sudo nsenter -t 4242 -n ip -4 route show default" "it pins Forgejo's default route inside the throwaway VM (issue 119)"
 t_expect_eq "$(grep -cF "\${SERVICES_ADDRESS" "${T_VM}/etc/vergil-services/forgejo/compose.yaml")" "0" "the throwaway stack's compose file publishes no shared address"
 t_expect_eq "$(grep -cF "\"127.0.0.1:\${FORGE_PORT" "${T_VM}/etc/vergil-services/forgejo/compose.yaml")" "1" "...and publishes Forgejo on the VM's loopback only"
 t_expect_eq "$(yq -r '.networks' "${T_STATE}/created-${TVM}.yaml")" "null" "the VM it created has no shared network"
