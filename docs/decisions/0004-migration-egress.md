@@ -47,6 +47,20 @@ where the services drop it. `open` refuses when the VM has no such resolver.
 **The interface** is read from the packet filter's own `define SHARED_IF` in `/etc/services.nft`, so the rule
 leaves by the interface the drops name.
 
+**The route.** The rules match the container's address on `forgejo_forge-front`, so they assume its traffic leaves from
+that address. That holds only if the container's one default route goes via the front network. nerdctl compose ignores
+`internal: true`, so `forgejo_forge-internal` has a gateway too, and the container, which is on both networks, gets a
+default route through each. Which one it lists first is not deterministic: it is not the same from one start of the stack
+to the next. On 2026-12-18, at step 3 of T1 ([vergil-project/vergil-services#95](https://github.com/vergil-project/vergil-services/issues/95)),
+the window opened but the container's traffic, sent from its internal address, never reached it: the packet filter's drop
+for `forge-internal` caught it first.
+
+This change makes the assumption true and checks it. Every start of the stack, and every restart of Forgejo, removes the
+default routes that do not go via the front gateway (`forgejo_pin_routes`, in `lib/forgejo.sh`), so the front route is the
+only one; the gateway and devices are read live. `open` then requires that one route, via the front gateway, to leave from
+the address the rules match, and refuses before it inserts any rule when it does not. Postgres keeps its route through
+`forge-internal`, and the packet filter's drop for that network still applies to its traffic.
+
 **Nothing is written to `lima/services.yaml`**, so a restart of the VM drops the rules. `open` records the
 three handles in the window's log on the Mac, `~/.config/vergil-services/egress-<UTC stamp>.log`. `close`
 deletes each rule by its handle after checking the chain still holds an inserted rule under that handle

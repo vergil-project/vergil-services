@@ -331,7 +331,9 @@ Mac by the owner; [README.md](../README.md#migrating-an-org) describes the comma
    bin/services migration-account create
    ```
 
-5. **The window.** Open the outbound window and keep the log it names:
+5. **The window.** Open the outbound window and keep the log it names. `open` refuses, and inserts no rule, unless the
+   forge's one default route goes via the `forgejo_forge-front` gateway and leaves from the front address (see
+   [The forge's default route](#the-forges-default-route)); a refusal names the routes it found and `bin/services pin-routes`:
 
    ```sh
    bin/services egress open
@@ -498,6 +500,29 @@ The subnets are pinned; the container addresses are not. nerdctl assigns each co
 in start order, and an address can change on any restart (Forgejo and Postgres have swapped their forge-internal addresses
 before). Nothing may depend on a container's address. Everything connects by name, and the checks and probes read addresses
 live, from `bin/services status`, or test whole subnets. No address is pinned, and no check compares an address with an earlier one.
+
+### The forge's default route
+
+nerdctl compose ignores `internal: true`, so `forgejo_forge-internal` has a gateway like any other network, and Forgejo,
+which is on both forge networks, gets a default route through each. Which one the kernel lists first is not deterministic:
+it changes from one start of the stack to the next. On 2026-12-18, at step 3 of T1 (the migration's trial,
+[vergil-project/vergil-services#95](https://github.com/vergil-project/vergil-services/issues/95)), the window opened, but
+Forgejo's traffic never reached it: its first default route went via `forgejo_forge-internal`, so its traffic left from its
+address on that network, and the packet filter's rule for that network dropped it ahead of the window's rules, which match
+the front address alone. The choice at start is therefore never relied on.
+
+The stack pins the route. Each start of the stack and each restart of Forgejo does it: `up` (which the backup's restart
+and `upgrade` also run), the restore test's throwaway VM, and `app-ini-sync` after it restarts the forge. The pin reads the
+gateway of `forgejo_forge-front` from nerdctl and the device from the container's own network namespace, so nothing is a
+fixed address or interface name. It deletes every default route of Forgejo that does not go via that gateway, then requires
+exactly one default route, via the front gateway. A container with no default route via the front gateway, or a delete that
+fails, stops the start with the routes it found, and deletes nothing when no route goes via the front gateway. Postgres, on
+`forgejo_forge-internal` alone, is not touched and keeps its route; the packet filter still drops its traffic.
+
+`bin/services pin-routes` runs the same pin on a running VM, for a stack that the pin has not reached. `egress open` checks the
+route before it inserts any rule: the forge's one default route must go via the front gateway and leave from the address the
+window matches. Otherwise it refuses, names the routes it found and inserts nothing; `pin-routes` then sets the route, and
+`egress open` can be run again.
 
 ### Checking the services VM after a restart
 
