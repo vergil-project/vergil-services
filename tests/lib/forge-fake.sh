@@ -325,18 +325,22 @@ case "${method} ${path}" in
   # POST /repos/migrate: only migrator may run it. The repository is created (repo-vis/<org>/<repo>); the
   # token it was sent is kept in $S/migrate-token for a check to compare (the log redacts it). The task
   # row Forgejo may leave (task-after-migrate: the row's status) goes to $S/db/task as
-  # "<id>|0|<status>|<owner>|<repo>". The migrate-fail switch answers 500.
+  # "<id>|0|<status>|<owner>|<repo>". The migrate-fail switch answers 500. The migrate-timeout switch does
+  # everything above and then never answers: curl gives up with 28 and nothing on stdout, as the client's
+  # timeout does. The migrate-timeout-none switch gives up the same way before anything is made.
   "POST /repos/migrate")
     [ "${user}" = migrator ] || respond '{"message":"only migrator runs a migration"}' 403
     [ ! -e "${S}/migrate-fail" ] || respond '{"message":"the migration failed"}' 500
     mo="$(jstr repo_owner)"; mn="$(jstr repo_name)"
     [ ! -e "${S}/repo-vis/${mo}/${mn}" ] || respond '{"message":"repository exists"}' 409
+    [ ! -e "${S}/migrate-timeout-none" ] || { echo "curl: (28) Operation timed out after 7200004 milliseconds with 0 bytes received" >&2; exit 28; }
     mkdir -p "${S}/repo-vis/${mo}" "${S}/db"
     printf 'private=false\n' >"${S}/repo-vis/${mo}/${mn}"
     printf '%s' "$(jstr auth_token)" >"${S}/migrate-token"
     if [ -e "${S}/task-after-migrate" ]; then
       printf '%s|0|%s|%s|%s\n' "$(next_id)" "$(cat "${S}/task-after-migrate")" "${mo}" "${mn}" >>"${S}/db/task"
     fi
+    [ ! -e "${S}/migrate-timeout" ] || { echo "curl: (28) Operation timed out after 7200004 milliseconds with 0 bytes received" >&2; exit 28; }
     respond "{\"full_name\":\"${mo}/${mn}\"}" 201
     ;;
   "POST /repos/"*"/branch_protections")
