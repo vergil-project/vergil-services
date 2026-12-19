@@ -345,8 +345,39 @@ Mac by the owner; [README.md](../README.md#migrating-an-org) describes the comma
    bin/services migrate --org <forge-org> --from <github-org> --token-file <token file> --repo <name> --repo <name>
    ```
 
-   For each repository it prints the start, the end and the seconds, deletes the finished migration's row from the
-   forge's task table and runs the token check. It stops on a migration that is still running.
+   For each repository, `migrate` sends the import request and then follows the repository's own migration status until
+   the import ends. It does not treat the client's request timeout (`MIGRATE_REQUEST_TIMEOUT`, 7200 seconds) as the end of
+   the migration. Forgejo keeps importing after the client gives up. On 2026-12-18, at step 4 of T1 (the trial,
+   [vergil-project/vergil-services#95](https://github.com/vergil-project/vergil-services/issues/95)), the request for
+   `vergil-tooling` timed out after 7200 seconds, and `migrate` stopped before `vergil-vm`, which then had to be migrated
+   by hand. Forgejo had finished the import in the background: status 0, 5,882 issues and pull requests, and 9,743
+   comments. The import is paced by GitHub's REST quota for the token, 5,000 calls an hour, which is about 1,800 items an
+   hour, so a large repository takes hours.
+
+   The statuses are Forgejo's `RepositoryStatus` values, from `models/repo/repo.go` on the v17.0 branch
+   ([codeberg.org/forgejo/forgejo](https://codeberg.org/forgejo/forgejo/src/branch/v17.0/models/repo/repo.go)):
+   `0` ready, `1` being migrated, `2` pending in an ownership transfer and `3` permanently broken. Each repository is
+   followed as follows:
+
+   - **Status 0** ends the migration. `migrate` prints the start, the end and the seconds, deletes the finished
+     migration's row from the forge's task table, runs the token check, and only then starts the next repository.
+   - **Status 1** keeps the wait going. Every `MIGRATE_POLL_INTERVAL` seconds (300 by default) it prints one progress line
+     with the repository, its status, its issue, pull request and comment counts so far, and the elapsed seconds.
+   - **Status 2, status 3 or any other status** fails the run, naming the repository and the status (`pending transfer`,
+     `broken` or `unknown`). No later repository is started.
+   - **A repository the forge does not hold** fails the run. After a request that ended without an answer, it means the
+     migration never started. Otherwise the repository vanished while it was migrating.
+
+   The wait has two bounds, and each is a positive whole number of seconds:
+
+   - **The overall limit**, 43200 seconds (12 hours), counted from the request. Raise it for one run with
+     `--max-wait <seconds>`, or set `MIGRATE_MAX_WAIT` in the environment. It fails the run when reached.
+   - **The stall check**, 7200 seconds by default (`MIGRATE_STALL_WINDOW`), which is two GitHub quota windows of an
+     hour each. If the issue, pull request and comment counts have not changed for that long, the run fails, naming the
+     repository and its counts.
+
+   Every bound is checked before the first request is sent. A repository that already exists on the forge is still
+   refused before any repository is migrated.
 7. **The window closed**, as soon as the last repository has migrated; `close` lists the destinations the migration
    reached, and `up` refuses to start the stack while a window is open:
 
