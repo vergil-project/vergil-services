@@ -355,7 +355,7 @@ Mac by the owner; [README.md](../README.md#migrating-an-org) describes the comma
    hour, so a large repository takes hours.
 
    The statuses are Forgejo's `RepositoryStatus` values, from `models/repo/repo.go` on the v17.0 branch
-   ([codeberg.org/forgejo/forgejo](https://codeberg.org/forgejo/forgejo/src/branch/v17.0/models/repo/repo.go)):
+   ([codeberg.org/forgejo/forgejo](https://codeberg.org/forgejo/forgejo/src/branch/v17.0/forgejo/models/repo/repo.go)):
    `0` ready, `1` being migrated, `2` pending in an ownership transfer and `3` permanently broken. Each repository is
    followed as follows:
 
@@ -365,8 +365,8 @@ Mac by the owner; [README.md](../README.md#migrating-an-org) describes the comma
      with the repository, its status, its issue, pull request and comment counts so far, and the elapsed seconds.
    - **Status 2, status 3 or any other status** fails the run, naming the repository and the status (`pending transfer`,
      `broken` or `unknown`). No later repository is started.
-   - **A repository the forge does not hold** fails the run. After a request that ended without an answer, it means the
-     migration never started. Otherwise the repository vanished while it was migrating.
+   - **A repository the forge does not hold** fails the run. After a request that did not end in a created repository (the
+     error above says why), it means the migration never started. Otherwise the repository vanished while it was migrating.
 
    The wait has two bounds, and each is a positive whole number of seconds:
 

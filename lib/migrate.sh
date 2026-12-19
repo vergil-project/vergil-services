@@ -46,7 +46,7 @@ MIGRATE_STALL_WINDOW="${MIGRATE_STALL_WINDOW:-7200}"
 MIGRATE_POLL_INTERVAL="${MIGRATE_POLL_INTERVAL:-300}"
 
 # Forgejo's repository status (RepositoryStatus in models/repo/repo.go, the constants by iota from 0, on the v17.0
-# branch: https://codeberg.org/forgejo/forgejo/src/branch/v17.0/models/repo/repo.go). 0 is a normal repository
+# branch: https://codeberg.org/forgejo/forgejo/src/branch/v17.0/forgejo/models/repo/repo.go). 0 is a normal repository
 # (RepositoryReady), 1 a repository that is migrating (RepositoryBeingMigrated), 2 one pending in an ownership
 # transfer (RepositoryPendingTransfer), and 3 one in a permanently broken state (RepositoryBroken).
 MIGRATE_STATUS_READY=0
@@ -745,7 +745,7 @@ _migrate_one() {
   forge_api --token "$4" --secret-body --timeout "${MIGRATE_REQUEST_TIMEOUT}" --ok 201 POST /repos/migrate "${body}" >/dev/null \
     || post_rc=$?
   if [ "${post_rc}" != 0 ]; then
-    echo "the request ended without an answer; following the migration status of ${org}/${repo} until it ends"
+    echo "the request did not end in a created repository (see the error above); following the migration status of ${org}/${repo} until it ends"
   fi
   _migrate_follow "${org}" "${repo}" "$5" "${post_rc}"
 }
