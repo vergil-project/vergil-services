@@ -391,9 +391,82 @@ Mac by the owner; [README.md](../README.md#migrating-an-org) describes the comma
    bin/services migrate-token-check --token-file <token file>
    ```
 
-9. **Protect and verify.** `bin/services protect-repo` for each repository, then the cutover's verify. These are
+9. **Remap the authors.** Through the forge's API, every migrated issue, pull request and comment reads as `Ghost`,
+   although the database keeps each one's author. `remap-authors` sets the author of the org's migrated rows to the
+   fleet account that the accounts file maps (the decision is in
+   [docs/decisions/0005-remap-authors.md](decisions/0005-remap-authors.md)):
+
+   ```sh
+   bin/services remap-authors --org <forge-org> --accounts <accounts-file>
+   ```
+
+   On 2026-12-19, at step 9 of T1 (the trial, [vergil-project/vergil-services#95](https://github.com/vergil-project/vergil-services/issues/95)),
+   all 14,240 migrated issues and pull requests of `vergil-project-trial` came back from the API as authored by `Ghost`
+   (user id -1), with `original_author` empty. The database held each one's `original_author` and `original_author_id`,
+   and `poster_id` was -1. Forgejo 17's API conversion does not fill in the original author, so the history was
+   unattributed. The fleet's agents judge comments by author, so every migrated record would read as `Ghost` after
+   cutover. This step is [vergil-project/vergil-services#123](https://github.com/vergil-project/vergil-services/issues/123).
+
+   What it does:
+
+   - **The rows.** It changes the five tables that Forgejo 17 remaps when a user links an external account:
+     `UpdateMigrationsByType` in
+     [services/externalaccount/user.go](https://codeberg.org/forgejo/forgejo/src/branch/v17.0/forgejo/services/externalaccount/user.go)
+     calls five `Update...MigrationsByType` functions on branch `v17.0/forgejo`, and no other table is remapped by it.
+     The five are `issue` (issues and pull requests; `poster_id`), `comment` (comments and review comments; `poster_id`),
+     `release` (`publisher_id`), `reaction` (`user_id`) and `review` (`reviewer_id`). They are in
+     [models/issues/issue_update.go](https://codeberg.org/forgejo/forgejo/src/branch/v17.0/forgejo/models/issues/issue_update.go),
+     [models/issues/comment.go](https://codeberg.org/forgejo/forgejo/src/branch/v17.0/forgejo/models/issues/comment.go),
+     [models/repo/release.go](https://codeberg.org/forgejo/forgejo/src/branch/v17.0/forgejo/models/repo/release.go) and
+     [models/issues/review.go](https://codeberg.org/forgejo/forgejo/src/branch/v17.0/forgejo/models/issues/review.go).
+   - **The scope.** Only rows in the named org's repositories whose original service is GitHub are changed. Each
+     `UPDATE` matches one GitHub user ID, and sets the forge account's ID as the author, then clears `original_author`
+     and `original_author_id`, as Forgejo's own remap does.
+   - **One transaction.** Every change runs in one `BEGIN` and `COMMIT`. A failure rolls all of it back, and the command
+     says so.
+   - **Idempotent.** The second run finds no row with the GitHub IDs it had cleared, so it remaps 0 rows.
+   - **Rows with no mapping** stay as they are and are counted. Their author still reads as `Ghost` through the API, and
+     the output lists each GitHub ID and how many of its rows are left.
+   - **It refuses before any change** if the org is not on the forge, or a mapped account has no forge user. It names
+     each missing account and its forge login, and creates none: create each forge user first.
+   - **The output** prints, for each table and mapped account, `remapped <table> <forge login> (github id <id>): <n>
+     remapped`; for each table and GitHub ID with rows left, `left <table> github id <id> (<name>): <n> left with no
+     mapping`; and a total, `remapped <N> rows in <org>; <M> rows left with no mapping`. It exits 1 on any failure.
+
+   Run it after `migrate` and the token check, and before the cutover's verify. The owner runs it.
+
+   The accounts file is the cutover accounts file (`cutover/<org>/accounts.toml` in
+   [vergil-project/.github](https://github.com/vergil-project/.github)). Each `[[account]]` table carries two optional
+   keys, which `remap-authors` reads, besides `login` and `type`:
+
+   ```toml
+   # the cutover accounts file; the values here are fictional
+   [[account]]
+   login = "example-agent"
+   type = "agent"
+   forge_login = "example-agent-forge"
+   github_id = 1000001
+
+   [[account]]
+   login = "example-bot[bot]"
+   type = "bot"
+   ```
+
+   - `forge_login` is the account's login on the forge, a string.
+   - `github_id` is GitHub's numeric user ID, an unquoted whole number. It is the key: the rows carry the ID, not the
+     login, so a login alone is never matched.
+   - **Both** keys map the account. **Neither** leaves it deliberately unmapped, and its rows are counted. **One** is
+     an error that names the account.
+   - The owner fills in each `forge_login` and decides each bot: a bot the owner does not map has no keys.
+   - The file is read strictly. Any other key, a line that is not a table, key or comment, or a key before the first
+     table, is an error that names the line number. The logins are compared case-insensitively, and no two mapped
+     accounts may share a `github_id` or a `forge_login`.
+
+   A GitHub account's numeric ID is the `id` field of `https://api.github.com/users/<login>`. For a GitHub App, use
+   the ID of its `[bot]` user.
+10. **Protect and verify.** `bin/services protect-repo` for each repository, then the cutover's verify. These are
    the cutover tools' steps, not this page's.
-10. **Once verify is clean:** lock the account, revoke the GitHub token on GitHub, take a backup, restore-test that
+11. **Once verify is clean:** lock the account, revoke the GitHub token on GitHub, take a backup, restore-test that
     backup by hand (it must pass), and put the schedule back:
 
     ```sh

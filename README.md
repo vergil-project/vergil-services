@@ -78,8 +78,9 @@ and the managed Python that `vrg-host` installs with `uv`.
 | `bin/services egress open\|close\|status` | The migration's outbound window: three runtime nftables rules, inserted at the top of `services_fw forward`, that let the Forgejo container alone reach the outside on TCP 443 and DNS. `close` deletes them by handle and logs the destinations reached; a VM restart drops them. `up` refuses while a window is open. `open` refuses, and inserts nothing, unless the forge's one default route goes via the front network from its front address. See [Migrating an org](#migrating-an-org). |
 | `bin/services migrate --org <forge-org> --from <github-org> --token-file <file> --repo <name>...` | Migrates exactly the repositories named (at least one `--repo`; nothing lists the GitHub org) as `migrator`, then deletes each finished migration's task row and runs `migrate-token-check`. It refuses an existing repository, a closed window and a token file that is not mode `0600`. |
 | `bin/services migrate-token-check --token-file <file>` | Exits 1 if a migration row is left in Forgejo's `task` table, if the token's text is anywhere in the database, or if a repository's stored clone URL holds a credential. It never prints the token. |
+| `bin/services remap-authors --org <forge-org> --accounts <file>` | Remaps the authors of the org's migrated GitHub rows (issues and pull requests, comments, releases, reactions and reviews) to the fleet's forge accounts that the accounts file maps by GitHub ID, in one transaction, and prints the counts. Rows with no mapping are left and counted. It refuses an org or a mapped forge user that is missing, before any change, and a second run remaps nothing. See [Migrating an org](#migrating-an-org). |
 
-All five forge commands take the lifecycle lock, so none runs while another command holds it. They are described in [The forge's accounts, protection and the agent token](#the-forges-accounts-protection-and-the-agent-token). The four migration commands take it too.
+All five forge commands take the lifecycle lock, so none runs while another command holds it. They are described in [The forge's accounts, protection and the agent token](#the-forges-accounts-protection-and-the-agent-token). The five migration commands take it too.
 
 An unknown command exits 2 with the usage line.
 
@@ -602,7 +603,7 @@ repository-limit refusal is an HTTP 500 with an empty body. The forge's log reco
 ## Migrating an org
 
 Epic [vergil-project/.github#2172](https://github.com/vergil-project/.github/issues/2172) moves an org from
-GitHub onto the forge. These four commands are its mechanism, run once per org; the owner's procedure is in
+GitHub onto the forge. These five commands are its mechanism, run once per org; the owner's procedure is in
 [docs/operating.md](docs/operating.md#migrating-an-org).
 
 - **The account.** `migrator` is an administrator that runs the migrations, so that content whose author has no
@@ -621,6 +622,11 @@ GitHub onto the forge. These four commands are its mechanism, run once per org; 
   migration completes.
 - **`[migrations]`.** `app.ini` limits what the migrator may fetch to GitHub's hosts
   (`ALLOWED_DOMAINS`) and refuses local networks (`ALLOW_LOCALNETWORKS = false`).
+- **The authors.** The forge's API shows every migrated item as `Ghost`, though the database keeps its author.
+  `remap-authors` sets the author of the org's migrated rows to the fleet account that the accounts file maps by GitHub
+  ID, as Forgejo's own external-account link does. It runs after `migrate`, before the cutover's verify; the procedure is
+  in [docs/operating.md](docs/operating.md#migrating-an-org), and the decision in
+  [docs/decisions/0005-remap-authors.md](docs/decisions/0005-remap-authors.md).
 
 ## Data-disk ownership
 
