@@ -33,8 +33,26 @@ EGRESS_RESOLVER=""
 EGRESS_IF=""
 EGRESS_HANDLES=""
 
-# The seconds one repository's migration may take: it runs synchronously in the API request.
-MIGRATE_REQUEST_TIMEOUT=7200
+# POST /repos/migrate answers only when the import is done, so the client's timeout is not the end of a migration:
+# after the request, _migrate_follow reads the repository's own status until it ends. MIGRATE_REQUEST_TIMEOUT is the
+# seconds the client waits for that answer (7200 by default). MIGRATE_MAX_WAIT is the seconds one repository may take
+# overall, counted from its POST (12 hours, so a legitimate import is never cut off; --max-wait overrides it).
+# MIGRATE_STALL_WINDOW is the seconds the issue, PR and comment counts may stand still before the wait fails: two GitHub
+# quota windows of 3600 seconds each. MIGRATE_POLL_INTERVAL is the seconds between polls, and so between progress lines.
+# Each is read from the environment and must be a positive whole number when migrate starts.
+MIGRATE_REQUEST_TIMEOUT="${MIGRATE_REQUEST_TIMEOUT:-7200}"
+MIGRATE_MAX_WAIT="${MIGRATE_MAX_WAIT:-43200}"
+MIGRATE_STALL_WINDOW="${MIGRATE_STALL_WINDOW:-7200}"
+MIGRATE_POLL_INTERVAL="${MIGRATE_POLL_INTERVAL:-300}"
+
+# Forgejo's repository status (RepositoryStatus in models/repo/repo.go, the constants by iota from 0, on the v17.0
+# branch: https://codeberg.org/forgejo/forgejo/src/branch/v17.0/models/repo/repo.go). 0 is a normal repository
+# (RepositoryReady), 1 a repository that is migrating (RepositoryBeingMigrated), 2 one pending in an ownership
+# transfer (RepositoryPendingTransfer), and 3 one in a permanently broken state (RepositoryBroken).
+MIGRATE_STATUS_READY=0
+MIGRATE_STATUS_BEING_MIGRATED=1
+MIGRATE_STATUS_PENDING_TRANSFER=2
+MIGRATE_STATUS_BROKEN=3
 
 # Forgejo's task table: type 0 is a repository migration; status 0 is queued and 1 is running, and every
 # other status is over (docs/decisions/0003-migration-credential.md).
@@ -491,13 +509,102 @@ cmd_egress() {
 # --- migrate ------------------------------------------------------------------------
 
 _migrate_usage() {
-  echo "usage: bin/services migrate --org <forge-org> --from <github-org> --token-file <file> --repo <name> [--repo <name>]..." >&2
+  echo "usage: bin/services migrate --org <forge-org> --from <github-org> --token-file <file> --repo <name> [--repo <name>]... [--max-wait <seconds>]" >&2
 }
 
 # _migrate_db <sql>: run one statement in the forge's database; its rows, one per line, in MIGRATE_ROWS.
 MIGRATE_ROWS=""
 _migrate_db() {
   MIGRATE_ROWS="$(printf '%s\n' "$1" | forgejo_db_query)" || { err "the database query failed: $1"; return 1; }
+}
+
+# _migrate_posint_ok <value>: a positive whole number of seconds, with no sign and no leading zero.
+_migrate_posint_ok() { [[ "$1" =~ ^[1-9][0-9]*$ ]]; }
+
+# _migrate_status_name <status>: Forgejo's name for a repository status (see MIGRATE_STATUS_READY above).
+_migrate_status_name() {
+  case "$1" in
+    "${MIGRATE_STATUS_READY}") echo "ready" ;;
+    "${MIGRATE_STATUS_BEING_MIGRATED}") echo "being migrated" ;;
+    "${MIGRATE_STATUS_PENDING_TRANSFER}") echo "pending transfer" ;;
+    "${MIGRATE_STATUS_BROKEN}") echo "broken" ;;
+    *) echo "unknown" ;;
+  esac
+}
+
+# _migrate_sleep <seconds>: wait between polls. A function so a test can advance SECONDS instead of sleeping.
+_migrate_sleep() { sleep "$1"; }
+
+# _migrate_progress <org> <repo>: the repository's row in one statement: its id, its status and the counts of its
+# issues, pull requests and comments. MIGRATE_PROGRESS_FOUND is 1 with P_STATUS, P_ISSUES, P_PRS and P_COMMENTS set,
+# or 0 when the forge holds no such repository. A row that is not five whole numbers is an error, never zeros.
+MIGRATE_PROGRESS_FOUND=0
+P_ID="" P_STATUS="" P_ISSUES="" P_PRS="" P_COMMENTS=""
+_migrate_progress() {
+  local org="${1,,}" repo="${2,,}" row
+  MIGRATE_PROGRESS_FOUND=0
+  _migrate_db "SELECT r.id, r.status, (SELECT count(*) FROM issue i WHERE i.repo_id = r.id AND NOT i.is_pull), (SELECT count(*) FROM issue i WHERE i.repo_id = r.id AND i.is_pull), (SELECT count(*) FROM comment c JOIN issue i ON i.id = c.issue_id WHERE i.repo_id = r.id) FROM repository r JOIN \"user\" o ON o.id = r.owner_id WHERE o.lower_name = '${org}' AND r.lower_name = '${repo}';" \
+    || return 1
+  [ -n "${MIGRATE_ROWS}" ] || return 0
+  [ "$(printf '%s\n' "${MIGRATE_ROWS}" | grep -c .)" -eq 1 ] \
+    || { err "the progress of ${1}/${2} answered more than one row"; return 1; }
+  row="${MIGRATE_ROWS}"
+  [[ "${row}" =~ ^([0-9]+)[|]([0-9]+)[|]([0-9]+)[|]([0-9]+)[|]([0-9]+)$ ]] \
+    || { err "the progress of ${1}/${2} answered a row that is not five whole numbers: ${row}"; return 1; }
+  P_ID="${BASH_REMATCH[1]}"
+  P_STATUS="${BASH_REMATCH[2]}"
+  P_ISSUES="${BASH_REMATCH[3]}"
+  P_PRS="${BASH_REMATCH[4]}"
+  P_COMMENTS="${BASH_REMATCH[5]}"
+  MIGRATE_PROGRESS_FOUND=1
+}
+
+# _migrate_follow <org> <repo> <start> <post rc>: follow a repository's migration to its end. The POST may have
+# answered (rc 0) or ended without one (rc not 0: the client gave up, and the forge may still be importing). Either
+# way the repository's own status decides: 0 is done; 1 is still being migrated, and the wait is bounded by
+# MIGRATE_MAX_WAIT overall and by MIGRATE_STALL_WINDOW without a change in its counts; any other status is a failure,
+# and so is a repository the forge does not hold. <start> is the SECONDS value at the POST.
+_migrate_follow() {
+  local org="$1" repo="$2" start="$3" post_rc="$4" elapsed last_change=0 seen="" triple name
+  while :; do
+    _migrate_progress "${org}" "${repo}" || return 1
+    if [ "${MIGRATE_PROGRESS_FOUND}" != 1 ]; then
+      if [ "${post_rc}" = 0 ]; then
+        err "${org}/${repo} vanished from the forge while it was migrating; it has no repository now"
+      else
+        err "the forge has no repository ${org}/${repo}, so the migration did not start: the request failed and no repository was made"
+      fi
+      return 1
+    fi
+    elapsed=$((SECONDS - start))
+    case "${P_STATUS}" in
+      "${MIGRATE_STATUS_READY}")
+        echo "followed ${org}/${repo} to status ${P_STATUS} (ready) after ${elapsed} seconds"
+        return 0
+        ;;
+      "${MIGRATE_STATUS_BEING_MIGRATED}") ;;
+      *)
+        name="$(_migrate_status_name "${P_STATUS}")"
+        err "the migration of ${org}/${repo} ended at status ${P_STATUS} (${name}), not ready (status ${MIGRATE_STATUS_READY}); nothing after it was started"
+        return 1
+        ;;
+    esac
+    triple="${P_ISSUES}, ${P_PRS}, ${P_COMMENTS}"
+    if [ "${triple}" != "${seen}" ]; then
+      seen="${triple}"
+      last_change="${SECONDS}"
+    fi
+    echo "waiting on ${org}/${repo}: status ${P_STATUS} (being migrated), ${P_ISSUES} issues, ${P_PRS} pull requests, ${P_COMMENTS} comments, ${elapsed}s elapsed"
+    if [ $((SECONDS - last_change)) -ge "${MIGRATE_STALL_WINDOW}" ]; then
+      err "the migration of ${org}/${repo} is stalled: its counts (${triple}) have not changed for ${MIGRATE_STALL_WINDOW} seconds, two GitHub quota windows; nothing after it was started"
+      return 1
+    fi
+    if [ "${elapsed}" -ge "${MIGRATE_MAX_WAIT}" ]; then
+      err "the migration of ${org}/${repo} did not finish within ${MIGRATE_MAX_WAIT} seconds (the overall limit; raise it with --max-wait or MIGRATE_MAX_WAIT); nothing after it was started"
+      return 1
+    fi
+    _migrate_sleep "${MIGRATE_POLL_INTERVAL}"
+  done
 }
 
 # _migrate_task_cleanup <forge org> <repo>: after a repository's migration has finished, delete its migration
@@ -626,28 +733,42 @@ _migrate_check_and_report() {
   echo "the migration token check passed: no migration task row is left and the token is nowhere in the database"
 }
 
-# _migrate_one <forge org> <from org> <repo> <migrator token>: POST /repos/migrate as the migration account,
-# with the GitHub token in the request body, which goes to curl on its stdin and never to a command line.
+# _migrate_one <forge org> <from org> <repo> <migrator token> <start>: POST /repos/migrate as the migration account,
+# with the GitHub token in the request body, which goes to curl on its stdin and never to a command line. The POST
+# answers only when the import is done, and the client gives up after MIGRATE_REQUEST_TIMEOUT, so an answer that
+# fails is not the end of the migration: the repository's status is followed from <start> (the SECONDS value at the
+# POST) until it ends. forge_api has printed the request's error already.
 _migrate_one() {
-  local org="$1" from="$2" repo="$3" body
+  local org="$1" from="$2" repo="$3" body post_rc=0
   body="$(printf '{"clone_addr":"https://github.com/%s/%s","service":"github","auth_token":"%s","repo_name":"%s","repo_owner":"%s","mirror":false,"private":false,"issues":true,"labels":true,"milestones":true,"pull_requests":true,"releases":true,"wiki":true}' \
     "${from}" "${repo}" "${MIGRATE_SECRET}" "${repo}" "${org}")" || return 1
-  forge_api --token "$4" --secret-body --timeout "${MIGRATE_REQUEST_TIMEOUT}" --ok 201 POST /repos/migrate "${body}" >/dev/null
+  forge_api --token "$4" --secret-body --timeout "${MIGRATE_REQUEST_TIMEOUT}" --ok 201 POST /repos/migrate "${body}" >/dev/null \
+    || post_rc=$?
+  if [ "${post_rc}" != 0 ]; then
+    echo "the request ended without an answer; following the migration status of ${org}/${repo} until it ends"
+  fi
+  _migrate_follow "${org}" "${repo}" "$5" "${post_rc}"
 }
 
-# cmd_migrate --org <forge-org> --from <github-org> --token-file <file> --repo <name> [--repo <name>]...: migrate the
-# repositories named, and exactly those, from <github-org> on GitHub into <forge-org>, as the migration account.
+# cmd_migrate --org <forge-org> --from <github-org> --token-file <file> --repo <name> [--repo <name>]... [--max-wait <seconds>]:
+# migrate the repositories named, and exactly those, from <github-org> on GitHub into <forge-org>, as the migration
+# account. --max-wait overrides MIGRATE_MAX_WAIT for this run.
 cmd_migrate() {
-  local org="" from="" tokenfile="" repo mtoken t0 t1 total0 n=0 secs seen
+  local org="" from="" tokenfile="" max_wait="" repo mtoken t0 t1 total0 n=0 secs seen name
   local -a repos=()
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --org | --from | --token-file | --repo)
+      --org | --from | --token-file | --repo | --max-wait)
         [ "$#" -ge 2 ] || { _migrate_usage; err "$1 needs a value"; return 2; }
         case "$1" in
           --org) [ -z "${org}" ] || { _migrate_usage; err "--org is given once"; return 2; }; org="$2" ;;
           --from) [ -z "${from}" ] || { _migrate_usage; err "--from is given once"; return 2; }; from="$2" ;;
           --token-file) [ -z "${tokenfile}" ] || { _migrate_usage; err "--token-file is given once"; return 2; }; tokenfile="$2" ;;
+          --max-wait)
+            [ -z "${max_wait}" ] || { _migrate_usage; err "--max-wait is given once"; return 2; }
+            _migrate_posint_ok "$2" || { _migrate_usage; err "--max-wait takes a positive whole number of seconds, not '$2'"; return 2; }
+            max_wait="$2"
+            ;;
           --repo)
             _migrate_repo_name_ok "$2" || { _migrate_usage; err "'$2' is not a repository name (the first character a letter, digit or '.'; then letters, digits, '.', '_' or '-'; never '.' or '..')"; return 2; }
             for seen in ${repos[@]+"${repos[@]}"}; do
@@ -667,6 +788,13 @@ cmd_migrate() {
   [ "${#repos[@]}" -ge 1 ] || { _migrate_usage; err "migrate needs --repo <name>, at least once; the repositories are named, never listed from the org"; return 2; }
   _migrate_name_ok "${org}" || { _migrate_usage; err "'${org}' is not an organization name"; return 2; }
   _migrate_name_ok "${from}" || { _migrate_usage; err "'${from}' is not an organization name"; return 2; }
+  # The wait's bounds are positive whole numbers: --max-wait overrides MIGRATE_MAX_WAIT, and each of the four is
+  # checked here, before anything is read or sent.
+  if [ -n "${max_wait}" ]; then MIGRATE_MAX_WAIT="${max_wait}"; fi
+  for name in MIGRATE_REQUEST_TIMEOUT MIGRATE_MAX_WAIT MIGRATE_STALL_WINDOW MIGRATE_POLL_INTERVAL; do
+    _migrate_posint_ok "${!name}" \
+      || { _migrate_usage; err "${name} must be a positive whole number of seconds, not '${!name}'"; return 2; }
+  done
 
   _migrate_secret_file_read --token-file "${tokenfile}" MIGRATE_SECRET || return 1
   _egress_is_open || { err "the outbound window is closed; run bin/services egress open first"; return 1; }
@@ -684,7 +812,7 @@ cmd_migrate() {
     t0="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     secs="${SECONDS}"
     echo "migrating ${from}/${repo} into ${org}/${repo}"
-    _migrate_one "${org}" "${from}" "${repo}" "${mtoken}" \
+    _migrate_one "${org}" "${from}" "${repo}" "${mtoken}" "${secs}" \
       || { err "the migration of ${repo} failed; nothing after it was started; check bin/services egress status and migrate-token-check"; return 1; }
     t1="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "migrated ${org}/${repo}: start ${t0} end ${t1}, $((SECONDS - secs)) seconds"
