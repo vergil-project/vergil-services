@@ -98,7 +98,7 @@ _remap_accounts_read() {
   REMAP_MAP_GHID=()
   REMAP_MAP_UID=()
   REMAP_UNMAPPED=()
-  [ -f "${file}" ] || { err "the accounts file ${file} is not a regular file"; return 1; }
+  { [ -f "${file}" ] && [ -r "${file}" ]; } || { err "the accounts file ${file} is not a regular file that can be read"; return 1; }
   while IFS= read -r line || [ -n "${line}" ]; do
     lineno=$((lineno + 1))
     t="${line#"${line%%[![:space:]]*}"}"
