@@ -9,6 +9,10 @@
 #   forge/db/repo-url-cred   one line per repository whose stored clone URL holds a credential, "<id>|<name>"
 #   forge/db/dump            what pg_dump --data-only prints
 #   forge/db/dump-fail       present: pg_dump exits 1
+#   forge/db/progress-<repo> a sequence of "<status>|<issues>|<prs>|<comments>" lines, the progress query's answers for
+#                            that repository (lower case) in turn: each query pops the first line, and the last stays.
+#                            Absent: a repository in forge/repo-vis/<org>/<repo> is ready (0|0|0|0), and one that is not
+#                            there has no row.
 #   nft/chain                the services_fw forward chain, one rule per line, "<handle>|<rule text>",
 #                            first rule first; created with the three drops of lima/services.yaml
 #   nft/fail-on-insert       a number: the insert with that ordinal (from 1) fails
@@ -50,6 +54,19 @@ forgejo_db_query() {
       mv "${S}/task.new" "${S}/task"
       printf '%s' "${del}"
       echo "DELETE ${n}"
+      ;;
+    *'FROM repository r JOIN "user"'*)
+      # the progress query: one repository's status and counts, as "<id>|<status>|<issues>|<prs>|<comments>"
+      name="$(printf '%s' "${sql}" | sed -n "s/.*r.lower_name = '\([^']*\)'.*/\1/p")"
+      if [ -e "${S}/progress-${name}" ]; then
+        printf '1|%s\n' "$(head -n 1 "${S}/progress-${name}")"
+        if [ "$(wc -l <"${S}/progress-${name}" | tr -d ' ')" -gt 1 ]; then
+          tail -n +2 "${S}/progress-${name}" >"${S}/progress-${name}.new"
+          mv "${S}/progress-${name}.new" "${S}/progress-${name}"
+        fi
+      elif compgen -G "${T_STATE}/forge/repo-vis/*/${name}" >/dev/null; then
+        echo "1|0|0|0|0"
+      fi
       ;;
     *"JOIN repository r ON"*"o.lower_name = '"*)
       org="$(printf '%s' "${sql}" | sed -n "s/.*o.lower_name = '\([^']*\)'.*/\1/p")"

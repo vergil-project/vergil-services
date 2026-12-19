@@ -518,6 +518,111 @@ t_expect_rc 1 "migrate fails when the token is found in the database after the c
 t_expect_out "public.repository" "the failure names the table"
 t_expect_no_out "${GHSECRET}" "the failure does not print the token"
 
+# --- following a migration to its end: the request may time out, and the repository's status decides ---
+# the wait's sleeps advance SECONDS instead of sleeping, so a run that waits for hours takes no time
+FAST='_migrate_sleep() { SECONDS=$((SECONDS + $1)); }'
+POSTS() { logged 'POST /repos/migrate' | wc -l | tr -d ' '; }
+
+# the request times out, the repository is still importing, and it reaches status 0: the run goes on to the next
+ready
+touch "${S}/migrate-timeout"
+echo 4 >"${S}/task-after-migrate"
+printf '%s\n' '1|10|2|30' '1|20|4|60' '0|30|5|90' >"${S}/db/progress-a"
+run "${FAST}; cmd_migrate ${ARGS} --repo a --repo b"
+t_expect_rc 0 "a request that times out is followed to status 0, and the run goes on"
+t_expect_out "curl: (28)" "the request is shown to have timed out"
+t_expect_out "the request ended without an answer" "the run says the request ended without an answer"
+t_expect_out "waiting on ${ORG}/a: status 1 (being migrated), 10 issues, 2 pull requests, 30 comments, " "the first progress line has the counts"
+t_expect_out "waiting on ${ORG}/a: status 1 (being migrated), 20 issues, 4 pull requests, 60 comments, " "the second progress line has the counts"
+t_expect_test "each progress line has the elapsed seconds" -n "$(grep -E "waiting on ${ORG}/a: .* [0-9]+s elapsed" <<<"${T_OUT}" || true)"
+t_expect_out "followed ${ORG}/a to status 0 (ready)" "the repository is followed to status 0"
+t_expect_eq "$(POSTS)" "2" "the next repository is started after the first is done"
+t_expect_out "migrated ${ORG}/a:" "the run names the finished repository"
+t_expect_out "migrated ${ORG}/b:" "the run goes on to the next repository"
+t_expect_test "each repository's task row is deleted once it is done" "$(grep -c 'deleted the finished migration task row' <<<"${T_OUT}")" = 2
+t_expect_eq "$(cat "${S}/db/task")" "" "the finished task rows are deleted"
+t_expect_no_out "${GHSECRET}" "the token is not in the output of a followed run"
+t_expect_no_log "${GHSECRET}" "the token is not in any logged call of a followed run"
+
+# a status that is neither ready nor being migrated fails the run, naming the repository and the status
+ready
+touch "${S}/migrate-timeout"
+printf '%s\n' '3|10|2|30' >"${S}/db/progress-a"
+run "${FAST}; cmd_migrate ${ARGS} --repo a --repo b"
+t_expect_rc 1 "a repository that reaches status 3 fails the run"
+t_expect_out "${ORG}/a" "the failure names the repository"
+t_expect_out "status 3" "the failure names the status"
+t_expect_out "broken" "the failure names the status by Forgejo's name"
+t_expect_eq "$(POSTS)" "1" "the next repository is not started after status 3"
+
+ready
+touch "${S}/migrate-timeout"
+printf '%s\n' '2|10|2|30' >"${S}/db/progress-a"
+run "${FAST}; cmd_migrate ${ARGS} --repo a --repo b"
+t_expect_rc 1 "a repository that reaches status 2 fails the run"
+t_expect_out "status 2" "the failure names the status"
+t_expect_out "pending transfer" "the failure names the status by Forgejo's name"
+t_expect_eq "$(POSTS)" "1" "the next repository is not started after status 2"
+
+# a repository whose counts never move is stalled: the run fails, naming it, and starts no next repository
+ready
+touch "${S}/migrate-timeout"
+printf '%s\n' '1|10|2|30' >"${S}/db/progress-a"
+run "${FAST}; cmd_migrate ${ARGS} --repo a --repo b"
+t_expect_rc 1 "a stalled repository fails the run"
+t_expect_out "${ORG}/a is stalled" "the failure names the stalled repository"
+t_expect_out "7200 seconds" "the failure names the stall window"
+t_expect_out "waiting on ${ORG}/a" "the progress lines are printed while it stalls"
+t_expect_eq "$(POSTS)" "1" "the next repository is not started after a stall"
+
+# the overall limit: counts that keep moving never reach status 0, so the wait ends at --max-wait, naming the limit
+ready
+printf '%s\n' '1|10|2|30' '1|11|2|31' '1|12|2|32' '1|13|2|33' '1|14|2|34' '1|15|2|35' '1|16|2|36' >"${S}/db/progress-a"
+run "${FAST}; cmd_migrate ${ARGS} --repo a --max-wait 600"
+t_expect_rc 1 "the overall limit fails the wait"
+t_expect_out "did not finish within 600 seconds" "the failure names the limit"
+t_expect_out "--max-wait or MIGRATE_MAX_WAIT" "the failure says how to raise the limit"
+t_expect_out "${ORG}/a" "the failure names the repository"
+t_expect_eq "$(POSTS)" "1" "the limit stops the run before the next repository"
+
+ready
+printf '%s\n' '1|10|2|30' '1|11|2|31' '1|12|2|32' '1|13|2|33' '1|14|2|34' '1|15|2|35' '1|16|2|36' >"${S}/db/progress-a"
+run "MIGRATE_MAX_WAIT=600; ${FAST}; cmd_migrate ${ARGS} --repo a"
+t_expect_rc 1 "MIGRATE_MAX_WAIT sets the same limit"
+t_expect_out "did not finish within 600 seconds" "the failure names the environment's limit"
+
+# the request times out before the forge makes the repository: the forge has no such repository, so nothing starts
+ready
+touch "${S}/migrate-timeout-none"
+run "${FAST}; cmd_migrate ${ARGS} --repo a --repo b"
+t_expect_rc 1 "a timeout with no repository on the forge fails the run"
+t_expect_out "the forge has no repository ${ORG}/a, so the migration did not start" "the failure says the migration did not start"
+t_expect_eq "$(POSTS)" "1" "the next repository is not started"
+
+# the bounds are positive whole numbers, checked before anything is sent
+for bad in 0 abc -5; do
+  ready
+  migrate "${ARGS} --repo a --max-wait ${bad}"
+  t_expect_rc 2 "--max-wait ${bad} is a usage error"
+  t_expect_eq "$(POSTS)" "0" "--max-wait ${bad} sends nothing"
+done
+ready
+migrate "${ARGS} --repo a --max-wait 5 --max-wait 6"
+t_expect_rc 2 "--max-wait given twice is a usage error"
+t_expect_out "given once" "the refusal says it is given once"
+ready
+migrate "${ARGS} --repo a --max-wait"
+t_expect_rc 2 "--max-wait with no value is a usage error"
+ready
+run "MIGRATE_POLL_INTERVAL=0; cmd_migrate ${ARGS} --repo a"
+t_expect_rc 2 "a MIGRATE_POLL_INTERVAL of 0 is a usage error"
+t_expect_out "MIGRATE_POLL_INTERVAL" "the refusal names the variable"
+t_expect_eq "$(POSTS)" "0" "a bad poll interval sends nothing"
+ready
+run "MIGRATE_MAX_WAIT=soon; cmd_migrate ${ARGS} --repo a"
+t_expect_rc 2 "a MIGRATE_MAX_WAIT that is not a number is a usage error"
+t_expect_eq "$(POSTS)" "0" "a bad maximum wait sends nothing"
+
 # =========================== migrate-token-check ===========================
 CHECK="cmd_migrate_token_check --token-file '${GHTOKEN}'"
 fresh
