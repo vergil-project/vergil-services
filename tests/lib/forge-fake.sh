@@ -2,8 +2,10 @@
 # tests/lib/forge-fake.sh - a fake Forgejo for the account and protection checks.
 #
 # forge_fake_install (after t_init) puts a curl stub on PATH. It accepts only the form the
-# CLI uses, `curl -sS -K - -w '\n%{http_code}' [--data-binary BODY]`, reads the request from
-# the config on stdin, and answers from the state directory $T_STATE/forge. The fake
+# CLI uses, `curl -sS -K - -w '\n%{redirect_url}\n%{http_code}' [--data-binary BODY]`, reads the request
+# from the config on stdin, and answers from the state directory $T_STATE/forge. Its reply is the body,
+# then the redirect URL line (empty unless the reply is a redirect), then the status line; a reply with
+# no redirect has an empty middle line, as curl's write-out does. The fake
 # forgejo_exec, which the checks source after bin/services so it overrides the real one,
 # answers the `forgejo admin user ...` calls the same way. Each call is logged to $T_LOG with
 # its method, path, the user it acts as, auth=token|basic, sudo=<name>, the header NAMES and
@@ -19,6 +21,12 @@
 #   users/<name>          the account; "admin=0" or "admin=1", "pwsha=<SHA-256>" when generated, and "id=<n>",
 #                         the account's numeric id: assigned when the account is created (or, for a file a check
 #                         writes by hand, on its first GET /users/<name>) and kept by a rename
+#   redirects/<old>       the redirect Forgejo keeps from a renamed user's old name: the new name, as a line. A
+#                         rename writes it (and removes redirects/<new>). GET /users/<old> answers 307 with
+#                         Location http://forge.home.arpa:3000/api/v1/users/<new> and a small JSON body, only
+#                         when users/<old> is absent: a user of that name is always answered first. Forgejo 17
+#                         resolves the redirect by user ID (services/context/user.go, context_response.go).
+#                         forge_fake_reset clears it with the rest of the state.
 #   tokens/<token>        "<user>|<token name>|<id>", one per token
 #   orgs/<name>           the organization; "visibility=<v>"
 #   repo-vis/<org>/<repo> a repository of the organization; "private=<true|false>" (GET /orgs/<org>/repos
@@ -45,6 +53,10 @@
 #   repo-allowed          the three refusal probes answer 201 (the agent is allowed: a check must fail)
 #   limit-ignored         PATCH /admin/users/<user> answers 200 but stores no limit (a read-back differs)
 #   rename-ignored        POST /admin/users/<user>/rename answers 204 but moves nothing (a read-back differs)
+#   rename-keeps-old      POST /admin/users/<user>/rename answers 204 and copies the account, so the old name still
+#                         reads as a user (a read-back differs)
+#   rename-redirect-to    POST /admin/users/<user>/rename leaves the old name's redirect to the name in this file
+#                         (the read-back differs when that is not the new name)
 #   limit-as-403          POST /user/repos answers 403 with a limit message, not the scope refusal
 #   db-fail               forgejo_db_query fails (psql answers an error)
 #   db-malformed          forgejo_db_query prints a line that is not a limits row
@@ -69,7 +81,7 @@ body=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -w)
-      [ "${2:-}" = '\n%{http_code}' ] || { echo "curl stub: unexpected -w $2" >&2; exit 64; }
+      [ "${2:-}" = '\n%{redirect_url}\n%{http_code}' ] || { echo "curl stub: unexpected -w $2" >&2; exit 64; }
       shift 2
       ;;
     --data-binary) body="$2"; shift 2 ;;
@@ -112,7 +124,8 @@ elif [ -n "${token}" ] && [ -e "${S}/tokens/${token}" ]; then
 fi
 logbody="$(printf '%s' "${body}" | sed 's/"auth_token":"[^"]*"/"auth_token":"<redacted>"/')"
 echo "curl ${method} ${path} as=${user:-none} auth=${mode} sudo=${sudo:-none} headers=${headers# } body=${logbody}" >>"${T_LOG}"
-respond() { printf '%s\n%s' "$1" "$2"; exit 0; }
+# respond <body> <status> [<redirect URL>]: the reply in curl's write-out shape, body, redirect line, status.
+respond() { printf '%s\n%s\n%s' "$1" "${3:-}" "$2"; exit 0; }
 [ -n "${user}" ] || respond '{"message":"invalid token"}' 401
 [ "${mode}" = token ] && [ -n "${sudo}" ] && respond '{"message":"auth method not allowed"}' 401
 if [ -e "${S}/fail" ]; then
@@ -145,6 +158,9 @@ case "${method} ${path}" in
       if [ -z "${uid}" ]; then uid="$(next_id)"; echo "id=${uid}" >>"${S}/users/${n}"; fi
       respond "{\"id\":${uid},\"login\":\"${n}\",\"prohibit_login\":${pl}}" 200
     fi
+    if [ -e "${S}/redirects/${n}" ]; then
+      respond '{"message":"user has been redirected"}' 307 "http://forge.home.arpa:3000/api/v1/users/$(cat "${S}/redirects/${n}")"
+    fi
     respond '{"message":"user does not exist"}' 404
     ;;
   # POST /admin/users/<old>/rename, Forgejo v17's admin rename (routers/api/v1/admin/user.go RenameUser):
@@ -159,7 +175,16 @@ case "${method} ${path}" in
     [ -e "${S}/users/${o}" ] || respond '{"message":"user does not exist"}' 404
     if [ -e "${S}/users/${new}" ]; then respond '{"message":"username already exists"}' 422; fi
     [ ! -e "${S}/rename-ignored" ] || respond "" 204
+    if [ -e "${S}/rename-keeps-old" ]; then
+      cp "${S}/users/${o}" "${S}/users/${new}"
+      respond "" 204
+    fi
     mv "${S}/users/${o}" "${S}/users/${new}"
+    # Forgejo keeps the old name as a redirect to the account's ID (models/user/redirect.go,
+    # NewUserRedirect), and the new name is a user now, so any redirect of the new name goes.
+    mkdir -p "${S}/redirects"
+    printf '%s\n' "$(cat "${S}/rename-redirect-to" 2>/dev/null || echo "${new}")" >"${S}/redirects/${o}"
+    rm -f "${S}/redirects/${new}"
     for f in "${S}"/tokens/*; do
       [ -e "${f}" ] || continue
       if [ "$(cut -d'|' -f1 "${f}")" = "${o}" ]; then

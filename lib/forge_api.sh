@@ -23,9 +23,11 @@ FORGE_API_TIMEOUT=60
 FORGE_SESSION_USER=""
 FORGE_SESSION_TOKEN=""
 FORGE_SESSION_CREDENTIAL=""
-# The last forge_api call's HTTP status and reply body.
+# The last forge_api call's HTTP status, reply body and redirect URL (the Location the forge gave a
+# redirect, empty for any other reply).
 FORGE_API_STATUS=""
 FORGE_API_BODY=""
+FORGE_API_REDIRECT=""
 # The password forge_user_create generated, for the caller to read at once.
 FORGE_CREATED_CREDENTIAL=""
 # The EXIT command the session displaced (lifecycle_lock's unlock), run after the deletion.
@@ -151,16 +153,19 @@ sys.exit(1 if bad else 0)
 }
 
 # forge_api [--ok <list>] [--token <value> | --basic-sudo <user>] <METHOD> <path> [<JSON body>]: one
-# call to the API. Prints the reply body on stdout and sets FORGE_API_STATUS and FORGE_API_BODY. The
-# status must be in --ok (a comma list); with no --ok, any 2xx is accepted. Any other status returns
-# 1, naming the method, the path and the status. --token gives the call another token (the agent's,
+# call to the API. Prints the reply body on stdout and sets FORGE_API_STATUS, FORGE_API_BODY and
+# FORGE_API_REDIRECT (the redirect URL, empty unless the reply is a redirect; reset on every call).
+# Redirects are never followed: curl runs without -L, so a 307 comes back as its status, with its
+# Location as FORGE_API_REDIRECT. The status must be in --ok (a comma list); with no --ok, any 2xx is
+# accepted. Any other status returns 1, naming the method, the path and the status. --token gives the call another token (the agent's,
 # for the limit checks); the default is the session's. --basic-sudo <user> makes the call as the
 # session's throwaway administrator, with its generated password as basic auth and the header
 # Sudo: <user>, and no token at all (the record's deletion of another user's token). Either way the
 # request goes to curl on stdin, so no credential is an argument of any process.
 forge_api() {
-  local ok="" token="" sudo="" method path body="" cfg reply raw status data=() auth="" quoted="" url=""
+  local ok="" token="" sudo="" method path body="" cfg reply raw status redirect rest data=() auth="" quoted="" url=""
   local secret_body=0 timeout="${FORGE_API_TIMEOUT}" body_line=""
+  FORGE_API_REDIRECT=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --ok) ok="${2:-}"; shift 2 ;;
@@ -214,11 +219,18 @@ forge_api() {
   cfg="$(printf 'url = %s\nrequest = "%s"\nmax-time = "%s"\n%s\nheader = "Content-Type: application/json"\n%s' \
     "${url}" "${method}" "${timeout}" "${auth}" "${body_line}")"
   if [ -n "${body}" ] && [ "${secret_body}" = 0 ]; then data=(--data-binary "${body}"); fi
-  raw="$(printf '%s\n' "${cfg}" | curl -sS -K - -w '\n%{http_code}' ${data[@]+"${data[@]}"})" \
+  raw="$(printf '%s\n' "${cfg}" | curl -sS -K - -w '\n%{redirect_url}\n%{http_code}' ${data[@]+"${data[@]}"})" \
     || { err "${method} ${path}: the request to the forge failed"; return 1; }
+  # The write-out ends with the body, then the redirect URL line, then the status line. Either of the
+  # last two may be empty (no redirect; an empty body), so both are cut off by their newline, and the
+  # body is what is left. A reply with fewer than two newlines has no status line and is an error.
+  [[ "${raw}" == *$'\n'*$'\n'* ]] || { err "${method} ${path}: the forge's reply had no status line"; return 1; }
   status="${raw##*$'\n'}"
-  reply="${raw%$'\n'*}"
+  rest="${raw%$'\n'*}"
+  redirect="${rest##*$'\n'}"
+  reply="${rest%$'\n'*}"
   FORGE_API_STATUS="${status}"
+  FORGE_API_REDIRECT="${redirect}"
   FORGE_API_BODY="${reply}"
   if [ -n "${ok}" ]; then
     case ",${ok}," in
