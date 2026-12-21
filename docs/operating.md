@@ -17,6 +17,7 @@ the `services` VM, its stack, runner and data disk, and the boundaries between t
 - [Restore](#restore)
 - [The restore test](#the-restore-test)
 - [The schedule](#the-schedule)
+- [Finder files on the Mac](#finder-files-on-the-mac)
 - [What a snapshot does not carry](#what-a-snapshot-does-not-carry)
 - [After a restore or a manual data reset](#after-a-restore-or-a-manual-data-reset)
 - [Orgs and visibility](#orgs-and-visibility)
@@ -216,6 +217,40 @@ is visible.
 `bin/services schedule status` prints whether each agent is loaded and when it next runs.
 `bin/services schedule remove` unloads both agents and deletes their plists. The plists run this checkout's
 `bin/services`, so after moving the checkout run `bin/services schedule install` again.
+
+## Finder files on the Mac
+
+Finder can leave a `.DS_Store` in a directory it has shown. Lima 2.3.1's `limactl` reads every entry of `~/.lima/_disks/` as a disk and every entry of `~/.lima/` as an instance, so a
+`.DS_Store` there made `limactl` fail with ``identifier `.DS_Store` must match ...`` (seen on `bin/services backup`).
+Two rules deal with this:
+
+- **Removal before `limactl`.** The `limactl` function in `lib/config.sh` runs before the real tool. For each of
+  `~/.lima/_disks` and `~/.lima` it removes a regular file named exactly `.DS_Store`, and prints one line on stderr
+  saying so (`services: removed Finder's .DS_Store from <dir> (limactl 2.3.1 reads every entry there as a disk or
+  instance)`). A symlink or a directory named `.DS_Store` is left alone, and so is every other entry, such as `._*`
+  and `README`. The call's exit status and stdin are `limactl`'s own. If the removal fails, the command prints an
+  error and does not run `limactl`.
+- **Explicit skip in the listings `bin/services` makes itself.** `is_finder_file` in `lib/config.sh` is true for
+  exactly `.DS_Store` and `._*`. The snapshot listings skip those names by name. The glob they use never matches a
+  dotfile, so this is a guarantee that Finder files are never taken for snapshots, not a fix for a failure seen so
+  far.
+
+Where `bin/services` lists a directory on the Mac:
+
+- `lib/snapshot.sh` `_snapshots_newest_first` and `lib/vm.sh` `_unmarked_snapshots`, which glob
+  `${SERVICES_SNAPSHOT_DIR}/*/`: both skip Finder files by name.
+- `limactl disk list --json`, which reads `~/.lima/_disks/`: `lib/disk.sh`, `lib/snapshot.sh`, `lib/vm.sh`,
+  `lib/restore_test.sh`. These calls go through the wrapper above.
+- `limactl list --json`, which reads `~/.lima/`: `lib/disk.sh`, `lib/hosts.sh`, `lib/vm.sh`, `lib/restore_test.sh`.
+  These calls go through the wrapper above.
+- `lib/migrate.sh` `_egress_open_logs`, which globs `egress-*.log` in the config directory. Its pattern cannot match a
+  Finder file, so nothing is skipped there.
+
+Not on the Mac: `ls -A` in `lib/forgejo.sh` and `find` in `lib/restore_test.sh` read the services VM's own
+filesystem, not the Mac.
+
+The wrapper is a workaround for Lima 2.3.1's behaviour. An upstream Lima report, asking Lima to ignore Finder files,
+is proposed and not yet filed. The removal stays until a Lima release no longer needs it.
 
 ## What a snapshot does not carry
 
