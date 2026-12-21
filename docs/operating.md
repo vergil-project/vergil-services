@@ -522,13 +522,33 @@ routes, and the handler `RenameUser` is in `routers/api/v1/admin/user.go`). It i
 and it takes the lifecycle lock and runs through a throwaway administrator, which it deletes. Each account keeps its
 ID, so its sessions and personal access tokens, its team memberships and its repositories are kept.
 
-Before it renames anything, the command reads both names of each pair and checks the agent's token file. A target name
-that is already taken refuses the command, and so does a pair with neither name on the forge. When either pair or the
-token file is refused, nothing is renamed or moved. A pair already renamed is reported and changes nothing. After each
-rename, the new name must read back with the same ID and the old name must answer 404; otherwise the command fails,
-naming the difference. Last, the agent's token file moves from `~/.config/vergil/forge/agent-user.token` to
-`~/.config/vergil/forge/wphillipmoore-vergil-user.token`, with its token and its mode kept. A rerun after a crash
-between the rename and the move completes the move. A second full run prints that nothing changed and makes no rename.
+**The old names are redirects.** After a rename, Forgejo does not answer 404 for the old name; it keeps a redirect,
+and the old name answers 307 to the same path under the account's new name. The Forgejo 17.0.2 source for this is
+`models/user/redirect.go` (`NewUserRedirect` records the lowercased old name against the user's ID, and
+`GetUserRedirect` looks it up); `services/context/user.go`, `userAssignment` (used by the API), which looks the redirect
+up when no user has the name and answers 404 when there is none; and `services/context/context_response.go`,
+`RedirectToUser`, which loads the user by ID and answers `http.StatusTemporaryRedirect` with a Location under the user's
+current name. So `GET /api/v1/users/pmoore` answers 307 with Location `.../api/v1/users/wphillipmoore`, and it answers 404
+only once the redirect is gone. The command never follows a redirect. It reads the 307 and its Location, and since the
+redirect is resolved by ID, a Location that names the configured name is the same account that had the legacy name's ID.
+
+Before it renames anything, the command reads both names of each pair and checks the agent's token file. Each pair is
+decided by what its two names read as. The legacy login is an account and the configured name is absent: the pair is renamed.
+The configured name is an account and the legacy login is absent or a redirect to the configured name: the pair is already
+renamed, which is reported with its ID and changes nothing. When the legacy login is absent there is no read of it, so
+its ID is not compared, and the output says so. Anything else refuses the command, and names the names and what each
+read as: both names accounts (the target name is taken), a legacy redirect to another name, a legacy redirect while the
+configured name is absent, a configured name that is a redirect, two redirects, neither name on the forge, or a status
+other than 200, 307 or 404. When either pair or the token file is refused, nothing is renamed or moved. After each rename,
+the new name must read back as an account with the same ID, and the legacy name must answer 307 to the new name or 404;
+otherwise the command fails, naming the difference. Last, the agent's token file moves from
+`~/.config/vergil/forge/agent-user.token` to `~/.config/vergil/forge/wphillipmoore-vergil-user.token`, with its token and
+its mode kept. The move runs whenever the agent is renamed or already renamed, and a file already moved is left alone.
+
+A run that stopped halfway is completed by running the command again. The first live run stopped after the human's
+rename, with the agent not renamed; a rerun reports the human as already renamed (its legacy name redirects to the
+configured name), renames the agent, and moves the token file. A second full run prints that nothing changed and makes no
+rename.
 
 Run the rename before any `setup-accounts` on this forge after the names change. Setup creates an account for each
 configured name it does not find, so run beforehand, it would make new accounts beside the legacy ones, and the rename
