@@ -19,6 +19,7 @@
 #   nft/no-handle-on-insert  a number: the insert with that ordinal succeeds, but its echo has no handle line
 #   nft/two-handles-on-insert a number: the insert with that ordinal succeeds, and its echo has two handle lines
 #   nft/fail-on-delete       present: every `delete rule` fails
+#   nft/fail-on-list         a number: the chain listing with that ordinal (from 1) fails
 #   kernel-log               what `journalctl -k` prints
 #   kernel-log-fail          present: journalctl exits 1
 
@@ -129,6 +130,13 @@ fi
 echo "nft $*" >>"${T_LOG}"
 case "$*" in
   "-a list chain inet services_fw forward")
+    lists="$(cat "${S}/lists" 2>/dev/null || echo 0)"
+    lists=$((lists + 1))
+    echo "${lists}" >"${S}/lists"
+    if [ -e "${S}/fail-on-list" ] && [ "${lists}" = "$(cat "${S}/fail-on-list")" ]; then
+      echo "Error: Could not process rule: the stub's chain listing failed" >&2
+      exit 1
+    fi
     printf 'table inet services_fw {\n\tchain forward {\n\t\ttype filter hook forward priority filter - 10; policy accept;\n'
     while IFS='|' read -r h r; do
       [ -n "${h}" ] || continue

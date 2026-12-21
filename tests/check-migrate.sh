@@ -334,6 +334,35 @@ run "cmd_egress open"
 t_expect_rc 1 "open refuses an upstream resolver that is local to the VM"
 t_expect_test "no rule is inserted without a resolver" ! -e "${T_STATE}/nft/chain"
 
+# a chain listing that fails is an error, never an empty chain: open refuses before any insert and writes no log
+fresh
+mkdir -p "${T_STATE}/nft" && echo 1 >"${T_STATE}/nft/fail-on-list"
+run "cmd_egress open"
+t_expect_rc 1 "open fails when the chain cannot be listed"
+t_expect_out "cannot list the forward chain" "the failure names the listing"
+t_expect_no_log "nft rule:" "a failed listing inserts no rule"
+t_expect_eq "$(chain | wc -l | tr -d ' ')" "3" "a failed listing leaves the chain as it was"
+t_expect_eq "$(egress_logs | wc -l | tr -d ' ')" "0" "a failed listing writes no log"
+
+# an empty listing is no window rule, as before: open inserts its three rules into the empty chain
+fresh
+mkdir -p "${T_STATE}/nft" && : >"${T_STATE}/nft/chain"
+run "cmd_egress open"
+t_expect_rc 0 "open succeeds on an empty chain"
+t_expect_eq "$(chain | wc -l | tr -d ' ')" "3" "open inserts its three rules into an empty chain"
+t_expect_eq "$(chain | grep -c 'vrg-migration-egress')" "3" "the rules an empty chain receives are tagged"
+
+# close's check after the delete: a chain listing that fails there is an error, and close writes no close line
+fresh
+run "cmd_egress open"
+log="$(egress_logs)"
+echo 0 >"${T_STATE}/nft/lists"
+echo 2 >"${T_STATE}/nft/fail-on-list"  # the delete's listing is the first; the check after it is the second
+run "cmd_egress close"
+t_expect_rc 1 "close fails when the chain cannot be listed after the delete"
+t_expect_out "cannot list the forward chain" "the close failure names the listing"
+t_expect_test "a failed close writes no close line" -z "$(grep '^close ' "${log}" || true)"
+
 # the container's default route: one route, via forge-front, leaving from the address the window matches (issue 119).
 # Forgejo's namespace is pid 4242 (tests/lib/macos-stubs.sh); fresh() gives it the front route on eth1 and the
 # front address on eth1.
