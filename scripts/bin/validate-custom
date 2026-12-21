@@ -16,6 +16,7 @@ checks=(
   check-bootstrap
   check-config
   check-disk
+  check-finder-files
   check-forgejo-stack
   check-guest-paths
   check-hosts
