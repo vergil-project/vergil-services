@@ -72,15 +72,16 @@ and the managed Python that `vrg-host` installs with `uv`.
 | `bin/services setup-accounts --org <org> [--org <org>]...` | Creates the forge's accounts, then for each `--org` the public organization, its `release` and `agents` teams and the agent in `agents`, and the agent's limits and the agent's token, and checks the agent's limits. Every org is named by `--org`, with no default; at least one is required. Idempotent. See [The forge's accounts, protection and the agent token](#the-forges-accounts-protection-and-the-agent-token) and [Sign-in and visibility](#sign-in-and-visibility). |
 | `bin/services update-agents-units --org <org> [--org <org>]...` | Brings each org's existing `agents` team's units to the configured set (`FORGE_AGENTS_UNITS`) through the run's throwaway administrator, then reads each team back. It never touches the team's members, repositories or `can_create_org_repo`, creates no account, prints no password or token, and is safe to re-run. `setup-accounts` still refuses a team whose units differ, and `up` does not apply it. See [Changing the agents team's units](docs/operating.md#changing-the-agents-teams-units). |
 | `bin/services protect-repo --org <org> <repo> --require-check <context>...` | Protects `develop` and `main` of `<org>/<repo>`, and every tag, then reads each rule back. `--org` is required, with no default, and at least one `--require-check` is required; a missing `--org` exits 2 naming it. |
-| `bin/services rotate-agent-token` | Deletes every `agent-user` token on the forge, mints a new one and writes its file. The control for a token that must stop working, and the remedy after a data reset or a restore. It also works with no token file, or with the forge holding none. |
-| `bin/services revoke-agent-token` | Deletes every `agent-user` token on the forge and removes the token file, minting nothing. The response to a suspected exposure: the agent VMs then hold a token the forge refuses until `rotate-agent-token` runs. |
+| `bin/services rename-forge-users` | Renames the forge's two accounts in place from their legacy logins (`pmoore`, `agent-user`) to the configured names (`FORGE_HUMAN_USER`, `FORGE_AGENT_USER`), keeping each account's ID, tokens, memberships and repositories, then moves the agent's token file to the new name. Takes no arguments. A taken target name, or a pair with neither name on the forge, refuses it with nothing changed. A second run changes nothing. See [Renaming the forge's accounts](docs/operating.md#renaming-the-forges-accounts). |
+| `bin/services rotate-agent-token` | Deletes every token of the agent account (`wphillipmoore-vergil-user`) on the forge, mints a new one and writes its file. The control for a token that must stop working, and the remedy after a data reset or a restore. It also works with no token file, or with the forge holding none. |
+| `bin/services revoke-agent-token` | Deletes every token of the agent account (`wphillipmoore-vergil-user`) on the forge and removes the token file, minting nothing. The response to a suspected exposure: the agent VMs then hold a token the forge refuses until `rotate-agent-token` runs. |
 | `bin/services migration-account create\|lock\|status` | The admin account `migrator`, which runs the migrations and nothing else. `create` makes it from absent, re-activates it from locked (clears `prohibit_login`, mints a new token), and refuses from active, naming `lock`; its token goes to `~/.config/vergil-services/migrator-token` (mode `0600`). `lock` deletes its tokens and the file and sets `prohibit_login`. `status` prints `absent`, `active` or `locked`. See [Migrating an org](#migrating-an-org). |
 | `bin/services egress open\|close\|status` | The migration's outbound window: three runtime nftables rules, inserted at the top of `services_fw forward`, that let the Forgejo container alone reach the outside on TCP 443 and DNS. `close` deletes them by handle and logs the destinations reached; a VM restart drops them. `up` refuses while a window is open. `open` refuses, and inserts nothing, unless the forge's one default route goes via the front network from its front address. See [Migrating an org](#migrating-an-org). |
 | `bin/services migrate --org <forge-org> --from <github-org> --token-file <file> --repo <name>...` | Migrates exactly the repositories named (at least one `--repo`; nothing lists the GitHub org) as `migrator`, then deletes each finished migration's task row and runs `migrate-token-check`. It refuses an existing repository, a closed window and a token file that is not mode `0600`. |
 | `bin/services migrate-token-check --token-file <file>` | Exits 1 if a migration row is left in Forgejo's `task` table, if the token's text is anywhere in the database, or if a repository's stored clone URL holds a credential. It never prints the token. |
 | `bin/services remap-authors --org <forge-org> --accounts <file>` | Remaps the authors of the org's migrated GitHub rows (issues and pull requests, comments, releases, reactions and reviews) to the fleet's forge accounts that the accounts file maps by GitHub ID, in one transaction, and prints the counts. Rows with no mapping are left and counted. It refuses an org or a mapped forge user that is missing, before any change, and a second run remaps nothing. See [Migrating an org](#migrating-an-org). |
 
-All five forge commands take the lifecycle lock, so none runs while another command holds it. They are described in [The forge's accounts, protection and the agent token](#the-forges-accounts-protection-and-the-agent-token). The five migration commands take it too.
+All six forge commands take the lifecycle lock, so none runs while another command holds it. They are described in [The forge's accounts, protection and the agent token](#the-forges-accounts-protection-and-the-agent-token). The five migration commands take it too.
 
 An unknown command exits 2 with the usage line.
 
@@ -105,7 +106,7 @@ VM's stored rule at run time.
 `config.env` holds `KEY=VALUE` lines; it is read, never sourced, and an unknown key is refused. The keys:
 `SERVICES_DATA_DISK` (default `services-data`; read only by the first `bootstrap`),
 `SERVICES_DATA_DISK_SIZE` (`256GiB`), `SERVICES_SNAPSHOT_DIR` (`~/dev/services-snapshots`),
-`SERVICES_VM` (`services`), `FORGE_HUMAN_USER` (`pmoore`), `FORGE_ADMIN_USER` (`forge-admin`), `FORGE_AGENT_USER` (`agent-user`), `FORGE_RELEASE_TEAM` (`release`), `FORGE_AGENTS_TEAM` (`agents`), `FORGE_PORT` (`3300`), `SERVICES_ADDRESS`
+`SERVICES_VM` (`services`), `FORGE_HUMAN_USER` (`wphillipmoore`), `FORGE_ADMIN_USER` (`forge-admin`), `FORGE_AGENT_USER` (`wphillipmoore-vergil-user`), `FORGE_RELEASE_TEAM` (`release`), `FORGE_AGENTS_TEAM` (`agents`), `FORGE_PORT` (`3300`), `SERVICES_ADDRESS`
 (`192.168.104.1`), and the schedule's `SERVICES_BACKUP_TIME` (`03:30`), `SERVICES_RESTORE_TEST_DAY`
 (`Sunday`) and `SERVICES_RESTORE_TEST_TIME` (`04:30`). The projects directory is not here: it is read from the top-level `projects_dir` of
 `~/.config/vergil/identities.toml` (epic
@@ -303,12 +304,15 @@ job's own lookups.
 
 ## The forge's accounts, protection and the agent token
 
-`bin/services setup-accounts`, `update-agents-units`, `protect-repo`, `rotate-agent-token` and `revoke-agent-token` call the forge
-through its admin CLI in the Forgejo container and through its API. This section first records the facts those
+`bin/services setup-accounts`, `update-agents-units`, `protect-repo`, `rename-forge-users`, `rotate-agent-token` and
+`revoke-agent-token` call the forge through its admin CLI in the Forgejo container and through its API. This section first records the facts those
 calls rest on, copied from the decision record's `FORGE_CAPABILITIES` section in
 [`docs/decisions/0001-bootstrap-spike.md`](docs/decisions/0001-bootstrap-spike.md). It then describes what the
 CLI does with them. Nothing here goes beyond the record. The parts the record does not test, and what the live
-forge has confirmed since, are listed at the end, under "Confirmed live, and what is not".
+forge has confirmed since, are listed at the end, under "Confirmed live, and what is not". The records in this README,
+and in `docs/decisions/0001-bootstrap-spike.md` and `docs/decisions/0002-actions-spike.md`, name the accounts as they
+were when recorded: `pmoore` and `agent-user`, which were renamed under [#125](https://github.com/vergil-project/vergil-services/issues/125)
+to `wphillipmoore` and `wphillipmoore-vergil-user`.
 
 ### The spike's facts
 
@@ -463,8 +467,8 @@ the last administrator, and is deleted once `forge-admin` exists. Then:
 - creates `FORGE_ADMIN_USER` (`forge-admin`, a site administrator for the web UI only; no call uses its token)
   first, with `forgejo admin user create --admin`, which needs no token, and deletes any deferred throwaway. An
   existing `forge-admin` that is not an administrator is an error;
-- opens the run's own throwaway administrator, for the API calls only, and creates `FORGE_HUMAN_USER` (`pmoore`)
-  and `FORGE_AGENT_USER` (`agent-user`). The human and admin accounts get a generated password, printed once; the
+- opens the run's own throwaway administrator, for the API calls only, and creates `FORGE_HUMAN_USER` (`wphillipmoore`)
+  and `FORGE_AGENT_USER` (`wphillipmoore-vergil-user`). The human and admin accounts get a generated password, printed once; the
   agent's is dropped, since it authenticates by token alone;
 - takes each org from its `--org` flag (at least one; none, or a bad or repeated one, exits 2 naming the flag) and,
   for each org in turn, creates the organization owned by the human account, public, or switches an existing private
@@ -546,8 +550,9 @@ The required check contexts are the `--require-check` values, exactly, and at le
   mints the token without it, and the record does not test that field.
 - Lifetime: none, since v17 gives no expiry. Nothing in `up` or `status` warns about the token's age.
 - Renewal: `rotate-agent-token` is the control. `revoke-agent-token` is the response to a suspected exposure.
-- File: `~/.config/vergil/forge/agent-user.token`, mode `0600`, in a directory `~/.config/vergil/forge` with
-  mode `0700`. Setup mints the token only when there is no file and the forge holds no `agent-user` token.
+- File: `~/.config/vergil/forge/wphillipmoore-vergil-user.token`, mode `0600`, in a directory `~/.config/vergil/forge` with
+  mode `0700`. It is named from the agent account; `rename-forge-users` moved it from `agent-user.token`. Setup mints the
+  token only when there is no file and the forge holds no token of the agent account.
   Otherwise it checks the file: the forge must hold a token of that name whose last eight characters are the
   file's last eight. A mismatch exits 1 and names `rotate-agent-token`; nothing is minted.
 
@@ -560,7 +565,7 @@ own, and nothing else is used:
 - the password is held only in the run's memory. It is never printed, logged, written to a file, or passed on a
   command line or in the environment of another process;
 - the token listing uses the throwaway administrator's token. Each token is then deleted with basic auth as the
-  throwaway administrator plus `Sudo: agent-user`, and never with the session's token. Each delete must answer
+  throwaway administrator plus `Sudo: wphillipmoore-vergil-user`, and never with the session's token. Each delete must answer
   204. The listing is read again afterwards and must be empty. Any other status exits 1, naming the token and the
   status;
 - the throwaway administrator is deleted on every exit with `forgejo admin user delete`, which also removes its

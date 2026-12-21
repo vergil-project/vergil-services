@@ -23,6 +23,7 @@ the `services` VM, its stack, runner and data disk, and the boundaries between t
 - [Reading the forge's state as the administrator](#reading-the-forges-state-as-the-administrator)
 - [Migrating an org](#migrating-an-org)
 - [Changing the agents team's units](#changing-the-agents-teams-units)
+- [Renaming the forge's accounts](#renaming-the-forges-accounts)
 - [Erasing the data disk](#erasing-the-data-disk)
 - [Growing the disk](#growing-the-disk)
 - [The patch routine](#the-patch-routine)
@@ -225,14 +226,15 @@ well:
 - `~/.config/vergil-services/config.env`, with its `SERVICES_ADDRESS` and `FORGE_PORT`;
 - `~/.config/vergil-services/active-disk`, which names the live disk;
 - the backup schedule's launchd job;
-- the agent token, `~/.config/vergil/forge/agent-user.token`.
+- the agent token, `~/.config/vergil/forge/wphillipmoore-vergil-user.token` (named `agent-user.token` before
+  [#125](https://github.com/vergil-project/vergil-services/issues/125); see [Renaming the forge's accounts](#renaming-the-forges-accounts)).
 
 ## After a restore or a manual data reset
 
 Run `bin/services rotate-agent-token` after every restore and after every manual data reset. A restored or
 reset forge may not know the agent token the Mac holds, and the Mac's token file is not in a snapshot, so
-`setup-accounts` refuses on a mismatch and names this command. Rotation deletes every `agent-user` token
-first and then mints one.
+`setup-accounts` refuses on a mismatch and names this command. Rotation deletes every token of the agent account
+(`wphillipmoore-vergil-user`) first and then mints one.
 
 ## Orgs and visibility
 
@@ -500,6 +502,67 @@ administrator, and reads each team back. It is safe to re-run: when the units al
 the lifecycle lock, so it does not run while another command holds it. It changes no member, no repository and
 no `can_create_org_repo`, creates no account, and prints no password or token. `bin/services up` does not apply
 the change; only this command does.
+
+## Renaming the forge's accounts
+
+The forge's two fleet accounts were created under their legacy logins: `pmoore` for the human and `agent-user` for
+the agent. Their configured names are `wphillipmoore` and `wphillipmoore-vergil-user` (`FORGE_HUMAN_USER` and
+`FORGE_AGENT_USER` in `config.env`; the defaults are in `lib/config.sh`). The owner runs the rename on the Mac, with
+the forge up, and then reads the accounts back with setup:
+
+```sh
+bin/services rename-forge-users
+bin/services setup-accounts --org vergil-project
+```
+
+**(a) The command.** `rename-forge-users` takes no arguments. Human first, then agent, it renames each legacy login to
+its configured name with Forgejo v17's admin rename: `POST /api/v1/admin/users/{username}/rename` with the body
+`{"new_username":"<name>"}`, answered 204 (Forgejo v17.0.2: the route is in `routers/api/v1/api.go`, the admin user
+routes, and the handler `RenameUser` is in `routers/api/v1/admin/user.go`). It is a live action: the forge must be up,
+and it takes the lifecycle lock and runs through a throwaway administrator, which it deletes. Each account keeps its
+ID, so its sessions and personal access tokens, its team memberships and its repositories are kept.
+
+Before it renames anything, the command reads both names of each pair and checks the agent's token file. A target name
+that is already taken refuses the command, and so does a pair with neither name on the forge. When either pair or the
+token file is refused, nothing is renamed or moved. A pair already renamed is reported and changes nothing. After each
+rename, the new name must read back with the same ID and the old name must answer 404; otherwise the command fails,
+naming the difference. Last, the agent's token file moves from `~/.config/vergil/forge/agent-user.token` to
+`~/.config/vergil/forge/wphillipmoore-vergil-user.token`, with its token and its mode kept. A rerun after a crash
+between the rename and the move completes the move. A second full run prints that nothing changed and makes no rename.
+
+Run the rename before any `setup-accounts` on this forge after the names change. Setup creates an account for each
+configured name it does not find, so run beforehand, it would make new accounts beside the legacy ones, and the rename
+would then refuse with both names taken.
+
+`setup-accounts --org <org>` then reads everything back. It finds both accounts under their configured names, finds the
+agent's token in the moved file and checks it against the forge, and sets each team membership again, which changes
+nothing. It sends no limit PATCH when the agent's limits already read back as set, and it mints no token when the file
+matches. Pass each org once, as for any setup run.
+
+**(b) What to refresh outside this repo, in order.** The rename changes the forge's logins, so these follow it:
+
+1. The owner's `identities.toml` (`~/.config/vergil/identities.toml`). Remove the temporary `agent-user` entry from the
+   `agents` trusted list, which was added for T1 on 2026-12-21. Set the forge identity's `forge_username` to
+   `wphillipmoore-vergil-user` and its `forge_token_path` to `~/.config/vergil/forge/wphillipmoore-vergil-user.token`,
+   the file the command moved, so do this after the command has run.
+2. The agent VMs. `vrg-vm`'s `inject_forge_access` (vergil-tooling,
+   `src/vergil_tooling/lib/vm_guest.py`) stores a username. It writes a git credential helper into each guest's global
+   git config for the forge origin, `_set_git_helper(transport, origin, identity.forge_username)`, and the helper
+   answers `username=<forge_username>`. A guest therefore keeps `pmoore` until `inject_forge_access` runs again with
+   the updated `forge_username` from step 1. It runs on each VM start and each session. The guest's token
+   (`~/.config/vergil/forge-token`) and its `fj` credential (`fj auth add-token -H <origin>`, which stores a token only,
+   with no username) belong to the same user ID, which the rename keeps, so both stay valid. The token file on the Mac
+   is the one `forge_token_path` names. No vergil-tooling change is needed for this PR. Whether `forge_username` and the
+   forge login should be derived from one setting, rather than configured twice, is a follow-up the owner decides.
+3. The owner's git credential for the forge on the Mac: the username stored for `http://forge.home.arpa:<FORGE_PORT>`,
+   in the macOS keychain or the git credential store, changes from `pmoore` to `wphillipmoore`. The password or token
+   is unchanged.
+4. The accounts file's `forge_login` values, in `cutover/vergil-project/accounts.toml` of vergil-project/.github. That
+   is a follow-on `.github` task and needs the owner's approval. After it, run the author remap (`remap-authors`) and
+   T1 step 10 as the live check.
+
+The forge's sessions and personal access tokens survive the rename, since the ID is the same. Repositories, teams and
+memberships are kept.
 
 ## Erasing the data disk
 

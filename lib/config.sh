@@ -23,6 +23,14 @@ SERVICES_NETS="10.4.0.0/16"        # every container network the services VM may
 # subnet, and nothing else is on it. The live VM keeps $LIMA_GW, user-v2's gateway.
 LIMA_SSH_SRC_USERMODE="192.168.5.0/24"
 
+# The forge's two fleet accounts' logins before the rename of vergil-project/vergil-services#125:
+# constants, not configuration. rename-forge-users renames each from its legacy login to the name
+# config_load gives (FORGE_HUMAN_USER, FORGE_AGENT_USER). No other command reads these.
+# shellcheck disable=SC2034 # read by services/forgejo/rename-accounts.sh, which shellcheck cannot see from here
+FORGE_HUMAN_USER_LEGACY="pmoore"
+# shellcheck disable=SC2034 # read by services/forgejo/rename-accounts.sh, which shellcheck cannot see from here
+FORGE_AGENT_USER_LEGACY="agent-user"
+
 # err <message>...: print an error line on stderr.
 err() { echo "services: $*" >&2; }
 
@@ -182,9 +190,9 @@ config_load() {
   SERVICES_DATA_DISK_SIZE="256GiB"
   SERVICES_SNAPSHOT_DIR="${HOME}/dev/services-snapshots"
   SERVICES_VM="services"
-  FORGE_HUMAN_USER="pmoore"
+  FORGE_HUMAN_USER="wphillipmoore"
   FORGE_ADMIN_USER="forge-admin"
-  FORGE_AGENT_USER="agent-user"
+  FORGE_AGENT_USER="wphillipmoore-vergil-user"
   FORGE_RELEASE_TEAM="release"
   FORGE_AGENTS_TEAM="agents"
   FORGE_PORT="3300"

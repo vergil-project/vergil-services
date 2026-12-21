@@ -123,7 +123,7 @@ t_expect_rc 1 "a SERVICES_ADDRESS that is not an IPv4 address is refused"
 # The account and team names: config_load's alone (plan task 4).
 rm -f "${HOME}/.config/vergil-services/config.env"
 t_run "source '${T_ROOT}/lib/config.sh'; config_load && echo \"\${FORGE_HUMAN_USER} \${FORGE_ADMIN_USER} \${FORGE_AGENT_USER} \${FORGE_RELEASE_TEAM} \${FORGE_AGENTS_TEAM}\""
-t_expect_out "pmoore forge-admin agent-user release agents" "the account and team names default to the plan's names"
+t_expect_out "wphillipmoore forge-admin wphillipmoore-vergil-user release agents" "the account and team names default to the plan's names"
 for key in FORGE_HUMAN_USER FORGE_ADMIN_USER FORGE_AGENT_USER FORGE_RELEASE_TEAM FORGE_AGENTS_TEAM; do
   t_write_config "${key}=not a name"
   t_run "source '${T_ROOT}/lib/config.sh'; config_load"

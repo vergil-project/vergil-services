@@ -420,9 +420,15 @@ _setup_token_mismatch() {
   return 1
 }
 
+# token_file_of <user>: an account's token file, <user>.token in the token directory under $HOME. The
+# rename of an account (rename-accounts.sh) names the legacy and the new file with this too.
+token_file_of() {
+  printf '%s/%s/%s.token\n' "${HOME}" "${FORGE_TOKEN_DIR_REL}" "$1"
+}
+
 # agent_token_file: the agent token's file, <agent user>.token in the token directory under $HOME.
 agent_token_file() {
-  printf '%s/%s/%s.token\n' "${HOME}" "${FORGE_TOKEN_DIR_REL}" "${FORGE_AGENT_USER}"
+  token_file_of "${FORGE_AGENT_USER}"
 }
 
 # _agent_token_write <file> <token>: write the token with umask 077. The directory is 0700 and the

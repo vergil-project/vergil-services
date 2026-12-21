@@ -24,6 +24,7 @@
 #   migrate --org <forge-org> --from <github-org> --token-file <file> --repo <name>...   migrate the named repositories
 #   migrate-token-check --token-file <file>   fail if the migration's GitHub token, or a task row, is left in the database
 #   remap-authors --org <forge-org> --accounts <file>   remap the migrated authors of the org's repositories to the fleet's forge accounts
+#   rename-forge-users      rename the forge's two accounts in place to their configured names, then move the agent's token file
 #   rotate-agent-token      delete the agent's tokens, mint a new one and write its file
 #   revoke-agent-token      delete the agent's tokens and remove its file
 #   app-ini-sync           bring an existing data disk's app.ini into line with the template (restarts the forge when it changed)
@@ -60,6 +61,8 @@ source "${SERVICES_ROOT}/lib/upgrade.sh"
 source "${SERVICES_ROOT}/lib/forge_api.sh"
 # shellcheck source=../services/forgejo/setup-accounts.sh
 source "${SERVICES_ROOT}/services/forgejo/setup-accounts.sh"
+# shellcheck source=../services/forgejo/rename-accounts.sh
+source "${SERVICES_ROOT}/services/forgejo/rename-accounts.sh"
 # shellcheck source=../lib/migrate.sh
 source "${SERVICES_ROOT}/lib/migrate.sh"
 # shellcheck source=../lib/remap.sh
@@ -75,7 +78,7 @@ source "${SERVICES_ROOT}/lib/schedule.sh"
 # lock the dispatcher took for it. Commands later tasks add are listed already.
 LOCKED_COMMANDS=(
   up down rebuild bootstrap exclude-disk backup verify restore restore-test upgrade
-  setup-accounts update-agents-units protect-repo rotate-agent-token revoke-agent-token
+  setup-accounts update-agents-units protect-repo rename-forge-users rotate-agent-token revoke-agent-token
   migration-account egress migrate migrate-token-check remap-authors app-ini-sync pin-routes
 )
 
@@ -88,7 +91,7 @@ is_locked_command() {
 }
 
 usage() {
-  echo "usage: bin/services <bootstrap|up|down|status|rebuild|exclude-disk [<disk>]|backup [--pre-upgrade]|verify <snapshot>|restore <snapshot> <new disk>|restore-test [<snapshot>]|schedule install|remove|status|upgrade|setup-accounts --org <org> [--org <org>]...|update-agents-units --org <org> [--org <org>]...|protect-repo --org <org> <repo> --require-check <context>...|migration-account create|lock|status|egress open|close|status|migrate --org <forge-org> --from <github-org> --token-file <file> --repo <name>...|migrate-token-check --token-file <file>|remap-authors --org <forge-org> --accounts <file>|rotate-agent-token|revoke-agent-token|app-ini-sync|pin-routes>" >&2
+  echo "usage: bin/services <bootstrap|up|down|status|rebuild|exclude-disk [<disk>]|backup [--pre-upgrade]|verify <snapshot>|restore <snapshot> <new disk>|restore-test [<snapshot>]|schedule install|remove|status|upgrade|setup-accounts --org <org> [--org <org>]...|update-agents-units --org <org> [--org <org>]...|protect-repo --org <org> <repo> --require-check <context>...|rename-forge-users|migration-account create|lock|status|egress open|close|status|migrate --org <forge-org> --from <github-org> --token-file <file> --repo <name>...|migrate-token-check --token-file <file>|remap-authors --org <forge-org> --accounts <file>|rotate-agent-token|revoke-agent-token|app-ini-sync|pin-routes>" >&2
 }
 
 # --- the forge's accounts and protection (plan task 4) ---------------------------------
@@ -251,7 +254,7 @@ cmd_protect_repo() {
 
 # --- the agent token (plan task 4; scope comment 7527151136) ---------------------------
 
-# cmd_rotate_agent_token: delete every agent-user token on the forge, then mint a new one and write
+# cmd_rotate_agent_token: delete every token of the agent account (FORGE_AGENT_USER) on the forge, then mint a new one and write
 # its file. The old tokens are deleted before the new file is written, so a failure before the write
 # leaves the old file as it was. Also the remedy after a data reset or a restore, and it works with
 # no file or with the forge holding none. Takes no arguments.
@@ -267,7 +270,7 @@ cmd_rotate_agent_token() {
   echo "rotated the agent token: deleted ${FORGE_TOKENS_DELETED} token(s) of ${FORGE_AGENT_USER} and wrote ${file}"
 }
 
-# cmd_revoke_agent_token: delete every agent-user token on the forge and remove the token file. It
+# cmd_revoke_agent_token: delete every token of the agent account (FORGE_AGENT_USER) on the forge and remove the token file. It
 # mints nothing: the agent VMs then hold a token the forge refuses until rotate-agent-token runs.
 # Takes no arguments.
 cmd_revoke_agent_token() {
