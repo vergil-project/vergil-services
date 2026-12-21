@@ -46,11 +46,15 @@ _lock_claim() {
 }
 
 # _unmarked_snapshots: the snapshot directories that hold an image but no marker, the
-# ones a backup the restart interrupted leaves behind.
+# ones a backup the restart interrupted leaves behind. A Finder file is never one: the glob `*/`
+# does not match a dotfile, so the explicit skip is a belt-and-braces guarantee, as in
+# _snapshots_newest_first.
 _unmarked_snapshots() {
-  local d
+  local d name
   [ -d "${SERVICES_SNAPSHOT_DIR}" ] || return 0
   for d in "${SERVICES_SNAPSHOT_DIR}"/*/; do
+    name="$(basename "${d%/}")"
+    is_finder_file "${name}" && continue
     [ -d "${d}" ] || continue
     if [ -e "${d}datadisk" ] && [ ! -e "${d}${SNAPSHOT_MARKER}" ]; then
       printf '%s\n' "${d%/}"

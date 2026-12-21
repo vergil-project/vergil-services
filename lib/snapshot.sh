@@ -239,13 +239,16 @@ cmd_verify() {
 
 # _snapshots_newest_first: the names of the marked snapshot directories of the snapshot
 # directory, newest first. A symlink is never listed, so nothing is ever followed out of
-# the directory, and a directory without the marker is not a snapshot.
+# the directory, and a directory without the marker is not a snapshot. The glob `*/` never
+# matches a dotfile, so a Finder file (.DS_Store, ._*) is never a candidate anyway: the explicit
+# skip below is a belt-and-braces guarantee that Finder files are never treated as snapshots.
 _snapshots_newest_first() {
   local d name
   [ -d "${SERVICES_SNAPSHOT_DIR}" ] || return 0
   for d in "${SERVICES_SNAPSHOT_DIR}"/*/; do
     d="${d%/}"
     name="$(basename "${d}")"
+    is_finder_file "${name}" && continue
     [ -L "${d}" ] && continue
     [ -d "${d}" ] || continue
     [[ "${name}" =~ ${SNAPSHOT_STAMP_RE} ]] || continue
