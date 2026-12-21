@@ -16,8 +16,10 @@ SCHEDULE_RESTORE_LABEL="com.vergil.services-restore-test"
 _schedule_interpreter_present() { [ -x "${SCHEDULE_INTERPRETER}" ]; }
 
 # _schedule_tool_path <tool>: the tool's path on SCHEDULE_PATH; exit 1 when it is not there.
+# type -P, not command -v: config.sh defines a limactl function, which command -v reports whatever
+# PATH holds, so only a search of PATH for the binary shows whether it is installed.
 _schedule_tool_path() {
-  (hash -r; PATH="${SCHEDULE_PATH}"; command -v "$1")
+  (hash -r; PATH="${SCHEDULE_PATH}"; type -P "$1")
 }
 
 # _schedule_check: exit 1, naming every missing piece, unless the interpreter and every tool
