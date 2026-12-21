@@ -18,7 +18,6 @@
 # The results of the checks, read by the steps after them. _RENAME_EXISTS and _RENAME_ID are what
 # _rename_read last found; _RENAME_ACTION and _RENAME_ID are one pair's decision; the _RENAME_TOKEN_
 # globals are the token file's plan; _RENAME_CHANGED is 1 once anything is renamed or moved.
-# shellcheck disable=SC2034 # read by the functions below, which shellcheck does not see as a use
 _RENAME_EXISTS=0
 _RENAME_ID=""
 _RENAME_ACTION=""
