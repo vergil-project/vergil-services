@@ -34,6 +34,33 @@ FORGE_AGENT_USER_LEGACY="agent-user"
 # err <message>...: print an error line on stderr.
 err() { echo "services: $*" >&2; }
 
+# is_finder_file <name>: true for exactly .DS_Store, and for the ._* files that Finder and the
+# copy tools write beside a file. Nothing else is a Finder file: an unexpected entry is never
+# ignored by name here.
+is_finder_file() {
+  case "$1" in
+    .DS_Store | ._*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# limactl [args...]: the real limactl, after removing a Finder .DS_Store from ~/.lima/_disks and
+# ~/.lima. Finder leaves one there, and limactl 2.3.1 reads every entry of both directories as a
+# disk or an instance, so the stray file makes it fail ("identifier `.DS_Store` must match ...").
+# For each directory, a regular file named exactly .DS_Store is removed and one line says so on
+# stderr; a symlink or a directory of that name, and every other entry, is left alone. The call's
+# exit status and stdin are limactl's own.
+limactl() {
+  local dir
+  for dir in "${HOME}/.lima/_disks" "${HOME}/.lima"; do
+    if [ -f "${dir}/.DS_Store" ] && [ ! -L "${dir}/.DS_Store" ]; then
+      rm -f "${dir}/.DS_Store" || { err "cannot remove Finder's .DS_Store from ${dir}; limactl 2.3.1 would read it as a disk or instance"; return 1; }
+      err "removed Finder's .DS_Store from ${dir} (limactl 2.3.1 reads every entry there as a disk or instance)"
+    fi
+  done
+  command limactl "$@"
+}
+
 # services_python: print the path of the uv-managed Python vrg-host installs. TOML and
 # JSON are read with it, never parsed in Bash.
 services_python() {
