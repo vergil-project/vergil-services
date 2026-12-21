@@ -49,7 +49,7 @@ _rename_read() {
 
 # _rename_check <old> <new>: decide one pair, changing nothing. The legacy login exists and the
 # configured name does not: _RENAME_ACTION is rename. The configured name exists and the legacy login
-# does not: the rename already happened, _RENAME_ACTION is done, and _RENAME_ID is the account's id.
+# does not: the rename already happened, _RENAME_ACTION is already, and _RENAME_ID is the account's id.
 # Both exist: the target name is taken, a refusal. Neither exists: an error. Each names both names.
 _rename_check() {
   local old="$1" new="$2" old_exists old_id new_exists new_id
@@ -67,7 +67,7 @@ _rename_check() {
     return 0
   fi
   if [ "${old_exists}" = 0 ] && [ "${new_exists}" = 1 ]; then
-    _RENAME_ACTION=done
+    _RENAME_ACTION=already
     _RENAME_ID="${new_id}"
     return 0
   fi
@@ -144,7 +144,7 @@ _rename_readback() {
 # answer 204, then the read-back. A pair already renamed changes nothing and is only read back.
 _rename_apply() {
   local old="$1" new="$2" action="$3" id="$4" quoted body
-  if [ "${action}" = done ]; then
+  if [ "${action}" = already ]; then
     echo "${old} is already renamed to ${new}; nothing changed (id ${id})"
     _rename_readback "${old}" "${new}" "${id}" || return 1
     return 0

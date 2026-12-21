@@ -97,7 +97,7 @@ t_expect_eq "$(cat "${S}/org-create/wphillipmoore-vergil-user")" "false" "the ag
 t_expect_test "the agent token file is at its new name" -f "${TOKDIR}/wphillipmoore-vergil-user.token"
 t_expect_test "the legacy token file is gone" ! -e "${TOKDIR}/agent-user.token"
 t_expect_eq "$(cat "${TOKDIR}/wphillipmoore-vergil-user.token")" "${TOK_OLD}" "the token file keeps its token"
-t_expect_eq "$(ls -l "${TOKDIR}/wphillipmoore-vergil-user.token" | cut -c1-10)" "-rw-------" "the token file keeps mode 0600"
+t_expect_test "the token file keeps mode 0600" -n "$(find "${TOKDIR}/wphillipmoore-vergil-user.token" -perm 600)"
 t_expect_out "moved the agent token file ${TOKDIR}/agent-user.token to ${TOKDIR}/wphillipmoore-vergil-user.token" "the token move is reported"
 
 # --- a second run changes nothing and makes no POST ---
