@@ -355,7 +355,7 @@ _egress_delete() {
 # rules are runtime state only: nothing is written to lima/services.yaml, so a VM restart drops them. The
 # handles and what was opened are kept in the window's log on the Mac, which close reads.
 _egress_open() {
-  local open addr resolver shared_if h_reply h_dns h_https stamp log
+  local open addr resolver shared_if rules h_reply h_dns h_https stamp log
   open="$(_egress_open_logs)"
   [ -z "${open}" ] || { err "an outbound window is already open (${open%%$'\n'*}); run bin/services egress close first"; return 1; }
   addr="$(_egress_forge_address)" || return 1
@@ -363,7 +363,8 @@ _egress_open() {
   _egress_route_check "${addr}" || return 1
   resolver="$(_egress_resolver)" || return 1
   shared_if="$(_egress_shared_if)" || return 1
-  [ -z "$(_egress_chain_rules)" ] || { err "the chain already holds rules of an outbound window; run bin/services egress close first"; return 1; }
+  rules="$(_egress_chain_rules)" || return 1
+  [ -z "${rules}" ] || { err "the chain already holds rules of an outbound window; run bin/services egress close first"; return 1; }
   # A failed insert may have inserted its rule without a readable handle, so every failure below purges the
   # chain's tagged rules rather than deleting the handles it has.
   h_reply="$(_egress_insert "ip daddr ${addr} ct state established,related counter accept comment \"${MIGRATE_EGRESS_TAG}\"")" \
@@ -413,7 +414,7 @@ for item in seen:
 # read never leaves the window marked open. A rule that is already gone (a VM restart drops them all) is said so.
 # With the VM not running, nothing is deleted and the kernel log is not read: close exits 0 and says so.
 _egress_close() {
-  local log first opened handles dests="" rc=0 closed_at since vmstate kernel_read=1
+  local log first opened handles dests="" rc=0 closed_at since vmstate kernel_read=1 rules
   local -a hs=()
   log="$(_egress_open_logs | head -n 1)"
   [ -n "${log}" ] || { err "no outbound window is open; nothing to close"; return 1; }
@@ -429,7 +430,8 @@ _egress_close() {
     if [ -n "${EGRESS_GONE}" ]; then
       echo "the rule(s) with handle ${EGRESS_GONE} are gone already (a VM restart drops them)"
     fi
-    [ -z "$(_egress_chain_rules)" ] || { err "the chain still holds a rule of the window after the delete; look at 'bin/services egress status'"; return 1; }
+    rules="$(_egress_chain_rules)" || return 1
+    [ -z "${rules}" ] || { err "the chain still holds a rule of the window after the delete; look at 'bin/services egress status'"; return 1; }
     since="${opened%Z}"
     dests="$(_egress_destinations "${since/T/ } UTC")" || rc=1
   else
