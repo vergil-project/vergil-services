@@ -49,7 +49,7 @@ is_finder_file() {
 # disk or an instance, so the stray file makes it fail ("identifier `.DS_Store` must match ...").
 # For each directory, a regular file named exactly .DS_Store is removed and one line says so on
 # stderr; a symlink or a directory of that name, and every other entry, is left alone. The call's
-# exit status and stdin are limactl's own. Lima's upstream report is proposed in docs/operating.md.
+# exit status and stdin are limactl's own.
 limactl() {
   local dir
   for dir in "${HOME}/.lima/_disks" "${HOME}/.lima"; do

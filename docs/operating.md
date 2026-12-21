@@ -249,8 +249,7 @@ Where `bin/services` lists a directory on the Mac:
 Not on the Mac: `ls -A` in `lib/forgejo.sh` and `find` in `lib/restore_test.sh` read the services VM's own
 filesystem, not the Mac.
 
-The wrapper is a workaround for Lima 2.3.1's behaviour. An upstream Lima report, asking Lima to ignore Finder files,
-is proposed and not yet filed. The removal stays until a Lima release no longer needs it.
+The wrapper is a workaround for Lima 2.3.1's behaviour. The removal stays until a Lima release no longer needs it.
 
 ## What a snapshot does not carry
 
