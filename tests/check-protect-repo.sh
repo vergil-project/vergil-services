@@ -159,7 +159,7 @@ for branch in develop main; do
   rm -f "${S}/tamper"
 
   forge_fake_reset
-  echo "/\"rule_name\":\"${branch}\"/s/\"merge_whitelist_usernames\":\[\]/\"merge_whitelist_usernames\":[\"agent-user\"]/" >"${S}/tamper"
+  echo "/\"rule_name\":\"${branch}\"/s/\"merge_whitelist_usernames\":\[\]/\"merge_whitelist_usernames\":[\"wphillipmoore-vergil-user\"]/" >"${S}/tamper"
   protect "--org home playground --require-check '${CTX}'"
   t_expect_rc 1 "a read-back with an extra merge user exits 1 (${branch})"
   t_expect_out "merge whitelist" "the failure names the merge whitelist (extra user, ${branch})"

@@ -16,7 +16,9 @@
 # or a forgejo argument is logged as LEAK and refused.
 #
 # State, under $T_STATE/forge:
-#   users/<name>          the account; "admin=0" or "admin=1", and "pwsha=<SHA-256>" when generated
+#   users/<name>          the account; "admin=0" or "admin=1", "pwsha=<SHA-256>" when generated, and "id=<n>",
+#                         the account's numeric id: assigned when the account is created (or, for a file a check
+#                         writes by hand, on its first GET /users/<name>) and kept by a rename
 #   tokens/<token>        "<user>|<token name>|<id>", one per token
 #   orgs/<name>           the organization; "visibility=<v>"
 #   repo-vis/<org>/<repo> a repository of the organization; "private=<true|false>" (GET /orgs/<org>/repos
@@ -42,6 +44,7 @@
 #   repo-patch-ignored    PATCH /repos/<org>/<repo> answers 200 but stores nothing (a read-back differs)
 #   repo-allowed          the three refusal probes answer 201 (the agent is allowed: a check must fail)
 #   limit-ignored         PATCH /admin/users/<user> answers 200 but stores no limit (a read-back differs)
+#   rename-ignored        POST /admin/users/<user>/rename answers 204 but moves nothing (a read-back differs)
 #   limit-as-403          POST /user/repos answers 403 with a limit message, not the scope refusal
 #   db-fail               forgejo_db_query fails (psql answers an error)
 #   db-malformed          forgejo_db_query prints a line that is not a limits row
@@ -138,9 +141,41 @@ case "${method} ${path}" in
     if [ -e "${S}/users/${n}" ]; then
       pl=false
       [ -e "${S}/prohibit/${n}" ] && pl=true
-      respond "{\"login\":\"${n}\",\"prohibit_login\":${pl}}" 200
+      uid="$(sed -n 's/^id=//p' "${S}/users/${n}")"
+      if [ -z "${uid}" ]; then uid="$(next_id)"; echo "id=${uid}" >>"${S}/users/${n}"; fi
+      respond "{\"id\":${uid},\"login\":\"${n}\",\"prohibit_login\":${pl}}" 200
     fi
     respond '{"message":"user does not exist"}' 404
+    ;;
+  # POST /admin/users/<old>/rename, Forgejo v17's admin rename (routers/api/v1/admin/user.go RenameUser):
+  # 204 on success, 422 when new_username is missing or taken, 404 for no such user. The rename moves what
+  # the account owns in this state: its file (the id, the admin flag, the password hash), its tokens, its
+  # limits, its organization-creation right and its prohibit flag, and each team member line that names it.
+  # The id stays with the account, as Forgejo keeps it.
+  "POST /admin/users/"*"/rename")
+    o="${path#/admin/users/}"; o="${o%/rename}"
+    new="$(jstr new_username)"
+    [ -n "${new}" ] || respond '{"message":"new_username is required"}' 422
+    [ -e "${S}/users/${o}" ] || respond '{"message":"user does not exist"}' 404
+    if [ -e "${S}/users/${new}" ]; then respond '{"message":"username already exists"}' 422; fi
+    [ ! -e "${S}/rename-ignored" ] || respond "" 204
+    mv "${S}/users/${o}" "${S}/users/${new}"
+    for f in "${S}"/tokens/*; do
+      [ -e "${f}" ] || continue
+      if [ "$(cut -d'|' -f1 "${f}")" = "${o}" ]; then
+        printf '%s|%s|%s\n' "${new}" "$(cut -d'|' -f2 "${f}")" "$(cut -d'|' -f3 "${f}")" >"${f}"
+      fi
+    done
+    for d in limits org-create prohibit; do
+      if [ -e "${S}/${d}/${o}" ]; then mv "${S}/${d}/${o}" "${S}/${d}/${new}"; fi
+    done
+    for f in "${S}"/members/*; do
+      [ -e "${f}" ] || continue
+      if grep -qxF "${o}" "${f}"; then
+        sed "s/^${o}\$/${new}/" "${f}" >"${f}.tmp" && mv "${f}.tmp" "${f}"
+      fi
+    done
+    respond "" 204
     ;;
   "POST /admin/users/"*"/orgs")
     o="$(jstr username)"
@@ -503,15 +538,16 @@ forgejo_exec() {
       [ -n "${name}" ] || { echo "fake: create without --username" >&2; return 64; }
       if [ -e "${S}/users/${name}" ]; then echo "user already exists" >&2; return 1; fi
       mkdir -p "${S}/users"
+      uid="$(cat "${S}/counter" 2>/dev/null || echo 0)"; uid=$((uid + 1)); echo "${uid}" >"${S}/counter"
       case " $* " in
         *" --random-password "*)
           pw="PW-${name}-${RANDOM}${RANDOM}"
-          printf 'admin=%s\npwsha=%s\n' "${admin}" "$(printf '%s' "${pw}" | shasum -a 256 | cut -c1-64)" >"${S}/users/${name}"
+          printf 'admin=%s\npwsha=%s\nid=%s\n' "${admin}" "$(printf '%s' "${pw}" | shasum -a 256 | cut -c1-64)" "${uid}" >"${S}/users/${name}"
           mode=real
           [ -e "${S}/create-output" ] && mode="$(cat "${S}/create-output")"
           forge_fake_create_output "${name}" "${pw}" "${mode}" || return $?
           ;;
-        *) echo "admin=${admin}" >"${S}/users/${name}" ;;
+        *) printf 'admin=%s\nid=%s\n' "${admin}" "${uid}" >"${S}/users/${name}" ;;
       esac
       ;;
     "admin user generate-access-token")

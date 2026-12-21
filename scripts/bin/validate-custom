@@ -25,6 +25,7 @@ checks=(
   check-operating-docs
   check-protect-repo
   check-remap-authors
+  check-rename-forge-users
   check-restore-test
   check-runner
   check-schedule
