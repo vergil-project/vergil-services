@@ -224,7 +224,7 @@ _rename_readback() {
 # answer 204, then the read-back. An already renamed pair changes nothing and is only read back; the
 # output says what the legacy name is now (a redirect, or gone, when its id could not be compared).
 _rename_apply() {
-  local old="$1" new="$2" action="$3" id="$4" quoted body note
+  local old="$1" new="$2" action="$3" id="$4" quoted body
   case "${action}" in
     already-redirect)
       echo "${old} is already renamed to ${new}; nothing changed (id ${id}); the legacy name redirects to ${new}"
